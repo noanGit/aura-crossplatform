@@ -48,7 +48,6 @@ var settingsPaneDefs = []settingsPaneDef{
 	{id: "home", label: "Home", icon: "home"},
 	{id: "downloads", label: "Downloads", icon: "download"},
 	{id: "made", label: "Made For You", icon: "sparkle"},
-	{id: "lastfm", label: "Last.fm", icon: "heart"},
 	{id: "radar", label: "Release Radar", icon: "radar"},
 	{id: "appearance", label: "Appearance", icon: "gear"},
 	{id: "translation", label: "Lyrics Translation", icon: "search"},
