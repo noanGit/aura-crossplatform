@@ -119,13 +119,18 @@ func (u *UI) stepHover(current *float32, target bool) float32 {
 	return smoothHover01(*current)
 }
 
-func (u *UI) advanceHover() {
+func (u *UI) advanceHover() bool {
+	animating := false
 	for _, c := range u.clicks {
 		if c == nil {
 			continue
 		}
 		u.stepHover(&c.hoverAmt, c.hovered)
+		if c.hoverAmt > 0.001 && c.hoverAmt < 0.999 {
+			animating = true
+		}
 	}
+	return animating
 }
 
 // fillHoverRRect draws c faded by hover progress t.
@@ -746,6 +751,12 @@ func (u *UI) drawSwitch(gtx layout.Context, key string, on bool, th uiTheme, onT
 
 // --- Scroll area ---
 
+type scrollVisible struct {
+	active bool
+	top    int
+	bottom int
+}
+
 type scrollState struct {
 	scroll      gesture.Scroll
 	offset      float32
@@ -876,6 +887,21 @@ func (u *UI) scrollArea(gtx layout.Context, key string, content layout.Widget) l
 		}
 	}
 	// measure and record content
+	prevVis := u.scrollVis
+	pad := gtx.Dp(unit.Dp(120))
+	visTop := int(math.Floor(float64(st.offset))) - pad
+	if st.target < st.offset {
+		if t := int(math.Floor(float64(st.target))) - pad; t < visTop {
+			visTop = t
+		}
+	}
+	visBot := int(math.Ceil(float64(st.offset))) + h + pad
+	if st.target > st.offset {
+		if t := int(math.Ceil(float64(st.target))) + h + pad; t > visBot {
+			visBot = t
+		}
+	}
+	u.scrollVis = scrollVisible{active: h > 0, top: visTop, bottom: visBot}
 	cgtx := gtx
 	cgtx.Constraints = layout.Constraints{
 		Min: image.Point{},
@@ -884,6 +910,7 @@ func (u *UI) scrollArea(gtx layout.Context, key string, content layout.Widget) l
 	m := op.Record(cgtx.Ops)
 	dims := content(cgtx)
 	call := m.Stop()
+	u.scrollVis = prevVis
 	contentH := dims.Size.Y
 	if contentH < h {
 		contentH = h
@@ -920,7 +947,7 @@ func (u *UI) scrollArea(gtx layout.Context, key string, content layout.Widget) l
 		}
 		st.lastStep = gtx.Now
 		diff := st.target - st.offset
-		if diff > -0.15 && diff < 0.15 {
+		if diff > -0.5 && diff < 0.5 {
 			st.offset = st.target
 		} else {
 			const tau = float32(0.07)
@@ -959,7 +986,7 @@ func (u *UI) scrollArea(gtx layout.Context, key string, content layout.Widget) l
 		barArea.Pop()
 	}
 	if st.target != st.offset || st.scroll.State() == gesture.StateFlinging {
-		gtx.Execute(op.InvalidateCmd{})
+		gtx.Execute(op.InvalidateCmd{At: gtx.Now.Add(time.Second / 60)})
 	}
 	return layout.Dimensions{Size: image.Pt(w, h)}
 }

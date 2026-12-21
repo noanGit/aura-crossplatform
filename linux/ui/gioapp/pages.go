@@ -17,7 +17,6 @@ import (
 	"gioui.org/layout"
 	"gioui.org/op"
 	"gioui.org/op/clip"
-	"gioui.org/op/paint"
 	"gioui.org/text"
 	"gioui.org/unit"
 )
@@ -61,7 +60,18 @@ func (u *UI) pageInset(gtx layout.Context, body layout.Widget) layout.Dimensions
 
 func (u *UI) pageInsetTop(gtx layout.Context, body layout.Widget, top unit.Dp) layout.Dimensions {
 	return layout.Inset{Top: top, Left: unit.Dp(34), Right: unit.Dp(34), Bottom: unit.Dp(40)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-		return u.fullWidth(gtx, body)
+		prevVis := u.scrollVis
+		if prevVis.active {
+			topPx := gtx.Dp(top)
+			u.scrollVis = scrollVisible{
+				active: true,
+				top:    prevVis.top - topPx,
+				bottom: prevVis.bottom - topPx,
+			}
+		}
+		d := u.fullWidth(gtx, body)
+		u.scrollVis = prevVis
+		return d
 	})
 }
 
@@ -74,18 +84,42 @@ func (u *UI) fullWidth(gtx layout.Context, w layout.Widget) layout.Dimensions {
 
 func (u *UI) vstack(gap int, children ...layout.Widget) layout.Widget {
 	return func(gtx layout.Context) layout.Dimensions {
-		fc := make([]layout.FlexChild, len(children))
+		W := gtx.Constraints.Max.X
+		baseVis := u.scrollVis
+		y := 0
+		maxW := 0
 		for i, ch := range children {
-			child := ch
-			fc[i] = layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				if gtx.Constraints.Max.X > 0 {
-					gtx.Constraints.Min.X = gtx.Constraints.Max.X
+			if i > 0 {
+				y += gap
+			}
+			cgtx := gtx
+			if W > 0 {
+				cgtx.Constraints.Min.X = W
+			}
+			cgtx.Constraints.Min.Y = 0
+			if cgtx.Constraints.Max.Y > 0 {
+				cgtx.Constraints.Max.Y = maxInt(0, gtx.Constraints.Max.Y-y)
+			}
+			if baseVis.active {
+				u.scrollVis = scrollVisible{
+					active: true,
+					top:    baseVis.top - y,
+					bottom: baseVis.bottom - y,
 				}
-				gtx.Constraints.Min.Y = 0
-				return child(gtx)
-			})
+			}
+			tr := op.Offset(image.Pt(0, y)).Push(cgtx.Ops)
+			d := ch(cgtx)
+			tr.Pop()
+			if d.Size.X > maxW {
+				maxW = d.Size.X
+			}
+			y += d.Size.Y
 		}
-		return layout.Flex{Axis: layout.Vertical, Gap: gap}.Layout(gtx, fc...)
+		u.scrollVis = baseVis
+		if W > maxW {
+			maxW = W
+		}
+		return layout.Dimensions{Size: image.Pt(maxW, y)}
 	}
 }
 
@@ -488,11 +522,8 @@ func (u *UI) circlePlayButtonScaled(gtx layout.Context, key string, rect image.R
 	}
 	clicked := false
 	withRect(gtx, image.Rect(rect.Min.X, rect.Min.Y, rect.Min.X+size, rect.Min.Y+size), func(g layout.Context) layout.Dimensions {
-		var stack paint.OpacityStack
-		opaque := alpha >= 0.999
-		if !opaque {
-			stack = paint.PushOpacity(g.Ops, alpha)
-		}
+		// Animate with scale instead of PushOpacity to avoid an offscreen FBO
+		// layer for every hovered card play button.
 		center := f32.Pt(float32(size)/2, float32(size)/2)
 		tr := op.Affine(f32.Affine2D{}.Scale(center, f32.Pt(scale, scale))).Push(g.Ops)
 		_, c := u.button(g, key, buttonSpec{
@@ -508,9 +539,6 @@ func (u *UI) circlePlayButtonScaled(gtx layout.Context, key string, rect image.R
 			clicked = true
 		}
 		tr.Pop()
-		if !opaque {
-			stack.Pop()
-		}
 		return layout.Dimensions{Size: image.Pt(size, size)}
 	})
 	return clicked
@@ -689,6 +717,14 @@ func (u *UI) trackRowExWithPlay(rg layout.Context, key string, song subsonic.Son
 // --- Grids and cards ---
 
 func (u *UI) albumGrid(gtx layout.Context, keyPrefix string, albums []subsonic.Album, th uiTheme, snap appcore.Snapshot) layout.Dimensions {
+	return u.albumGridEx(gtx, keyPrefix, albums, th, snap, true)
+}
+
+func (u *UI) albumGridCulled(gtx layout.Context, keyPrefix string, albums []subsonic.Album, th uiTheme, snap appcore.Snapshot) layout.Dimensions {
+	return u.albumGridEx(gtx, keyPrefix, albums, th, snap, true)
+}
+
+func (u *UI) albumGridEx(gtx layout.Context, keyPrefix string, albums []subsonic.Album, th uiTheme, snap appcore.Snapshot, cull bool) layout.Dimensions {
 	W := gtx.Constraints.Max.X
 	if W <= 0 {
 		W = 600
@@ -713,11 +749,15 @@ func (u *UI) albumGrid(gtx layout.Context, keyPrefix string, albums []subsonic.A
 	cardH := cover + textH
 	rows := (len(albums) + cols - 1) / cols
 	totalH := rows*cardH + maxInt(0, rows-1)*gap
+	vis := u.scrollVis
 	for i, album := range albums {
+		y := (i / cols) * (cardH + gap)
+		if cull && vis.active && (y+cardH < vis.top || y > vis.bottom) {
+			continue
+		}
 		al := album
 		idx := i
 		x := (i % cols) * (cover + gap)
-		y := (i / cols) * (cardH + gap)
 		withRect(gtx, image.Rect(x, y, x+cover, y+cardH), func(cg layout.Context) layout.Dimensions {
 			key := fmt.Sprintf("%s:album:%d:%s", keyPrefix, idx, al.ID)
 			nestedArtist := false
@@ -757,6 +797,14 @@ func (u *UI) albumGrid(gtx layout.Context, keyPrefix string, albums []subsonic.A
 }
 
 func (u *UI) artistGrid(gtx layout.Context, keyPrefix string, artists []subsonic.Artist, th uiTheme, snap appcore.Snapshot) layout.Dimensions {
+	return u.artistGridEx(gtx, keyPrefix, artists, th, snap, true)
+}
+
+func (u *UI) artistGridCulled(gtx layout.Context, keyPrefix string, artists []subsonic.Artist, th uiTheme, snap appcore.Snapshot) layout.Dimensions {
+	return u.artistGridEx(gtx, keyPrefix, artists, th, snap, true)
+}
+
+func (u *UI) artistGridEx(gtx layout.Context, keyPrefix string, artists []subsonic.Artist, th uiTheme, snap appcore.Snapshot, cull bool) layout.Dimensions {
 	W := gtx.Constraints.Max.X
 	if W <= 0 {
 		W = 600
@@ -778,11 +826,15 @@ func (u *UI) artistGrid(gtx layout.Context, keyPrefix string, artists []subsonic
 	cardH := cover + textH
 	rows := (len(artists) + cols - 1) / cols
 	totalH := rows*cardH + maxInt(0, rows-1)*gap
+	vis := u.scrollVis
 	for i, artist := range artists {
+		y := (i / cols) * (cardH + gap)
+		if cull && vis.active && (y+cardH < vis.top || y > vis.bottom) {
+			continue
+		}
 		ar := artist
 		idx := i
 		x := (i % cols) * (cover + gap)
-		y := (i / cols) * (cardH + gap)
 		withRect(gtx, image.Rect(x, y, x+cover, y+cardH), func(cg layout.Context) layout.Dimensions {
 			key := fmt.Sprintf("%s:artist:%d:%s", keyPrefix, idx, ar.ID)
 			_, c := u.clickable(cg, key, func(g layout.Context) layout.Dimensions {
@@ -1445,7 +1497,7 @@ func (u *UI) songsTab(snap appcore.Snapshot, th uiTheme) pagedTabParts {
 	if len(all) == 0 {
 		tbl = u.emptyMsg(i18n.T("No songs found."))
 	} else if len(slice) > 0 {
-		tbl = u.songTableWidget(fmt.Sprintf("songs:%d", cur), slice, false, th, snap, func(idx int) {
+		tbl = u.songTableWidgetCulled(fmt.Sprintf("songs:%d", cur), slice, false, th, snap, func(idx int) {
 			u.core.PlayList(slice, idx, false)
 		})
 	}
@@ -1489,7 +1541,7 @@ func (u *UI) albumsTab(snap appcore.Snapshot, th uiTheme) pagedTabParts {
 		grid = u.emptyMsg(i18n.T("No albums found yet. Scan your library and they will show up here."))
 	} else {
 		grid = func(gtx layout.Context) layout.Dimensions {
-			return u.albumGrid(gtx, fmt.Sprintf("albums:%d", cur), slice, th, snap)
+			return u.albumGridCulled(gtx, fmt.Sprintf("albums:%d", cur), slice, th, snap)
 		}
 	}
 	return pagedTabParts{
@@ -1532,7 +1584,7 @@ func (u *UI) artistsTab(snap appcore.Snapshot, th uiTheme) pagedTabParts {
 		grid = u.emptyMsg(i18n.T("No artists found."))
 	} else {
 		grid = func(gtx layout.Context) layout.Dimensions {
-			return u.artistGrid(gtx, fmt.Sprintf("artists:%d", cur), slice, th, snap)
+			return u.artistGridCulled(gtx, fmt.Sprintf("artists:%d", cur), slice, th, snap)
 		}
 	}
 	return pagedTabParts{
@@ -1601,9 +1653,13 @@ func (u *UI) favoritesTab(snap appcore.Snapshot, th uiTheme) pagedTabParts {
 		children = append(children, func(gtx layout.Context) layout.Dimensions {
 			W := gtx.Constraints.Max.X
 			rowH := gtx.Dp(unit.Dp(36))
+			vis := u.scrollVis
 			for i, artist := range artists {
-				ar := artist
 				y := i * rowH
+				if vis.active && (y+rowH < vis.top || y > vis.bottom) {
+					continue
+				}
+				ar := artist
 				withRect(gtx, image.Rect(0, y, W, y+rowH), func(rg layout.Context) layout.Dimensions {
 					_, c := u.clickable(rg, fmt.Sprintf("fav-artist:%d:%s", i, ar.ID), func(g layout.Context) layout.Dimensions {
 						name := ar.Name
@@ -1659,11 +1715,15 @@ func (u *UI) playlistGrid(gtx layout.Context, keyPrefix string, playlists []subs
 	cardH := cover + textH
 	rows := (len(playlists) + cols - 1) / cols
 	totalH := rows*cardH + maxInt(0, rows-1)*gap
+	vis := u.scrollVis
 	for i, playlist := range playlists {
+		y := (i / cols) * (cardH + gap)
+		if vis.active && (y+cardH < vis.top || y > vis.bottom) {
+			continue
+		}
 		pl := playlist
 		idx := i
 		x := (i % cols) * (cover + gap)
-		y := (i / cols) * (cardH + gap)
 		withRect(gtx, image.Rect(x, y, x+cover, y+cardH), func(cg layout.Context) layout.Dimensions {
 			cardKey := fmt.Sprintf("%s:playlist:%d:%s", keyPrefix, idx, pl.ID)
 			nestedPlay := false
@@ -2340,10 +2400,20 @@ func (u *UI) trackHeadStyledTrailing(gtx layout.Context, showTrackNumber bool, t
 
 // songTableWidget draws the table head and its rows as one block, edge to edge.
 func (u *UI) songTableWidget(keyPrefix string, songs []subsonic.Song, showTrackNumbers bool, th uiTheme, snap appcore.Snapshot, onPlay func(int)) layout.Widget {
-	return u.songTableWidgetWithPlay(keyPrefix, songs, showTrackNumbers, th, snap, onPlay, nil)
+	return u.songTableWidgetWithPlayEx(keyPrefix, songs, showTrackNumbers, th, snap, onPlay, nil, true)
+}
+
+// songTableWidgetCulled skips laying out/drawing rows outside the enclosing
+// scrollArea viewport. Use only when the table starts at y = 0 of the scrollArea.
+func (u *UI) songTableWidgetCulled(keyPrefix string, songs []subsonic.Song, showTrackNumbers bool, th uiTheme, snap appcore.Snapshot, onPlay func(int)) layout.Widget {
+	return u.songTableWidgetWithPlayEx(keyPrefix, songs, showTrackNumbers, th, snap, onPlay, nil, true)
 }
 
 func (u *UI) songTableWidgetWithPlay(keyPrefix string, songs []subsonic.Song, showTrackNumbers bool, th uiTheme, snap appcore.Snapshot, onPlay func(int), onRowPlay func(int)) layout.Widget {
+	return u.songTableWidgetWithPlayEx(keyPrefix, songs, showTrackNumbers, th, snap, onPlay, onRowPlay, true)
+}
+
+func (u *UI) songTableWidgetWithPlayEx(keyPrefix string, songs []subsonic.Song, showTrackNumbers bool, th uiTheme, snap appcore.Snapshot, onPlay func(int), onRowPlay func(int), cull bool) layout.Widget {
 	return func(gtx layout.Context) layout.Dimensions {
 		W := gtx.Constraints.Max.X
 		if W <= 0 {
@@ -2357,7 +2427,12 @@ func (u *UI) songTableWidgetWithPlay(keyPrefix string, songs []subsonic.Song, sh
 		}
 		head := u.trackHeadStyledTrailing(gtx, showTrackNumbers, trailing)
 		y := head.Size.Y
+		vis := u.scrollVis
 		for i, song := range songs {
+			if cull && vis.active && (y+rowH < vis.top || y > vis.bottom) {
+				y += rowH
+				continue
+			}
 			idx := i
 			r := image.Rect(0, y, W, y+rowH)
 			withRect(gtx, r, func(rg layout.Context) layout.Dimensions {

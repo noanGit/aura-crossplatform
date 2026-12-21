@@ -51,8 +51,12 @@ type UI struct {
 	shaper    *text.Shaper
 	images    *imageStore
 	imageMu   sync.Mutex
-	aurora    *auroraState
-	lastFrame time.Time
+	aurora          *auroraState
+	gridCache       *gridCache
+	windowFocused   bool
+	windowMinimized bool
+	scrollVis       scrollVisible
+	lastFrame       time.Time
 
 	clicks  map[string]*clickArea
 	frameID uint64
@@ -223,6 +227,8 @@ func Run() (code int) {
 		ui.handlePlatformEvent(e)
 		switch e := e.(type) {
 		case app.ConfigEvent:
+			ui.windowFocused = e.Config.Focused
+			ui.windowMinimized = e.Config.Mode == app.Minimized
 			ui.observeWindowConfig(e.Config, saver)
 		case app.DestroyEvent:
 			saver.flushNow()
@@ -276,6 +282,7 @@ func newUI(core *appcore.App) *UI {
 		lyricManual:    map[string]time.Time{},
 		sidebarOpen:    true,
 		sectionRoute:   "home",
+		windowFocused:  true,
 		lastFrame:      time.Now(),
 		settingsPane:   "servers",
 		settingsInit:   map[string]bool{},
@@ -331,7 +338,7 @@ func (u *UI) Frame(gtx layout.Context) {
 	}
 	u.lastFrame = gtx.Now
 	u.frameDT = dt
-	u.advanceHover()
+	hoverAnimating := u.advanceHover()
 
 	w := gtx.Constraints.Max.X
 	h := gtx.Constraints.Max.Y
@@ -434,8 +441,32 @@ func (u *UI) Frame(gtx layout.Context) {
 	// register global pointer tracker last so it sees all events, but passes them through
 	u.registerRootPointer(gtx, w, h)
 
-	// keep animations frame-driven at 60fps
-	gtx.Execute(op.InvalidateCmd{At: gtx.Now.Add(time.Second / 60)})
+	// Never schedule background redraws while minimized; when unfocused, avoid
+	// 60fps ambient animation and only tick slowly if audio is playing.
+	if u.windowMinimized {
+		return
+	}
+	if !u.windowFocused {
+		if snap.Playing {
+			gtx.Execute(op.InvalidateCmd{At: gtx.Now.Add(time.Second)})
+		}
+		return
+	}
+	// Only drive frames at 60fps while something is actively animating.
+	// Gio wakes immediately on input events and core invalidations, so idle
+	// windows drop to 1fps and steady playback (without fades/line transitions) to 4fps.
+	animating := !u.splash.done ||
+		hoverAnimating ||
+		u.npAlpha != target ||
+		(!u.lyricAnimStart.IsZero() && gtx.Now.Sub(u.lyricAnimStart) < 600*time.Millisecond)
+	switch {
+	case animating:
+		gtx.Execute(op.InvalidateCmd{At: gtx.Now.Add(time.Second / 60)})
+	case snap.Playing:
+		gtx.Execute(op.InvalidateCmd{At: gtx.Now.Add(250 * time.Millisecond)})
+	default:
+		gtx.Execute(op.InvalidateCmd{At: gtx.Now.Add(time.Second)})
+	}
 }
 
 func (u *UI) anyEditorFocused(gtx layout.Context) bool {
@@ -583,9 +614,11 @@ func (u *UI) handleGlobalKeys(gtx layout.Context) {
 
 func (u *UI) readRootPointer(gtx layout.Context) {
 	for {
+		// Only track press/enter globally; pointer.Move would wake Gio to redraw
+		// the full window on every mouse movement even when nothing changes.
 		ev, ok := gtx.Event(pointer.Filter{
 			Target: &u.rootPointer,
-			Kinds:  pointer.Move | pointer.Press | pointer.Drag | pointer.Enter,
+			Kinds:  pointer.Press | pointer.Enter,
 		})
 		if !ok {
 			break
@@ -688,15 +721,9 @@ func (u *UI) drawShell(gtx layout.Context, snap appcore.Snapshot, w, h int) {
 	// page
 	if pageRect.Dx() > 10 && pageRect.Dy() > 10 {
 		withRect(gtx, pageRect, func(gtx layout.Context) layout.Dimensions {
-			fade := clampF(float32(gtx.Now.Sub(u.routeFadeStart).Seconds()/0.22), 0, 1)
-			var stack paint.OpacityStack
-			if fade < 0.99 {
-				stack = paint.PushOpacity(gtx.Ops, fade)
-			}
+			// Render the page directly without a full-page PushOpacity offscreen layer
+			// on route changes so tab switches stay crisp and cheap on the GPU.
 			u.drawPage(gtx, snap, th, pageRect.Dx(), pageRect.Dy())
-			if fade < 0.99 {
-				stack.Pop()
-			}
 			return layout.Dimensions{Size: pageRect.Size()}
 		})
 	}

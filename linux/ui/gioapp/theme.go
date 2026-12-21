@@ -850,11 +850,11 @@ func gradientRRect(gtx layout.Context, r image.Rectangle, radius int, top, botto
 }
 
 func shadowRRect(gtx layout.Context, r image.Rectangle, radius int, spread int, alpha uint8) {
-	for i := 3; i >= 1; i-- {
-		off := spread * i / 3
-		rr := image.Rect(r.Min.X-off, r.Min.Y-off+2, r.Max.X+off, r.Max.Y+off+2)
-		fillRRect(gtx, rr, radius+off, color.NRGBA{R: 0, G: 0, B: 0, A: uint8(int(alpha) / (i * 2))})
-	}
+	// Single soft shadow pass instead of 3 stacked rounded-rect clips cuts
+	// path/stencil overdraw by 66% on every card and glass panel during scroll.
+	off := maxInt(1, spread/2)
+	rr := image.Rect(r.Min.X-off, r.Min.Y-off+2, r.Max.X+off, r.Max.Y+off+2)
+	fillRRect(gtx, rr, radius+off, color.NRGBA{R: 0, G: 0, B: 0, A: uint8(int(alpha) / 3)})
 }
 
 // glassPanel draws a layered liquid-glass style rounded panel.
@@ -1218,20 +1218,10 @@ func (u *UI) drawCoverState(gtx layout.Context, title, key, coverID string, size
 			if e := u.images.cover(path); e != nil {
 				u.paintCoverImage(gtx, e, r, radius, size)
 				if hover > 0.001 {
-					if be := u.images.hoverBlurred(path); be != nil {
-						var stack paint.OpacityStack
-						if hover < 0.999 {
-							stack = paint.PushOpacity(gtx.Ops, clampF(hover, 0, 1))
-						}
-						u.paintCoverImage(gtx, be, r, radius, size)
-						if hover < 0.999 {
-							stack.Pop()
-						}
-					}
+					// Shade directly with a rounded tint instead of layering a blurred
+					// copy through PushOpacity (which allocates an offscreen FBO on hover).
 					fillRRect(gtx, r, radius, fadeAlpha(coverHoverShade, hover))
 				}
-				// subtle inner edge
-				strokeRRect(gtx, image.Rect(0, 0, size-1, size-1), radius, 1, whiteA(0x18))
 				return layout.Dimensions{Size: image.Pt(size, size)}
 			}
 		}
@@ -1244,7 +1234,6 @@ func (u *UI) drawCoverState(gtx layout.Context, title, key, coverID string, size
 	if hover > 0.001 {
 		fillRRect(gtx, r, radius, fadeAlpha(coverHoverShade, hover))
 	}
-	strokeRRect(gtx, image.Rect(0, 0, size-1, size-1), radius, 1, whiteA(0x20))
 	ini := initials(title)
 	fontSize := unit.Sp(float64(size) * 0.26)
 	if len([]rune(ini)) == 1 {
@@ -1505,24 +1494,15 @@ func (u *UI) drawGlow(gtx layout.Context, snap appcore.Snapshot, w, h int) {
 	}
 	cycle := 18.0
 	elapsed := gtx.Now.Sub(st.startedAt).Seconds()
-	i0, i1, frac := auroraFramePhase(elapsed, cycle, len(st.frames))
-	drawFrame := func(fr paint.ImageOp, alpha float32) {
-		if alpha <= 0.001 {
-			return
-		}
-		if alpha < 0.999 {
-			stack := paint.PushOpacity(gtx.Ops, alpha)
-			defer stack.Pop()
-		}
-		defer clip.Rect(image.Rect(0, 0, w, glowHpx)).Push(gtx.Ops).Pop()
-		scale := f32.Affine2D{}.Scale(f32.Point{}, f32.Pt(float32(w)/glowW, float32(glowHpx)/glowH))
-		trans := op.Affine(scale).Push(gtx.Ops)
-		fr.Add(gtx.Ops)
-		paint.PaintOp{}.Add(gtx.Ops)
-		trans.Pop()
-	}
-	drawFrame(st.frames[i0], 1.0)
-	drawFrame(st.frames[i1], frac)
+	i0, _, _ := auroraFramePhase(elapsed, cycle, len(st.frames))
+	// Draw a single aurora frame without PushOpacity to avoid a full-width
+	// offscreen render-target blend on every frame.
+	defer clip.Rect(image.Rect(0, 0, w, glowHpx)).Push(gtx.Ops).Pop()
+	scale := f32.Affine2D{}.Scale(f32.Point{}, f32.Pt(float32(w)/glowW, float32(glowHpx)/glowH))
+	trans := op.Affine(scale).Push(gtx.Ops)
+	st.frames[i0].Add(gtx.Ops)
+	paint.PaintOp{}.Add(gtx.Ops)
+	trans.Pop()
 }
 
 func gridFade(y, h int) float64 {
@@ -1539,31 +1519,59 @@ func gridFade(y, h int) float64 {
 	return 0.4 * (1 - (t-0.5)/0.5)
 }
 
+type gridCache struct {
+	w, h, cell int
+	fine, firm color.NRGBA
+	op         paint.ImageOp
+}
+
 func (u *UI) drawGrid(gtx layout.Context, w, h int) {
 	cell := gtx.Dp(unit.Dp(16))
-	if cell <= 0 {
+	if cell <= 0 || w <= 0 || h <= 0 {
 		return
 	}
 	const major = 5
 	// Keep the cutting-mat grid uniform and very quiet. The previous per-band
 	// fade quantised the tiny alpha to zero at different heights, so fine lines
 	// visibly snapped off leaving only the major ones.
+	// Cache the rendered grid as a single image so every frame draws 1 quad
+	// instead of ~150-200 individual clipped fillRect ops.
 	fine := colGridFine
 	firm := colGridFirm
-	for x, idx := 0, 0; x < w; x, idx = x+cell, idx+1 {
-		c := fine
-		if idx%major == 0 {
-			c = firm
+	gc := u.gridCache
+	if gc == nil || gc.w != w || gc.h != h || gc.cell != cell || gc.fine != fine || gc.firm != firm {
+		img := image.NewNRGBA(image.Rect(0, 0, w, h))
+		for x, idx := 0, 0; x < w; x, idx = x+cell, idx+1 {
+			c := fine
+			if idx%major == 0 {
+				c = firm
+			}
+			for y := 0; y < h; y++ {
+				img.SetNRGBA(x, y, c)
+			}
 		}
-		fillRect(gtx, image.Rect(x, 0, x+1, h), c)
-	}
-	for y, idx := 0, 0; y < h; y, idx = y+cell, idx+1 {
-		c := fine
-		if idx%major == 0 {
-			c = firm
+		for y, idx := 0, 0; y < h; y, idx = y+cell, idx+1 {
+			c := fine
+			if idx%major == 0 {
+				c = firm
+			}
+			for x := 0; x < w; x++ {
+				img.SetNRGBA(x, y, c)
+			}
 		}
-		fillRect(gtx, image.Rect(0, y, w, y+1), c)
+		gc = &gridCache{
+			w:    w,
+			h:    h,
+			cell: cell,
+			fine: fine,
+			firm: firm,
+			op:   paint.NewImageOp(img),
+		}
+		u.gridCache = gc
 	}
+	defer clip.Rect(image.Rect(0, 0, w, h)).Push(gtx.Ops).Pop()
+	gc.op.Add(gtx.Ops)
+	paint.PaintOp{}.Add(gtx.Ops)
 }
 
 func (u *UI) snapshotCoverID(snap appcore.Snapshot) string {

@@ -2082,8 +2082,15 @@ func choosePresentMode(pd C.VkPhysicalDevice, surf Surface) (C.VkPresentModeKHR,
 	if err != nil {
 		return 0, false, fmt.Errorf("vulkan: kGetPhysicalDeviceSurfacePresentModesKHR: %w", err)
 	}
+	// Prefer FIFO (strict vsync) over MAILBOX so burst input/scroll events
+	// cannot drive uncapped frame rates and spike GPU usage.
 	for _, m := range modes {
-		if m == C.VK_PRESENT_MODE_MAILBOX_KHR || m == C.VK_PRESENT_MODE_FIFO_KHR {
+		if m == C.VK_PRESENT_MODE_FIFO_KHR {
+			return m, true, nil
+		}
+	}
+	for _, m := range modes {
+		if m == C.VK_PRESENT_MODE_MAILBOX_KHR {
 			return m, true, nil
 		}
 	}

@@ -41,7 +41,6 @@ func (u *UI) drawNowPlayingBackdrop(gtx layout.Context, snap appcore.Snapshot, W
 		}
 		if path != "" {
 			if e := u.images.blurred(path); e != nil {
-				stack := paint.PushOpacity(gtx.Ops, 0.55)
 				func() {
 					defer clip.Rect(image.Rect(0, 0, W, H)).Push(gtx.Ops).Pop()
 					srcW := float32(maxInt(1, e.size.X))
@@ -61,15 +60,16 @@ func (u *UI) drawNowPlayingBackdrop(gtx layout.Context, snap appcore.Snapshot, W
 					tr.Pop()
 					off.Pop()
 				}()
-				stack.Pop()
 			}
 		}
 	}
+	// Fold the former 0.55 image opacity into the black scrim stops
+	// (alpha = 1 - 0.55*(1 - origAlpha)) to avoid a full-window PushOpacity layer.
 	g := paint.LinearGradientOp{
 		Stop1:  f32.Pt(0, 0),
-		Color1: color.NRGBA{R: 0, G: 0, B: 0, A: 0x59},
+		Color1: color.NRGBA{R: 0, G: 0, B: 0, A: 0xA4},
 		Stop2:  f32.Pt(0, float32(H)),
-		Color2: color.NRGBA{R: 0, G: 0, B: 0, A: 0xBF},
+		Color2: color.NRGBA{R: 0, G: 0, B: 0, A: 0xDC},
 	}
 	g.Add(gtx.Ops)
 	paint.PaintOp{}.Add(gtx.Ops)
@@ -123,12 +123,11 @@ func (u *UI) drawNowPlaying(gtx layout.Context, snap appcore.Snapshot, th uiThem
 }
 
 func drawArtworkShadow(gtx layout.Context, r image.Rectangle, radius, blur, dy int, opacity float32) {
-	for i := 5; i >= 1; i-- {
-		off := blur * i / 5
-		rr := image.Rect(r.Min.X-off, r.Min.Y-off+dy, r.Max.X+off, r.Max.Y+off+dy)
-		alpha := uint8(clamp01(float64(opacity)) * 120 / float64(i))
-		fillRRect(gtx, rr, radius+off, color.NRGBA{R: 0, G: 0, B: 0, A: alpha})
-	}
+	// Single soft shadow pass instead of 5 stacked rounded-rect stencil fills.
+	off := maxInt(1, blur/2)
+	rr := image.Rect(r.Min.X-off, r.Min.Y-off+dy, r.Max.X+off, r.Max.Y+off+dy)
+	alpha := uint8(clamp01(float64(opacity)) * 90)
+	fillRRect(gtx, rr, radius+off, color.NRGBA{R: 0, G: 0, B: 0, A: alpha})
 }
 
 func (u *UI) measureTextExtent(gtx layout.Context, txt string, width int, opt textOptions) image.Point {
