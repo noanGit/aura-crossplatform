@@ -287,7 +287,7 @@ impl App {
         }
         let mut app = Self {
             paths: paths.clone(), cfg, secrets, client: None, connected: false, connecting: false, connect_error: String::new(), note: String::new(),
-            route: Route::Home, section_route: "home".into(), history: vec![], history_idx: 0,
+            route: Route::Home, section_route: "home".into(), history: vec![Route::Home], history_idx: 0,
             detail: DetailState::default(), home: HomeState::default(), home_seq: 0,
             library_albums: vec![], library_artists: vec![], library_songs: vec![], starred: Starred2::default(),
             albums_loaded: false, songs_loaded: false, artists_loaded: false, favorites_loaded: false, prefetch_started: false, prefetch_seq: 0,
@@ -500,11 +500,14 @@ impl App {
     }
 
     pub fn select_route(&mut self, route: Route) {
-        if self.route != route {
-            if self.history_idx + 1 < self.history.len() { self.history.truncate(self.history_idx + 1); }
-            self.history.push(self.route.clone());
-            self.history_idx = self.history.len().saturating_sub(1);
+        if self.route == route {
+            return;
         }
+        if self.history_idx + 1 < self.history.len() {
+            self.history.truncate(self.history_idx + 1);
+        }
+        self.history.push(route.clone());
+        self.history_idx = self.history.len().saturating_sub(1);
         self.route = route;
         self.section_route = self.route.section().to_string();
         self.ui.page_route = self.route.clone();
@@ -518,12 +521,21 @@ impl App {
     pub fn go_history(&mut self, delta: i32) {
         let target = self.history_idx as i32 + delta;
         if target < 0 || target as usize >= self.history.len() { return; }
-        self.history_idx = target as usize;
+        let new_idx = target as usize;
+        if new_idx == self.history_idx { return; }
+        self.history_idx = new_idx;
         self.route = self.history[self.history_idx].clone();
         self.section_route = self.route.section().to_string();
         self.ui.page_route = self.route.clone();
-        if let Route::Detail(kind, id) = self.route.clone() {
-            self.load_detail(kind, id);
+        match &self.route {
+            Route::Home => { if !self.home.loaded || !self.home.error.is_empty() { self.load_home(); } }
+            Route::Wrapped => { self.recompute_wrapped(); }
+            Route::Detail(kind, id) => {
+                let kind = kind.clone();
+                let id = id.clone();
+                self.load_detail(kind, id);
+            }
+            _ => {}
         }
     }
     pub fn back(&mut self) { self.go_history(-1); }
@@ -857,14 +869,14 @@ impl App {
         self.audio.stop(); self.playing = false; self.current_song = None; self.queue.clear(); self.queue_pos = 0;
         self.library_albums.clear(); self.library_artists.clear(); self.library_songs.clear(); self.starred = Starred2::default();
         self.home = HomeState::default(); self.playlists.clear(); self.playlists_loaded = false; self.prefetch_started = false;
-        self.route = Route::Home; self.history.clear(); self.history_idx = 0;
+        self.route = Route::Home; self.history = vec![Route::Home]; self.history_idx = 0;
     }
     pub fn logout(&mut self) {
         self.connected = false; self.connecting = false; self.client = None; self.images.configure(self.paths.clone(), None);
         self.audio.stop(); self.playing = false; self.current_song = None; self.queue.clear(); self.queue_pos = 0;
         self.library_albums.clear(); self.library_artists.clear(); self.library_songs.clear(); self.starred = Starred2::default();
         self.home = HomeState::default(); self.playlists.clear(); self.playlists_loaded = false; self.prefetch_started = false;
-        self.route = Route::Home; self.history.clear(); self.history_idx = 0;
+        self.route = Route::Home; self.history = vec![Route::Home]; self.history_idx = 0;
         self.cfg.current_server.clear(); self.persist_config();
     }
     pub fn ping_lastfm(&mut self) {
