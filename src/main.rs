@@ -1,0 +1,66 @@
+mod api;
+mod app;
+mod assets {
+    include!(concat!(env!("OUT_DIR"), "/assets_gen.rs"));
+}
+mod audio;
+mod chrome;
+mod config;
+mod discord;
+mod discover;
+mod images;
+mod model;
+mod mpris;
+mod overlays;
+mod pages_library;
+mod pages_special;
+mod state;
+mod theme;
+mod widgets;
+
+use std::sync::Arc;
+
+use eframe::egui;
+use model::Paths;
+
+fn window_icon() -> Option<Arc<egui::IconData>> {
+    let bytes = assets::asset_bytes("appicon/aura_256.png")?;
+    let img = image::load_from_memory(bytes).ok()?.to_rgba8();
+    let (w, h) = img.dimensions();
+    Some(Arc::new(egui::IconData { rgba: img.into_raw(), width: w, height: h }))
+}
+
+fn main() -> eframe::Result {
+    let paths = Paths::default_paths();
+    paths.ensure();
+    let cfg = config::load_config(&paths);
+    let mode = cfg.window_mode.to_lowercase();
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_inner_size([cfg.window_width.max(800) as f32, cfg.window_height.max(600) as f32])
+        .with_min_inner_size([800.0, 600.0])
+        .with_maximized(mode == "maximized")
+        .with_fullscreen(mode == "fullscreen")
+        .with_title(model::APP_NAME);
+    if let Some(icon) = window_icon() { viewport = viewport.with_icon(icon); }
+
+    let mut wgpu_cfg = eframe::egui_wgpu::WgpuConfiguration::default();
+    wgpu_cfg.present_mode = eframe::wgpu::PresentMode::AutoVsync;
+    if let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &mut wgpu_cfg.wgpu_setup {
+        setup.instance_descriptor.backends = eframe::wgpu::Backends::VULKAN;
+        setup.power_preference = eframe::wgpu::PowerPreference::HighPerformance;
+    }
+    let options = eframe::NativeOptions {
+        viewport,
+        renderer: eframe::Renderer::Wgpu,
+        wgpu_options: wgpu_cfg,
+        ..Default::default()
+    };
+    eframe::run_native(
+        model::APP_NAME,
+        options,
+        Box::new(move |cc| {
+            theme::install_fonts(&cc.egui_ctx);
+            Ok(Box::new(state::App::new(paths, cfg)))
+        }),
+    )
+}
