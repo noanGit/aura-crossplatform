@@ -359,6 +359,7 @@ pub struct App {
     pub discord_art_key: String,
     pub discord_art_url: String,
     pub crossfade_next: bool,
+    pub splash: crate::splash::SplashState,
 }
 
 impl App {

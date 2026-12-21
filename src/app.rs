@@ -299,7 +299,7 @@ impl App {
             wrapped: WrappedState::default(), radar_releases: vec![], radar_loaded: false, radar_loading: false, radar_error: String::new(), radar_in_library: HashSet::new(), radar_hidden: HashSet::new(), radar_unfollowed: Vec::new(), lyrics_server_testing: false, lyrics_server_check_ok: false, lyrics_server_check_error: String::new(), radar_track_lists: HashMap::new(), radar_track_loading: HashSet::new(), radar_track_errors: HashMap::new(), history_records, play_history_path: paths.data_dir.join("play-history.json"),
             images, audio, ui, tx, rx, connect_started: false, initial_connect_done: false, startup_time: Instant::now(), last_save: Instant::now(), config_dirty: false,
             cover_ready_seq: 0, pending_cover_size: CoverSize::Large, is_light: false, update_url: None, tick_last: Instant::now(),
-            listen_elapsed: 0.0, listen_last_tick: None, listen_song_id: String::new(), listen_recorded_index: None, listen_recorded_secs: 0, last_eq: [0.0; 5], last_audio_vol: 1.0, bg_tint_cache: HashMap::new(), mpris: None, discord: None, last_discord_enabled: false, discord_art_key: String::new(), discord_art_url: String::new(), crossfade_next: false,
+            listen_elapsed: 0.0, listen_last_tick: None, listen_song_id: String::new(), listen_recorded_index: None, listen_recorded_secs: 0, last_eq: [0.0; 5], last_audio_vol: 1.0, bg_tint_cache: HashMap::new(), mpris: None, discord: None, last_discord_enabled: false, discord_art_key: String::new(), discord_art_url: String::new(), crossfade_next: false, splash: crate::splash::SplashState::default(),
         };
         app.last_audio_vol = app.cfg.volume as f32;
         app.ui.narrow = narrow;
@@ -2227,6 +2227,16 @@ impl App {
     fn ui_update(&mut self, ui: &mut egui::Ui) {
         let theme = self.theme();
         theme::apply_style(ui.ctx(), &theme);
+        let splash_now = Instant::now();
+        let splash_reduced = crate::splash::motion_reduced(&self.cfg.motion);
+        let has_server = self.current_server().is_some_and(|s| !s.url.trim().is_empty());
+        self.splash.update(splash_now, self.connecting, self.connected, has_server, splash_reduced);
+        let splash_alpha = self.splash.opacity(splash_now, splash_reduced);
+        if self.splash.opaque() || (splash_alpha >= 0.999 && !self.splash.is_done()) {
+            self.splash.draw(ui, splash_now, splash_reduced, splash_alpha);
+            ui.ctx().request_repaint_after(Duration::from_millis(16));
+            return;
+        }
         let bg_tint = self.current_bg_tint();
         theme::draw_background_with_tint(ui, &theme, &self.cfg, bg_tint);
         let screen = ui.max_rect();
@@ -2284,6 +2294,10 @@ impl App {
             widgets::in_rect(ui, bar_rect, |ui| chrome::draw_player_bar(self, ui, bar_rect));
             if self.ui.tuner_open { overlays::draw_tuner_overlay(self, ui, screen); }
             widgets::in_rect(ui, screen, |ui| overlays::draw_menus_and_modals(self, ui, screen));
+        }
+        if !self.splash.is_done() {
+            self.splash.draw(ui, splash_now, splash_reduced, splash_alpha);
+            ui.ctx().request_repaint_after(Duration::from_millis(16));
         }
     }
 
