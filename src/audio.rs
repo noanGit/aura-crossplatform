@@ -1,7 +1,7 @@
 use std::fs::File;
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::Duration;
@@ -27,9 +27,9 @@ enum Cmd {
         fade_in_ms: u32,
         keep_old: bool,
     },
-    DownloadDone {
+    StreamReady {
         generation: u64,
-        result: Result<PathBuf, String>,
+        decoder: Result<Decoder<ProgressiveReader>, String>,
         duration_hint_ms: i64,
         fade_in_ms: u32,
         keep_old: bool,
@@ -80,6 +80,8 @@ impl AudioEngine {
             fade_out: None,
             fade_in_remaining: 0.0,
             fade_in_total: 0.0,
+            pending_switch: false,
+            cross_base_volume: 1.0,
             last_tick: std::time::Instant::now(),
         };
 
@@ -198,6 +200,11 @@ impl Default for AudioEngine {
     }
 }
 
+fn smoothstep01(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
 struct ThreadState {
     player: Option<Player>,
     volume: f32,
@@ -213,6 +220,8 @@ struct ThreadState {
     fade_out: Option<(Player, f32, f32, f32)>, // player, base_volume, elapsed, total
     fade_in_remaining: f32,
     fade_in_total: f32,
+    pending_switch: bool,
+    cross_base_volume: f32,
     last_tick: std::time::Instant,
 }
 
@@ -232,6 +241,7 @@ impl ThreadState {
         self.fade_out = None;
         self.fade_in_remaining = 0.0;
         self.fade_in_total = 0.0;
+        self.pending_switch = false;
         self.pos.store(0, Ordering::Relaxed);
         self.set_playing(false);
         self.ended = true;
@@ -266,13 +276,38 @@ impl ThreadState {
                 return;
             }
         };
+        self.load_decoder(decoder, duration_hint_ms, Some(mixer), fade_in_ms, keep_old);
+    }
 
+    fn load_decoder<S>(
+        &mut self,
+        decoder: S,
+        duration_hint_ms: i64,
+        mixer: Option<&Mixer>,
+        fade_in_ms: u32,
+        keep_old: bool,
+    )
+    where
+        S: Source + Send + 'static,
+    {
+        let Some(mixer) = mixer else {
+            let msg = "No audio output device".to_string();
+            self.stop_current();
+            self.pos.store(0, Ordering::Relaxed);
+            self.emit(AudioEvent::Failed(msg));
+            return;
+        };
         let duration_ms = decoder
             .total_duration()
             .map(|d| d.as_millis() as i64)
             .unwrap_or(duration_hint_ms.max(0));
 
         let player = Player::connect_new(mixer);
+        let old_base = if self.pending_switch {
+            self.cross_base_volume
+        } else {
+            self.volume
+        };
         let old = if keep_old && self.playing {
             self.player.take()
         } else {
@@ -280,10 +315,11 @@ impl ThreadState {
             self.fade_out = None;
             None
         };
+        self.pending_switch = false;
         if let Some(old_player) = old {
             let total = (fade_in_ms as f32 / 1000.0).max(0.05);
-            old_player.set_volume(self.volume);
-            self.fade_out = Some((old_player, self.volume, 0.0, total));
+            old_player.set_volume(old_base);
+            self.fade_out = Some((old_player, old_base, 0.0, total));
         }
         if fade_in_ms > 0 {
             self.fade_in_total = (fade_in_ms as f32 / 1000.0).max(0.01);
@@ -323,6 +359,10 @@ impl ThreadState {
                 if !keep_old {
                     self.stop_current();
                     self.pos.store(0, Ordering::Relaxed);
+                } else {
+                    self.pending_switch = true;
+                    self.cross_base_volume = self.volume;
+                    self.pos.store(0, Ordering::Relaxed);
                 }
 
                 if let Some(path) = local_path.as_ref() {
@@ -343,27 +383,71 @@ impl ThreadState {
                 }
 
                 let dest = stream_cache_path(&url);
+                if let Ok(meta) = std::fs::metadata(&dest) {
+                    if meta.is_file() && meta.len() > 0 {
+                        self.load_path(&dest, duration_hint_ms, mixer, sink_error, fade_in_ms, keep_old);
+                        return;
+                    }
+                }
+                let progress = Arc::new(StreamProgress::new());
+                let part_path = part_path_for(&dest);
                 let tx = self.cmd_tx.clone();
+                let desired = self.desired_generation.clone();
                 let generation_for_worker = generation;
                 let spawned = std::thread::Builder::new()
-                    .name("aura-audio-download".to_string())
+                    .name("aura-audio-stream".to_string())
                     .spawn(move || {
-                        let result = download_to_cache(&url, &headers, &dest);
-                        let _ = tx.send(Cmd::DownloadDone {
+                        let progress_dl = progress.clone();
+                        let desired_dl = desired.clone();
+                        let dest_dl = dest.clone();
+                        let part_dl = part_path.clone();
+                        let dl_spawned = std::thread::Builder::new()
+                            .name("aura-audio-download".to_string())
+                            .spawn(move || {
+                                stream_download_to_cache(
+                                    &url,
+                                    &headers,
+                                    &dest_dl,
+                                    &part_dl,
+                                    &progress_dl,
+                                    &desired_dl,
+                                    generation_for_worker,
+                                );
+                            });
+                        if dl_spawned.is_err() {
+                            progress.set_error("Failed to start download".into());
+                        } else {
+                            wait_for_stream_ready(&progress, &desired, generation_for_worker);
+                        }
+                        let decoder = if desired.load(Ordering::SeqCst) != generation_for_worker {
+                            Err("cancelled".into())
+                        } else if let Some(err) = progress.error() {
+                            Err(err)
+                        } else {
+                            let file = File::open(&part_path).or_else(|_| File::open(&dest));
+                            match file {
+                                Ok(file) => {
+                                    let reader = ProgressiveReader::new(progress.clone(), file);
+                                    open_decoder_progressive(reader)
+                                }
+                                Err(e) => Err(format!("Failed to open audio stream: {e}")),
+                            }
+                        };
+                        let _ = tx.send(Cmd::StreamReady {
                             generation: generation_for_worker,
-                            result,
+                            decoder,
                             duration_hint_ms,
                             fade_in_ms,
                             keep_old,
                         });
                     });
                 if let Err(e) = spawned {
-                    self.emit(AudioEvent::Failed(format!("Failed to start download: {e}")));
+                    self.emit(AudioEvent::Failed(format!("Failed to start stream: {e}")));
                 }
             }
-            Cmd::DownloadDone {
+            Cmd::StreamReady {
                 generation,
-                result,
+                decoder,
                 duration_hint_ms,
                 fade_in_ms,
                 keep_old,
@@ -371,11 +455,10 @@ impl ThreadState {
                 if generation != self.current_generation
                     || generation != self.desired_generation.load(Ordering::SeqCst)
                 {
-                    // Stale download from an older play request.
                     return;
                 }
-                match result {
-                    Ok(path) => self.load_path(&path, duration_hint_ms, mixer, sink_error, fade_in_ms, keep_old),
+                match decoder {
+                    Ok(dec) => self.load_decoder(dec, duration_hint_ms, mixer, fade_in_ms, keep_old),
                     Err(e) => {
                         self.stop_current();
                         self.pos.store(0, Ordering::Relaxed);
@@ -423,8 +506,17 @@ impl ThreadState {
             }
             Cmd::SetVolume(v) => {
                 self.volume = v;
-                if let Some(player) = &self.player {
-                    player.set_volume(v);
+                if self.pending_switch {
+                    // Keep the old track at its own level while the incoming
+                    // track is being prepared; the new level applies to the
+                    // new player when it starts.
+                } else if let Some(player) = &self.player {
+                    if self.fade_in_remaining > 0.0 && self.fade_in_total > 0.0 {
+                        let pos = (self.fade_in_total - self.fade_in_remaining) / self.fade_in_total;
+                        player.set_volume(v * smoothstep01(pos));
+                    } else {
+                        player.set_volume(v);
+                    }
                 }
             }
             Cmd::Seek(ms) => {
@@ -452,14 +544,25 @@ impl ThreadState {
         let now = std::time::Instant::now();
         let dt = now.saturating_duration_since(self.last_tick).as_secs_f32().clamp(0.0, 0.25);
         self.last_tick = now;
+        if self.pending_switch {
+            // The UI already shows the incoming track at 0:00; do not let the
+            // outgoing player update the shared progress while it is loading.
+            self.pos.store(0, Ordering::Relaxed);
+            return;
+        }
         if dt > 0.0 {
             if self.fade_in_remaining > 0.0 {
                 if self.playing {
                     self.fade_in_remaining = (self.fade_in_remaining - dt).max(0.0);
                 }
-                let frac = if self.fade_in_total > 0.0 { 1.0 - self.fade_in_remaining / self.fade_in_total } else { 1.0 };
+                let frac = if self.fade_in_total > 0.0 {
+                    1.0 - self.fade_in_remaining / self.fade_in_total
+                } else {
+                    1.0
+                };
+                let e = smoothstep01(frac);
                 if let Some(p) = &self.player {
-                    p.set_volume(self.volume * frac.clamp(0.0, 1.0));
+                    p.set_volume(self.volume * e);
                 }
             }
             if let Some((old, base, elapsed, total)) = self.fade_out.take() {
@@ -467,8 +570,8 @@ impl ThreadState {
                 if elapsed >= total {
                     drop(old);
                 } else {
-                    let frac = 1.0 - elapsed / total;
-                    old.set_volume(base * frac.clamp(0.0, 1.0));
+                    let e = smoothstep01((elapsed / total).clamp(0.0, 1.0));
+                    old.set_volume(base * (1.0 - e));
                     self.fade_out = Some((old, base, elapsed, total));
                 }
             }
@@ -528,7 +631,6 @@ fn audio_thread_main(cmd_rx: Receiver<Cmd>, mut state: ThreadState) {
 /// MP3s with an empty ID3v2.4 header ("out of bounds"), so strip valid ID3v2
 /// tags explicitly and pass a format hint from the file extension.
 fn open_decoder(path: &Path) -> Result<Decoder<File>, String> {
-    use std::io::{Read, Seek, SeekFrom};
     let mut file = File::open(path).map_err(|e| format!("Failed to open audio file: {e}"))?;
     let total_len = file.metadata().map(|m| m.len()).unwrap_or(0);
     let mut header = [0u8; 10];
@@ -579,8 +681,38 @@ fn open_decoder(path: &Path) -> Result<Decoder<File>, String> {
 }
 
 fn stream_cache_path(url: &str) -> PathBuf {
-    let hash = format!("{:x}", md5::compute(url.as_bytes()));
+    // The Subsonic stream URL carries a fresh random auth salt/token on every
+    // request. Strip those from the cache key so repeated plays (and restarts)
+    // reuse the cached audio instead of downloading it again.
+    let mut key = url.to_string();
     let mut ext = "bin".to_string();
+    if let Ok(parsed) = reqwest::Url::parse(url) {
+        let mut params: Vec<(String, String)> = parsed
+            .query_pairs()
+            .filter(|(k, _)| !matches!(k.as_ref(), "u" | "t" | "s" | "apiKey"))
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        params.sort();
+        let mut normalized = format!(
+            "{}://{}{}",
+            parsed.scheme(),
+            parsed.host_str().unwrap_or(""),
+            parsed.path()
+        );
+        if let Some(port) = parsed.port() {
+            normalized.push_str(&format!(":{port}"));
+        }
+        if !params.is_empty() {
+            let qs: Vec<String> = params
+                .into_iter()
+                .map(|(k, v)| format!("{}={}", k, v))
+                .collect();
+            normalized.push('?');
+            normalized.push_str(&qs.join("&"));
+        }
+        key = normalized;
+    }
+    let hash = format!("{:x}", md5::compute(key.as_bytes()));
 
     let without_fragment = url.split('#').next().unwrap_or(url);
     let without_query = without_fragment
@@ -601,72 +733,305 @@ fn stream_cache_path(url: &str) -> PathBuf {
     std::env::temp_dir().join(format!("aura-egui-stream-{hash}.{ext}"))
 }
 
-fn download_to_cache(
-    url: &str,
-    headers: &[(String, String)],
-    dest: &Path,
-) -> Result<PathBuf, String> {
-    if let Ok(meta) = std::fs::metadata(dest) {
-        if meta.is_file() && meta.len() > 0 {
-            return Ok(dest.to_path_buf());
-        }
-    }
-
-    if let Some(parent) = dest.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("Failed to create cache directory: {e}"))?;
-    }
-
-    let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(60))
-        .build()
-        .map_err(|e| format!("Failed to build HTTP client: {e}"))?;
-
-    let mut request = client.get(url);
-    for (key, value) in headers {
-        let name = reqwest::header::HeaderName::from_bytes(key.to_ascii_lowercase().as_bytes());
-        let val = reqwest::header::HeaderValue::from_str(value);
-        if let (Ok(name), Ok(val)) = (name, val) {
-            request = request.header(name, val);
-        }
-    }
-
-    let mut response = request
-        .send()
-        .map_err(|e| format!("Download request failed: {e}"))?;
-
-    if !response.status().is_success() {
-        return Err(format!("Download failed with HTTP {}", response.status()));
-    }
-
-    let mut part_name = dest
+fn part_path_for(dest: &Path) -> PathBuf {
+    let mut name = dest
         .file_name()
         .map(|n| n.to_os_string())
         .unwrap_or_else(|| std::ffi::OsString::from("aura-egui-stream"));
-    part_name.push(".part");
-    let part_path = dest.with_file_name(part_name);
+    name.push(".part");
+    dest.with_file_name(name)
+}
 
-    let write_result = (|| -> Result<(), String> {
+struct StreamState {
+    downloaded: u64,
+    total: Option<u64>,
+    ready: bool,
+    complete: bool,
+    error: Option<String>,
+}
+
+struct StreamProgress {
+    state: Mutex<StreamState>,
+    cv: Condvar,
+}
+
+impl StreamProgress {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(StreamState {
+                downloaded: 0,
+                total: None,
+                ready: false,
+                complete: false,
+                error: None,
+            }),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, StreamState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn error(&self) -> Option<String> {
+        self.lock().error.clone()
+    }
+
+    fn set_error(&self, err: String) {
+        {
+            let mut st = self.lock();
+            st.error = Some(err);
+            st.complete = true;
+            st.ready = true;
+        }
+        self.cv.notify_all();
+    }
+}
+
+fn wait_for_stream_ready(
+    progress: &Arc<StreamProgress>,
+    desired: &Arc<AtomicU64>,
+    generation: u64,
+) {
+    let mut st = progress.lock();
+    while !st.ready && !st.complete && st.error.is_none() {
+        if desired.load(Ordering::SeqCst) != generation {
+            return;
+        }
+        let (guard, _) = progress
+            .cv
+            .wait_timeout(st, Duration::from_millis(50))
+            .unwrap_or_else(|e| e.into_inner());
+        st = guard;
+    }
+}
+
+/// A seekable view over a growing cache file. Reads block until the requested
+/// bytes have been downloaded; once complete it behaves like a normal file.
+struct ProgressiveReader {
+    progress: Arc<StreamProgress>,
+    file: File,
+    pos: u64,
+    file_pos: u64,
+}
+
+impl ProgressiveReader {
+    fn new(progress: Arc<StreamProgress>, file: File) -> Self {
+        Self {
+            progress,
+            file,
+            pos: 0,
+            file_pos: 0,
+        }
+    }
+
+    fn total_len(&self) -> Option<u64> {
+        self.progress.lock().total
+    }
+}
+
+impl Read for ProgressiveReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let mut st = self.progress.lock();
+        loop {
+            if let Some(err) = &st.error {
+                return Err(std::io::Error::new(std::io::ErrorKind::Other, err.clone()));
+            }
+            if self.pos < st.downloaded {
+                let want = (st.downloaded - self.pos).min(buf.len() as u64) as usize;
+                drop(st);
+                if self.file_pos != self.pos {
+                    self.file.seek(SeekFrom::Start(self.pos))?;
+                    self.file_pos = self.pos;
+                }
+                let n = self.file.read(&mut buf[..want])?;
+                if n == 0 {
+                    return Ok(0);
+                }
+                self.pos += n as u64;
+                self.file_pos += n as u64;
+                return Ok(n);
+            }
+            if st.complete {
+                return Ok(0);
+            }
+            let (guard, _) = self
+                .progress
+                .cv
+                .wait_timeout(st, Duration::from_millis(100))
+                .unwrap_or_else(|e| e.into_inner());
+            st = guard;
+        }
+    }
+}
+
+impl Seek for ProgressiveReader {
+    fn seek(&mut self, from: SeekFrom) -> std::io::Result<u64> {
+        let st = self.progress.lock();
+        let len = st.total.unwrap_or(st.downloaded) as i128;
+        let target = match from {
+            SeekFrom::Start(n) => n as i128,
+            SeekFrom::Current(delta) => self.pos as i128 + delta as i128,
+            SeekFrom::End(delta) => len + delta as i128,
+        };
+        if target < 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "invalid seek to a negative position",
+            ));
+        }
+        let target = target as u64;
+        drop(st);
+        self.pos = target;
+        Ok(target)
+    }
+}
+
+fn stream_download_to_cache(
+    url: &str,
+    headers: &[(String, String)],
+    dest: &Path,
+    part_path: &Path,
+    progress: &Arc<StreamProgress>,
+    desired: &Arc<AtomicU64>,
+    generation: u64,
+) {
+    let result = (|| -> Result<(), String> {
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed to create cache directory: {e}"))?;
+        }
+        let client = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(300))
+            .build()
+            .map_err(|e| format!("Failed to build HTTP client: {e}"))?;
+
+        let mut request = client.get(url);
+        for (key, value) in headers {
+            let name = reqwest::header::HeaderName::from_bytes(key.to_ascii_lowercase().as_bytes());
+            let val = reqwest::header::HeaderValue::from_str(value);
+            if let (Ok(name), Ok(val)) = (name, val) {
+                request = request.header(name, val);
+            }
+        }
+
+        let mut response = request
+            .send()
+            .map_err(|e| format!("Download request failed: {e}"))?;
+        if !response.status().is_success() {
+            return Err(format!("Download failed with HTTP {}", response.status()));
+        }
+        let total = response.content_length();
         let mut file =
-            File::create(&part_path).map_err(|e| format!("Failed to create cache file: {e}"))?;
-        std::io::copy(&mut response, &mut file)
-            .map_err(|e| format!("Failed to write audio data: {e}"))?;
-        file.flush()
-            .map_err(|e| format!("Failed to flush audio data: {e}"))?;
+            File::create(part_path).map_err(|e| format!("Failed to create cache file: {e}"))?;
+        {
+            let mut st = progress.lock();
+            st.total = total;
+            st.ready = true;
+        }
+        progress.cv.notify_all();
+
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            if desired.load(Ordering::SeqCst) != generation {
+                return Err("cancelled".into());
+            }
+            let n = response
+                .read(&mut buf)
+                .map_err(|e| format!("Failed to write audio data: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            file.write_all(&buf[..n])
+                .map_err(|e| format!("Failed to write audio data: {e}"))?;
+            {
+                let mut st = progress.lock();
+                st.downloaded += n as u64;
+            }
+            progress.cv.notify_all();
+        }
+        let _ = file.flush();
         drop(file);
-        std::fs::rename(&part_path, dest)
-            .map_err(|e| format!("Failed to finalize cached audio: {e}"))?;
+        if desired.load(Ordering::SeqCst) != generation {
+            return Err("cancelled".into());
+        }
+        if let Err(e) = std::fs::rename(part_path, dest) {
+            // Playback can still continue from the part file; caching just
+            // misses for this track.
+            let _ = e;
+        }
         Ok(())
     })();
 
-    if let Err(e) = write_result {
-        let _ = std::fs::remove_file(&part_path);
-        return Err(e);
+    match result {
+        Ok(()) => {
+            let mut st = progress.lock();
+            st.complete = true;
+            st.ready = true;
+            drop(st);
+            progress.cv.notify_all();
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(part_path);
+            progress.set_error(e);
+        }
     }
-
-    Ok(dest.to_path_buf())
 }
 
+fn open_decoder_progressive(mut reader: ProgressiveReader) -> Result<Decoder<ProgressiveReader>, String> {
+    let mut header = [0u8; 10];
+    let mut skip: u64 = 0;
+    match reader.read_exact(&mut header) {
+        Ok(()) => {
+            if &header[0..3] == b"ID3" {
+                let size = ((header[6] & 0x7f) as u64) << 21
+                    | ((header[7] & 0x7f) as u64) << 14
+                    | ((header[8] & 0x7f) as u64) << 7
+                    | ((header[9] & 0x7f) as u64);
+                let mut tag_len = 10 + size;
+                if header[5] & 0x10 != 0 {
+                    tag_len += 10;
+                }
+                skip = tag_len;
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {}
+        Err(e) => return Err(format!("Failed to decode audio: {e}")),
+    }
+    reader
+        .seek(SeekFrom::Start(skip))
+        .map_err(|e| format!("Failed to decode audio: {e}"))?;
+    let mut magic = [0u8; 12];
+    let magic_len = reader.read(&mut magic).unwrap_or(0);
+    let _ = reader.seek(SeekFrom::Start(skip));
+    let hint = if magic_len >= 4 && &magic[0..4] == b"fLaC" {
+        Some("flac")
+    } else if magic_len >= 4 && &magic[0..4] == b"RIFF" {
+        Some("wav")
+    } else if magic_len >= 4 && &magic[0..4] == b"OggS" {
+        Some("ogg")
+    } else if magic_len >= 8 && &magic[4..8] == b"ftyp" {
+        Some("mp4")
+    } else if magic_len >= 2 && magic[0] == 0xFF && (magic[1] & 0xE0) == 0xE0 {
+        Some("mp3")
+    } else {
+        None
+    };
+    let total = reader.total_len();
+    let mut builder = Decoder::builder()
+        .with_data(reader)
+        .with_seekable(true);
+    if let Some(t) = total {
+        builder = builder.with_byte_len(t.saturating_sub(skip));
+    }
+    if let Some(h) = hint {
+        builder = builder.with_hint(h);
+    }
+    builder.build().map_err(|e| format!("Failed to decode audio: {e}"))
+}
 
 // ---------------------------------------------------------------------------
 // Five-band peaking equalizer (ported from Go internal/audio/equalizer.go)
