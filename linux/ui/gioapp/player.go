@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"image"
 	"image/color"
+	"sort"
 	"strings"
 	"time"
 
@@ -621,31 +622,44 @@ func (u *UI) measureTextHeight(gtx layout.Context, txt string, size int, width i
 	if strings.TrimSpace(txt) == "" {
 		return gtx.Sp(unit.Sp(size))
 	}
-	tmp := &op.Ops{}
-	cg := gtx
-	cg.Ops = tmp
-	if width < 20 {
-		width = 20
-	}
-	cg.Constraints = layout.Constraints{Min: image.Pt(width, 0), Max: image.Pt(width, 1<<20)}
-	d := u.drawText(cg, txt, textOptions{size: unit.Sp(size), color: colText, bold: bold, wrapWords: true})
-	if d.Size.Y < gtx.Sp(unit.Sp(size)) {
+	d := u.measureTextExtent(gtx, txt, width, textOptions{size: unit.Sp(size), color: colText, bold: bold, wrapWords: true})
+	if d.Y < gtx.Sp(unit.Sp(size)) {
 		return gtx.Sp(unit.Sp(size))
 	}
-	return d.Size.Y
+	return d.Y
 }
 
-func (u *UI) measureLyricHeights(gtx layout.Context, doc appcore.LyricsDocument, innerW, activeSize int, metricsKey string) []int {
-	if cached, ok := u.lyricMetrics[metricsKey]; ok && len(cached) == len(doc.Lines) {
+// lyricLayout stores measured line heights together with prefix offsets
+// (including line spacing) so visible-range search and centering are O(log n)
+// instead of re-summing every line on each frame.
+type lyricLayout struct {
+	heights []int
+	offsets []int // offsets[i] = sum_{j<i}(heights[j]+spacing); len = len(heights)+1
+}
+
+func (u *UI) measureLyricLayout(gtx layout.Context, doc appcore.LyricsDocument, innerW, activeSize, spacing int, metricsKey string) lyricLayout {
+	if cached, ok := u.lyricMetrics[metricsKey]; ok && len(cached.heights) == len(doc.Lines) {
 		return cached
 	}
 	heights := make([]int, len(doc.Lines))
+	offsets := make([]int, len(doc.Lines)+1)
 	for i, line := range doc.Lines {
 		txt := u.lyricDisplayText(doc, line)
 		heights[i] = u.measureTextHeight(gtx, txt, activeSize, innerW, true)
+		offsets[i+1] = offsets[i] + heights[i] + spacing
 	}
-	u.lyricMetrics[metricsKey] = heights
-	return heights
+	result := lyricLayout{heights: heights, offsets: offsets}
+	if u.lyricMetrics == nil {
+		u.lyricMetrics = map[string]lyricLayout{}
+	}
+	if len(u.lyricMetrics) >= 64 {
+		for k := range u.lyricMetrics {
+			delete(u.lyricMetrics, k)
+			break
+		}
+	}
+	u.lyricMetrics[metricsKey] = result
+	return result
 }
 
 func lyricContentHeight(heights []int, spacing, topSpacer, bottomSpacer int) int {
@@ -654,6 +668,42 @@ func lyricContentHeight(heights []int, spacing, topSpacer, bottomSpacer int) int
 		total += h
 	}
 	return total
+}
+
+// lyricVisibleRangeLayout is the prefix-sum backed counterpart of
+// lyricVisibleRange used by the live lyrics views.
+func lyricVisibleRangeLayout(lyr lyricLayout, topSpacer, off, viewportH, buffer int) (start, end, startY int) {
+	heights := lyr.heights
+	n := len(heights)
+	if n == 0 || len(lyr.offsets) <= n {
+		return 0, 0, topSpacer
+	}
+	if off < 0 {
+		off = 0
+	}
+	first := sort.Search(n, func(i int) bool {
+		return topSpacer+lyr.offsets[i]+heights[i] >= off
+	})
+	if first >= n {
+		return n, n, topSpacer + lyr.offsets[n]
+	}
+	bottomLimit := off + viewportH
+	lastExclusive := sort.Search(n, func(i int) bool {
+		return topSpacer+lyr.offsets[i] >= bottomLimit
+	})
+	if lastExclusive < first {
+		lastExclusive = first
+	}
+	start = first - buffer
+	if start < 0 {
+		start = 0
+	}
+	end = lastExclusive + buffer
+	if end > n {
+		end = n
+	}
+	startY = topSpacer + lyr.offsets[start]
+	return start, end, startY
 }
 
 // lyricVisibleRange returns the half-open range [start,end) of lyric lines to
@@ -795,8 +845,9 @@ func (u *UI) lyricsView(gtx layout.Context, snap appcore.Snapshot, th uiTheme, k
 		bottomSpacer = int(float64(H) * 0.35)
 	}
 	sig := fmt.Sprintf("%s|%s|%d|%s", doc.Title, doc.Artist, len(doc.Lines), snap.Lyrics.TrackKey)
-	metricsKey := fmt.Sprintf("%s|%d|%d|%s", key, innerW, activeSize, sig)
-	heights := u.measureLyricHeights(gtx, doc, innerW, activeSize, metricsKey)
+	metricsKey := fmt.Sprintf("%s|%d|%d|%d|%s", key, innerW, activeSize, spacing, sig)
+	lyrLayout := u.measureLyricLayout(gtx, doc, innerW, activeSize, spacing, metricsKey)
+	heights := lyrLayout.heights
 
 	active := snap.LyricsActiveIndex
 	if active < 0 {
@@ -848,23 +899,21 @@ func (u *UI) lyricsView(gtx layout.Context, snap appcore.Snapshot, th uiTheme, k
 	// Re-centre on the sung line when the view changes or manual browsing ends,
 	// but never fight the user while they are scrolling the sheet by hand.
 	if timed && active >= 0 && (!browsing && (changed || prevBrowsing)) {
-		center := topSpacer
-		for i := 0; i < active && i < len(heights); i++ {
-			center += heights[i] + spacing
-		}
-		if active < len(heights) {
-			center += heights[active] / 2
-		}
+		center := topSpacer + lyrLayout.offsets[active] + heights[active]/2
 		u.scrollRequests[key] = float32(center - H/2)
 	}
-	animT := clampF(float32(gtx.Now.Sub(u.lyricAnimStart).Seconds()/0.42), 0, 1)
+	animElapsed := gtx.Now.Sub(u.lyricAnimStart).Seconds()
+	if animElapsed < 0.42 {
+		u.needsAnimation = true
+	}
+	animT := clampF(float32(animElapsed/0.42), 0, 1)
 	animT = animT * animT * (3 - 2*animT)
 	prevActive := u.lyricPrevActive
 	if prevActive < 0 || prevActive >= len(doc.Lines) {
 		prevActive = maxInt(0, active)
 	}
 
-	contentH := lyricContentHeight(heights, spacing, topSpacer, bottomSpacer)
+	contentH := topSpacer + lyrLayout.offsets[len(heights)] + bottomSpacer
 	return u.virtualScrollArea(gtx, key,
 		func(contentW, viewportH int) int { return contentH },
 		func(g layout.Context, off, contentW, viewportH int) {
@@ -872,7 +921,7 @@ func (u *UI) lyricsView(gtx layout.Context, snap appcore.Snapshot, th uiTheme, k
 			if innerW < 60 {
 				innerW = 60
 			}
-			start, end, y := lyricVisibleRange(heights, spacing, topSpacer, off, viewportH, virtualListBufferRows)
+			start, end, y := lyricVisibleRangeLayout(lyrLayout, topSpacer, off, viewportH, virtualListBufferRows)
 			for li := start; li < end; li++ {
 				ln := doc.Lines[li]
 				lh := heights[li]

@@ -10,7 +10,7 @@ import (
 )
 
 func (a *App) startDiscord() {
-	cfg := a.Cfg.Snapshot()
+	cfg := a.Cfg.View()
 	if !cfg.DiscordEnabled {
 		return
 	}
@@ -97,7 +97,7 @@ func (a *App) syncDiscordLocked() {
 	if a.discord == nil {
 		return
 	}
-	cfg := a.Cfg.Snapshot()
+	cfg := a.Cfg.View()
 	if !cfg.DiscordEnabled {
 		if a.discordActive {
 			a.discord.Clear()

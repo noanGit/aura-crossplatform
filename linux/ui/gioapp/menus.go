@@ -48,6 +48,7 @@ func (u *UI) drawSidebarSearchContent(gtx layout.Context, snap appcore.Snapshot,
 		if !ok {
 			break
 		}
+		u.invalidateOnce = true
 		switch ev.(type) {
 		case widget.ChangeEvent:
 			u.searchQuery = st.ed.Text()

@@ -290,10 +290,7 @@ func (a *App) setAlbumStarredLocked(album subsonic.Album, starred bool) {
 	if album.ID == "" {
 		return
 	}
-	if a.albumFavOverrides == nil {
-		a.albumFavOverrides = map[string]bool{}
-	}
-	a.albumFavOverrides[album.ID] = starred
+	a.albumFavOverrides = setBoolOverride(a.albumFavOverrides, album.ID, starred)
 	mark := ""
 	if starred {
 		mark = "1"
@@ -337,10 +334,7 @@ func (a *App) setArtistStarredLocked(artist subsonic.Artist, starred bool) {
 	if artist.ID == "" {
 		return
 	}
-	if a.artistFavOverrides == nil {
-		a.artistFavOverrides = map[string]bool{}
-	}
-	a.artistFavOverrides[artist.ID] = starred
+	a.artistFavOverrides = setBoolOverride(a.artistFavOverrides, artist.ID, starred)
 	mark := ""
 	if starred {
 		mark = "1"

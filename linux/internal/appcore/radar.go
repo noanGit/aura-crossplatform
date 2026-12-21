@@ -160,18 +160,23 @@ func radarArtistUnfollowed(artist subsonic.ArtistRef, unfollowed []subsonic.Arti
 
 func (a *App) radarStateSnapshotLocked() RadarState {
 	state := RadarState{
-		Loading:      a.radar.Loading,
-		Loaded:       a.radar.Loaded,
-		Error:        a.radar.Error,
-		Releases:     cloneRadarReleases(a.radar.Releases),
-		InLibrary:    cloneRadarSongsMap(a.radar.InLibrary),
-		Lacking:      cloneIntMap(a.radar.Lacking),
-		FetchedAt:    a.radar.FetchedAt,
-		MatchedAt:    a.radar.MatchedAt,
-		TrackLoading: cloneBoolMap(a.radarTrackLoading),
-		TrackErrors:  cloneStringMap(a.radarTrackErrors),
-		Unfollowed:   append([]subsonic.ArtistRef(nil), a.radarUnfollowed...),
+		Loading:    a.radar.Loading,
+		Loaded:     a.radar.Loaded,
+		Error:      a.radar.Error,
+		FetchedAt:  a.radar.FetchedAt,
+		MatchedAt:  a.radar.MatchedAt,
+		Unfollowed: a.radarUnfollowed,
 	}
+	// Only the Radar page and Settings consume releases, library matches and
+	// cached track lists. Skip cloning them on every unrelated frame.
+	if a.route.Name != "radar" && a.route.Name != "settings" {
+		return state
+	}
+	state.Releases = cloneRadarReleases(a.radar.Releases)
+	state.InLibrary = cloneRadarSongsMap(a.radar.InLibrary)
+	state.Lacking = cloneIntMap(a.radar.Lacking)
+	state.TrackLoading = cloneBoolMap(a.radarTrackLoading)
+	state.TrackErrors = cloneStringMap(a.radarTrackErrors)
 	if len(a.radarTracks) > 0 && len(a.radar.Releases) > 0 {
 		known := make(map[string]bool, len(a.radar.Releases))
 		for _, rel := range a.radar.Releases {
@@ -310,7 +315,7 @@ func (a *App) radarNeedsRefreshLocked(force bool) bool {
 }
 
 func (a *App) loadRadarLocked(force bool) {
-	cfg := a.Cfg.Snapshot()
+	cfg := a.Cfg.View()
 	if !cfg.RadarEnabled {
 		a.radar.Loading = false
 		return
@@ -362,7 +367,7 @@ func (a *App) loadRadarLocked(force bool) {
 		if serverID != "" && a.server.ID != "" && serverID != a.server.ID {
 			return
 		}
-		if !a.Cfg.Snapshot().RadarEnabled {
+		if !a.Cfg.View().RadarEnabled {
 			a.radar.Loading = false
 			return
 		}
@@ -417,7 +422,7 @@ func (a *App) loadRadarLocked(force bool) {
 // RefreshRadar reloads the release radar from the server and Deezer now.
 func (a *App) RefreshRadar() {
 	a.mu.Lock()
-	if a.client != nil && !a.Cfg.Snapshot().OfflineMode {
+	if a.client != nil && !a.Cfg.View().OfflineMode {
 		a.client.ClearCache()
 	}
 	a.loadRadarLocked(true)
@@ -643,7 +648,7 @@ func radarFindReleaseSongs(ctx context.Context, client *subsonic.Client, release
 // force asks for a fresh list even when a recent one is cached.
 func (a *App) LoadRadarTracks(releaseID string, force bool) {
 	a.mu.Lock()
-	if releaseID == "" || !a.Cfg.Snapshot().RadarEnabled {
+	if releaseID == "" || !a.Cfg.View().RadarEnabled {
 		a.mu.Unlock()
 		return
 	}
@@ -791,7 +796,7 @@ func radarQueueAll(state RadarState, tracks map[string]radarTrackCache) []subson
 // server does not have yet. With shuffle the queue order is shuffled.
 func (a *App) PlayRadar(shuffle bool) {
 	a.mu.Lock()
-	if !a.Cfg.Snapshot().RadarEnabled || len(a.radar.Releases) == 0 {
+	if !a.Cfg.View().RadarEnabled || len(a.radar.Releases) == 0 {
 		a.mu.Unlock()
 		return
 	}
@@ -850,7 +855,7 @@ func (a *App) PlayRadar(shuffle bool) {
 // at the top of the release.
 func (a *App) PlayRadarRelease(releaseID, songID string, shuffle bool) {
 	a.mu.Lock()
-	if releaseID == "" || !a.Cfg.Snapshot().RadarEnabled {
+	if releaseID == "" || !a.Cfg.View().RadarEnabled {
 		a.mu.Unlock()
 		return
 	}
@@ -981,7 +986,10 @@ func (a *App) UnfollowRadarArtist(artist subsonic.ArtistRef) {
 		}
 	}
 	if !exists {
-		a.radarUnfollowed = append(a.radarUnfollowed, artist)
+		next := make([]subsonic.ArtistRef, len(a.radarUnfollowed)+1)
+		copy(next, a.radarUnfollowed)
+		next[len(a.radarUnfollowed)] = artist
+		a.radarUnfollowed = next
 	}
 	idSet := map[string]bool{}
 	nameSet := map[string]bool{}

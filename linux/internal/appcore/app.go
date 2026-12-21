@@ -25,7 +25,7 @@ const (
 	AlbumsPageSize    = 30
 	ArtistsPageSize   = 30
 	FavoritesPageSize = 100
-	AppVersion        = "0.13.0"
+	AppVersion        = "0.13.1"
 )
 
 type LogEntry struct {
@@ -293,6 +293,7 @@ type App struct {
 	clipboardSeq       uint64
 
 	coverInFlight map[string]bool
+	coverReady    func()
 
 	lyrics          LyricsState
 	lyricsActive    bool
@@ -368,6 +369,12 @@ type App struct {
 	cacheBytes   int64
 	cacheBytesAt time.Time
 
+	downloadGen       uint64
+	downloadValid     bool
+	downloadJobs      []downloads.Job
+	downloadStats     downloads.Stats
+	downloadedSongIDs map[string]bool
+
 	logs []LogEntry
 
 	stopCh chan struct{}
@@ -397,7 +404,7 @@ func New(paths config.Paths) (*App, error) {
 		route:              RouteState{Name: "home"},
 		now:                time.Now,
 	}
-	cfg := a.Cfg.Snapshot()
+	cfg := a.Cfg.View()
 	a.userVolume = clamp01(cfg.Volume)
 	if a.userVolume == 0 && cfg.Volume == 0 {
 		a.userVolume = 0
@@ -508,22 +515,25 @@ func AccentRGB(hex string) (float64, float64, float64) {
 func (a *App) Snapshot() Snapshot {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	cfg := a.Cfg.Snapshot()
-	fav := make(map[string]bool, len(a.favOverrides))
-	for k, v := range a.favOverrides {
-		fav[k] = v
+	cfg := a.Cfg.View()
+	// Override maps and log/folder/genre slices are copy-on-write or replaced
+	// wholesale when mutated, so the snapshot can share them without cloning
+	// on every frame.
+	fav := a.favOverrides
+	if fav == nil {
+		fav = map[string]bool{}
 	}
-	albumFav := make(map[string]bool, len(a.albumFavOverrides))
-	for k, v := range a.albumFavOverrides {
-		albumFav[k] = v
+	albumFav := a.albumFavOverrides
+	if albumFav == nil {
+		albumFav = map[string]bool{}
 	}
-	artistFav := make(map[string]bool, len(a.artistFavOverrides))
-	for k, v := range a.artistFavOverrides {
-		artistFav[k] = v
+	artistFav := a.artistFavOverrides
+	if artistFav == nil {
+		artistFav = map[string]bool{}
 	}
-	ratings := make(map[string]int, len(a.ratingOverrides))
-	for k, v := range a.ratingOverrides {
-		ratings[k] = v
+	ratings := a.ratingOverrides
+	if ratings == nil {
+		ratings = map[string]int{}
 	}
 	lyricsDoc := a.lyricsDoc
 	accent := cfg.Accent
@@ -535,32 +545,15 @@ func (a *App) Snapshot() Snapshot {
 	lyricsState := a.lyrics
 	lyricsState.Doc = a.lyricsDoc
 	lyricsState.Active = a.lyricsActiveIdx
-	var downloadJobs []downloads.Job
-	var downloadStats downloads.Stats
-	downloadedSongIDs := map[string]bool{}
-	if a.downloads != nil {
-		downloadJobs = a.downloads.Jobs()
-		downloadStats = a.downloads.Stats()
-	}
-	for _, job := range downloadJobs {
-		if job.Status == downloads.StatusCompleted {
-			id := job.SongID
-			if id == "" {
-				id = job.ID
-			}
-			if id != "" {
-				downloadedSongIDs[id] = true
-			}
-		}
-	}
+	downloadJobs, downloadStats, downloadedSongIDs := a.downloadSnapshotLocked()
 	wrappedState := a.wrappedSnapshotLocked()
 	if a.route.Name == "made" && a.songsLoaded && !a.mixesReady {
 		a.generateMixesLocked()
 	}
 	globalSecret := a.Secrets.Get(secrets.GlobalKey)
-	logs := append([]LogEntry(nil), a.logs...)
-	musicFolders := append([]subsonic.MusicFolder(nil), a.musicFolders...)
-	genres := append([]subsonic.GenreEntry(nil), a.genres...)
+	logs := a.logs
+	musicFolders := a.musicFolders
+	genres := a.genres
 	snap := Snapshot{
 		Paths:                  a.Paths,
 		Cfg:                    cfg,
@@ -648,6 +641,36 @@ func (a *App) Snapshot() Snapshot {
 	return snap
 }
 
+func (a *App) downloadSnapshotLocked() ([]downloads.Job, downloads.Stats, map[string]bool) {
+	if a.downloads == nil {
+		return nil, downloads.Stats{}, map[string]bool{}
+	}
+	gen := a.downloads.Generation()
+	if a.downloadValid && a.downloadGen == gen {
+		return a.downloadJobs, a.downloadStats, a.downloadedSongIDs
+	}
+	jobs := a.downloads.Jobs()
+	stats := a.downloads.Stats()
+	ids := make(map[string]bool)
+	for _, job := range jobs {
+		if job.Status == downloads.StatusCompleted {
+			id := job.SongID
+			if id == "" {
+				id = job.ID
+			}
+			if id != "" {
+				ids[id] = true
+			}
+		}
+	}
+	a.downloadGen = gen
+	a.downloadValid = true
+	a.downloadJobs = jobs
+	a.downloadStats = stats
+	a.downloadedSongIDs = ids
+	return jobs, stats, ids
+}
+
 func (a *App) refreshQueueLocked() {
 	a.queueView = a.queue.Ordered()
 }
@@ -657,12 +680,17 @@ func (a *App) appendLogLocked(message string) {
 	if message == "" {
 		return
 	}
-	a.logs = append(a.logs, LogEntry{Time: time.Now(), Message: message})
-	if len(a.logs) > 200 {
-		trimmed := make([]LogEntry, 200)
-		copy(trimmed, a.logs[len(a.logs)-200:])
-		a.logs = trimmed
+	// Copy on write: snapshots may still reference the previous slice.
+	keep := len(a.logs)
+	if keep >= 200 {
+		keep = 199
 	}
+	next := make([]LogEntry, 0, keep+1)
+	if keep > 0 {
+		next = append(next, a.logs[len(a.logs)-keep:]...)
+	}
+	next = append(next, LogEntry{Time: time.Now(), Message: message})
+	a.logs = next
 }
 
 func (a *App) appendLog(message string) {
@@ -1089,7 +1117,7 @@ func (a *App) restorePlaybackStateLocked() {
 	if a.Cfg == nil || a.queue == nil {
 		return
 	}
-	cfg := a.Cfg.Snapshot()
+	cfg := a.Cfg.View()
 	mode := ParseRepeatMode(cfg.Repeat)
 	if len(cfg.LastQueue) > 0 {
 		a.queue.Restore(cfg.LastQueue, cfg.LastTrack, cfg.Shuffle, mode)

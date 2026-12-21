@@ -40,6 +40,16 @@ type settingsPaneDef struct {
 	icon  string
 }
 
+type logLayoutKey struct {
+	count     int
+	width     int
+	firstTime int64
+	firstMsg  string
+	lastTime  int64
+	lastMsg   string
+	metric    unit.Metric
+}
+
 var settingsPaneDefs = []settingsPaneDef{
 	{id: "servers", label: "Servers", icon: "server"},
 	{id: "playback", label: "Playback", icon: "play"},
@@ -906,6 +916,37 @@ func (u *UI) settingsStack(items ...layout.Widget) layout.Widget {
 	return u.vstack(14, items...)
 }
 
+// settingsVirtualRows lays out fixed-height settings rows (with a pixel gap)
+// and culls rows outside the current scroll viewport plus the standard buffer.
+// Row widgets are constructed only for visible indices.
+func (u *UI) settingsVirtualRows(total int, rowHDP float32, gap int, row func(layout.Context, int) layout.Dimensions) layout.Widget {
+	return func(gtx layout.Context) layout.Dimensions {
+		W := gtx.Constraints.Max.X
+		if W <= 0 {
+			W = gtx.Constraints.Min.X
+		}
+		if W <= 0 {
+			W = gtx.Dp(unit.Dp(400))
+		}
+		gtx.Constraints.Min.X = W
+		if total <= 0 {
+			return layout.Dimensions{Size: image.Pt(W, 0)}
+		}
+		rowH := gtx.Dp(unit.Dp(rowHDP))
+		pitch := rowH + gap
+		totalH := total*rowH + maxInt(0, total-1)*gap
+		start, end := u.cullItems(total, 0, pitch, virtualListBufferRows)
+		for i := start; i < end; i++ {
+			idx := i
+			y := idx * pitch
+			withRect(gtx, image.Rect(0, y, W, y+rowH), func(rg layout.Context) layout.Dimensions {
+				return row(rg, idx)
+			})
+		}
+		return layout.Dimensions{Size: image.Pt(W, totalH)}
+	}
+}
+
 // --- 1. Servers ---
 
 func (u *UI) settingsServersPane(snap appcore.Snapshot, th uiTheme) layout.Widget {
@@ -1250,9 +1291,8 @@ func (u *UI) settingsLibraryPane(snap appcore.Snapshot, th uiTheme) layout.Widge
 		for _, f := range folders {
 			allIDs = append(allIDs, f.ID)
 		}
-		children := make([]layout.Widget, 0, len(folders)+1)
-		for _, f := range folders {
-			folder := f
+		folderList := u.settingsVirtualRows(len(folders), 46, 10, func(rg layout.Context, idx int) layout.Dimensions {
+			folder := folders[idx]
 			selected := len(cfg.SelectedMusicFolderIDs) == 0
 			if !selected {
 				for _, id := range cfg.SelectedMusicFolderIDs {
@@ -1297,9 +1337,17 @@ func (u *UI) settingsLibraryPane(snap appcore.Snapshot, th uiTheme) layout.Widge
 				}
 				u.core.SetSelectedMusicFolders(ids)
 			}
-			children = append(children, u.settingsToggleRow(fmt.Sprintf("settings:library:folder:%d", folder.ID), title, "", selected, th, onToggle))
+			rowW := rg.Constraints.Max.X
+			d := u.settingsToggleRow(fmt.Sprintf("settings:library:folder:%d", folder.ID), title, "", selected, th, onToggle)(rg)
+			if d.Size.X < rowW {
+				d.Size.X = rowW
+			}
+			return d
+		})
+		children := []layout.Widget{
+			folderList,
+			u.settingsNote(i18n.T("Choose which music folders from your server Aura Crossplatform should use."), colMuted),
 		}
-		children = append(children, u.settingsNote(i18n.T("Choose which music folders from your server Aura Crossplatform should use."), colMuted))
 		items = append(items, u.settingsCard(i18n.T("Music Folders"), children...))
 	}
 
@@ -1338,6 +1386,7 @@ func (u *UI) settingsLibraryPane(snap appcore.Snapshot, th uiTheme) layout.Widge
 			u.drawTextRow(gtx, image.Rect(0, 0, W, gtx.Dp(unit.Dp(26))), scanTitle, textOptions{size: 15, color: colText, bold: true})
 			u.drawTextRow(gtx, image.Rect(0, gtx.Dp(unit.Dp(24)), W, gtx.Dp(unit.Dp(44))), scanDetail, textOptions{size: 12, color: colTextDim})
 			if snap.Scan.Scanning {
+				u.needsAnimation = true
 				barY := gtx.Dp(unit.Dp(48))
 				barH := gtx.Dp(unit.Dp(5))
 				if barH < 3 {
@@ -1726,19 +1775,26 @@ func (u *UI) settingsMadePane(snap appcore.Snapshot, th uiTheme) layout.Widget {
 			}
 			return strings.ToLower(genres[i].Value) < strings.ToLower(genres[j].Value)
 		})
-		genreChildren := []layout.Widget{automatic}
-		if len(genres) == 0 {
-			genreChildren = append(genreChildren, u.settingsNote(i18n.T("No genres with enough songs yet."), colTextDim))
+		genreRows := 0
+		if len(genres) > 0 {
+			genreRows = len(genres) + 1
+		}
+		genreChildren := []layout.Widget{}
+		if genreRows == 0 {
+			genreChildren = append(genreChildren, automatic, u.settingsNote(i18n.T("No genres with enough songs yet."), colTextDim))
 		} else {
-			for _, g := range genres {
-				genre := g
+			genreList := u.settingsVirtualRows(genreRows, 52, 10, func(rg layout.Context, idx int) layout.Dimensions {
+				if idx == 0 {
+					return automatic(rg)
+				}
+				genre := genres[idx-1]
 				value := strings.TrimSpace(genre.Value)
 				detail := ""
 				if genre.SongCount > 0 {
 					detail = i18n.NSongs(genre.SongCount)
 				}
 				checked := settingsContainsString(mp.Genres, value)
-				genreChildren = append(genreChildren, u.settingsCheckRow(fmt.Sprintf("settings:made:genre:%s", value), value, detail, checked, th, func() {
+				return u.settingsCheckRow(fmt.Sprintf("settings:made:genre:%s", value), value, detail, checked, th, func() {
 					next := mp
 					if checked {
 						out := make([]string, 0, len(next.Genres))
@@ -1757,8 +1813,9 @@ func (u *UI) settingsMadePane(snap appcore.Snapshot, th uiTheme) layout.Widget {
 						next.Genres = nil
 					}
 					setMP(next)
-				}))
-			}
+				})(rg)
+			})
+			genreChildren = append(genreChildren, genreList)
 		}
 		genreChildren = append(genreChildren, u.settingsNote(i18n.T("Automatic makes a mix for each of the four genres you play and like most. Tick genres to choose them yourself."), colMuted))
 		items = append(items, u.settingsCard(i18n.T("Genres"), genreChildren...))
@@ -1933,39 +1990,49 @@ func (u *UI) drawSettingsGenrePickerOverlay(gtx layout.Context, snap appcore.Sna
 		})
 		lw := size.X - 2*pad
 		withRect(pg, image.Rect(pad, listTop, pad+lw, listTop+listH), func(lg layout.Context) layout.Dimensions {
-			u.scrollArea(lg, "settings:made:genre-picker:scroll", func(cg layout.Context) layout.Dimensions {
-				cw := cg.Constraints.Max.X
-				if cw <= 0 {
-					cw = lw
-				}
-				if len(available) == 0 {
-					u.drawTextFlow(cg, 6, 8, cw-12, i18n.T("No genres available to leave out."), textOptions{size: 13, color: colTextDim, wrapWords: true})
-					return layout.Dimensions{Size: image.Pt(cw, cg.Dp(unit.Dp(40)))}
-				}
-				rowH := cg.Dp(unit.Dp(38))
-				yy := 0
-				for _, value := range available {
-					v := value
-					r := image.Rect(0, yy, cw, yy+rowH)
-					withRect(cg, r, func(rg layout.Context) layout.Dimensions {
-						_, cc := u.clickable(rg, fmt.Sprintf("settings:made:genre-picker:item:%s", v), func(ig layout.Context) layout.Dimensions {
-							u.drawTextRow(ig, image.Rect(10, 0, r.Dx()-10, r.Dy()), v, textOptions{size: 14, color: colText})
+			rowH := lg.Dp(unit.Dp(38))
+			u.virtualScrollArea(lg, "settings:made:genre-picker:scroll",
+				func(contentW, viewportH int) int {
+					if contentW <= 0 {
+						contentW = lw
+					}
+					if len(available) == 0 {
+						return lg.Dp(unit.Dp(40))
+					}
+					return len(available) * rowH
+				},
+				func(cg layout.Context, off, contentW, viewportH int) {
+					cw := contentW
+					if cw <= 0 {
+						cw = lw
+					}
+					if len(available) == 0 {
+						u.drawTextFlow(cg, 6, 8, cw-12, i18n.T("No genres available to leave out."), textOptions{size: 13, color: colTextDim, wrapWords: true})
+						return
+					}
+					startIdx, endIdx := u.cullItems(len(available), 0, rowH, virtualListBufferRows)
+					for idx := startIdx; idx < endIdx; idx++ {
+						value := available[idx]
+						v := value
+						yy := idx * rowH
+						r := image.Rect(0, yy, cw, yy+rowH)
+						withRect(cg, r, func(rg layout.Context) layout.Dimensions {
+							_, cc := u.clickable(rg, fmt.Sprintf("settings:made:genre-picker:item:%s", v), func(ig layout.Context) layout.Dimensions {
+								u.drawTextRow(ig, image.Rect(10, 0, r.Dx()-10, r.Dy()), v, textOptions{size: 14, color: colText})
+								return layout.Dimensions{Size: r.Size()}
+							}, func(ig layout.Context, sz image.Point, c *clickArea) {
+								fillHoverRRect(ig, image.Rectangle{Max: sz}, 8, hoverA(0x0C), c.hoverT())
+							})
+							if cc.clicked {
+								next := snap.Cfg.MixPreferences
+								next.ExcludedGenres = append(append([]string(nil), next.ExcludedGenres...), v)
+								u.core.SetMixPreferences(next)
+								u.settingsGenrePickerOpen = false
+							}
 							return layout.Dimensions{Size: r.Size()}
-						}, func(ig layout.Context, sz image.Point, c *clickArea) {
-							fillHoverRRect(ig, image.Rectangle{Max: sz}, 8, hoverA(0x0C), c.hoverT())
 						})
-						if cc.clicked {
-							next := snap.Cfg.MixPreferences
-							next.ExcludedGenres = append(append([]string(nil), next.ExcludedGenres...), v)
-							u.core.SetMixPreferences(next)
-							u.settingsGenrePickerOpen = false
-						}
-						return layout.Dimensions{Size: r.Size()}
-					})
-					yy += rowH
-				}
-				return layout.Dimensions{Size: image.Pt(cw, yy)}
-			})
+					}
+				})
 			return layout.Dimensions{Size: image.Pt(lw, listH)}
 		})
 	})
@@ -2375,6 +2442,93 @@ func (u *UI) settingsLogLine(entry appcore.LogEntry) layout.Widget {
 	}
 }
 
+func (u *UI) measureMonoHeight(gtx layout.Context, txt string, width int, maxLines int) int {
+	u.measureOps.Reset()
+	cg := gtx
+	cg.Ops = &u.measureOps
+	if width < 20 {
+		width = 20
+	}
+	cg.Constraints = layout.Constraints{Min: image.Pt(width, 0), Max: image.Pt(width, 1<<18)}
+	d := u.drawMonoText(cg, txt, 11, colTextDim, maxLines)
+	return d.Size.Y
+}
+
+// settingsLogList draws only the log rows intersecting the current scrolling
+// viewport (plus the standard buffer). Row heights are cached because log
+// entries can wrap to up to six lines.
+func (u *UI) settingsLogList(snap appcore.Snapshot) layout.Widget {
+	return func(gtx layout.Context) layout.Dimensions {
+		W := gtx.Constraints.Max.X
+		if W <= 0 {
+			W = gtx.Constraints.Min.X
+		}
+		if W <= 0 {
+			W = gtx.Dp(unit.Dp(400))
+		}
+		gtx.Constraints.Min.X = W
+		logs := snap.Logs
+		n := len(logs)
+		if n == 0 {
+			return layout.Dimensions{Size: image.Pt(W, 0)}
+		}
+		spacing := gtx.Dp(unit.Dp(4))
+		timeW := gtx.Dp(unit.Dp(66))
+		gap := gtx.Dp(unit.Dp(8))
+		mw := maxInt(40, W-timeW-gap)
+		key := logLayoutKey{
+			count: n, width: W, metric: gtx.Metric,
+			firstTime: logs[0].Time.UnixNano(), firstMsg: logs[0].Message,
+			lastTime: logs[n-1].Time.UnixNano(), lastMsg: logs[n-1].Message,
+		}
+		if !u.logLayoutValid || u.logLayoutKey != key {
+			heights := make([]int, n)
+			offsets := make([]int, n+1)
+			for i := 0; i < n; i++ {
+				entry := logs[n-1-i]
+				td := u.measureMonoHeight(gtx, entry.Time.Format("15:04:05"), timeW, 1)
+				md := u.measureMonoHeight(gtx, entry.Message, mw, 6)
+				h := maxInt(td, md)
+				if h <= 0 {
+					h = gtx.Dp(unit.Dp(16))
+				}
+				heights[i] = h
+				offsets[i+1] = offsets[i] + h + spacing
+			}
+			u.logLayout = lyricLayout{heights: heights, offsets: offsets}
+			u.logLayoutKey = key
+			u.logLayoutValid = true
+		}
+		logLayout := u.logLayout
+		total := logLayout.offsets[n] - spacing
+		start, end := 0, n
+		if u.renderViewportActive {
+			relTop := u.renderViewportOff - u.layoutOriginY
+			relBottom := relTop + u.renderViewportH
+			first := sort.Search(n, func(i int) bool {
+				return logLayout.offsets[i]+logLayout.heights[i] >= relTop
+			})
+			last := sort.Search(n, func(i int) bool {
+				return logLayout.offsets[i] >= relBottom
+			})
+			if last < first {
+				last = first
+			}
+			start = maxInt(0, first-virtualListBufferRows)
+			end = minInt(n, last+virtualListBufferRows)
+		}
+		for i := start; i < end; i++ {
+			entry := logs[n-1-i]
+			y := logLayout.offsets[i]
+			h := logLayout.heights[i]
+			withRect(gtx, image.Rect(0, y, W, y+h), func(rg layout.Context) layout.Dimensions {
+				return u.settingsLogLine(entry)(rg)
+			})
+		}
+		return layout.Dimensions{Size: image.Pt(W, total)}
+	}
+}
+
 func (u *UI) settingsDeveloperPane(snap appcore.Snapshot, th uiTheme) layout.Widget {
 	cfg := snap.Cfg
 	host := strings.TrimSpace(cfg.ExternalServiceURL)
@@ -2439,12 +2593,7 @@ func (u *UI) settingsDeveloperPane(snap appcore.Snapshot, th uiTheme) layout.Wid
 		if len(snap.Logs) == 0 {
 			logChildren = append(logChildren, u.settingsNote(i18n.T("No logs yet"), colTextDim))
 		} else {
-			logsWidgets := make([]layout.Widget, 0, len(snap.Logs))
-			for i := len(snap.Logs) - 1; i >= 0; i-- {
-				logsWidgets = append(logsWidgets, u.settingsLogLine(snap.Logs[i]))
-			}
-			logList := u.vstack(4, logsWidgets...)
-			logChildren = append(logChildren, logList)
+			logChildren = append(logChildren, u.settingsLogList(snap))
 		}
 		copyAll := func() {
 			lines := make([]string, 0, len(snap.Logs))

@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -53,6 +54,14 @@ type Manager struct {
 	cancel context.CancelFunc
 	wake   chan struct{}
 	wg     sync.WaitGroup
+
+	generation atomic.Uint64
+}
+
+// Generation increments whenever the observable download state changes,
+// allowing callers to cache expensive snapshots without polling every job.
+func (m *Manager) Generation() uint64 {
+	return m.generation.Load()
 }
 
 // NewManager creates (or reopens) a download manager rooted at dir. dir is the
@@ -184,6 +193,7 @@ func (m *Manager) saveLocked() error {
 }
 
 func (m *Manager) saveUnlocked() error {
+	m.generation.Add(1)
 	st := persistedState{Version: stateVersion, Jobs: make([]*entry, 0, len(m.order))}
 	for _, id := range m.order {
 		if e, ok := m.jobs[id]; ok {

@@ -8,7 +8,7 @@ func (a *App) applyEQLocked() {
 	if a.Cfg == nil {
 		return
 	}
-	cfg := a.Cfg.Snapshot()
+	cfg := a.Cfg.View()
 	gains := config.EQPresetBands(cfg.EQPreset, cfg.EQCustomBands)
 	slice := gains[:]
 	if a.player != nil {
@@ -41,7 +41,7 @@ func (a *App) PreviewEQBand(index int, gain float64) {
 	if a.Cfg == nil {
 		return
 	}
-	cfg := a.Cfg.Snapshot()
+	cfg := a.Cfg.View()
 	bands := config.EQPresetBands(cfg.EQPreset, cfg.EQCustomBands)
 	bands[index] = config.NormalizeEQGain(gain)
 	custom := make([]float64, config.EqualizerBandCount)

@@ -90,6 +90,9 @@ var (
 	NewDirect3D11Device func(api Direct3D11) (Device, error)
 	NewMetalDevice      func(api Metal) (Device, error)
 	NewVulkanDevice     func(api Vulkan) (Device, error)
+
+	// MemoryUsage reports bytes of device memory allocated by the active backend.
+	MemoryUsage func() (uint64, bool)
 )
 
 // NewDevice creates a new Device given the api.

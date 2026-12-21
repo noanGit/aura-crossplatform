@@ -295,7 +295,7 @@ func (a *App) updateLyricsTimeLocked(positionMS int64) {
 	}
 	offset := 0.0
 	if a.Cfg != nil {
-		offset = clampLyricsOffset(a.Cfg.Snapshot().LyricsOffset)
+		offset = clampLyricsOffset(a.Cfg.View().LyricsOffset)
 	}
 	seconds := float64(positionMS)/1000 + offset
 	active := 0

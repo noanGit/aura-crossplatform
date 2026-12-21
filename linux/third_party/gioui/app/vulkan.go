@@ -28,6 +28,7 @@ type vkContext struct {
 	fbos       []vk.Framebuffer
 	format     vk.Format
 	presentIdx int
+	swapBytes  uint64
 }
 
 func newVulkanContext(inst vk.Instance, surf vk.Surface) (*vkContext, error) {
@@ -157,6 +158,10 @@ func (c *vkContext) destroySwapchain() {
 	vk.DeviceWaitIdle(c.dev)
 
 	c.destroyImageViews()
+	if c.swapBytes > 0 {
+		vk.SubExternalMemory(c.swapBytes)
+		c.swapBytes = 0
+	}
 	if c.swchain != 0 {
 		vk.DestroySwapchain(c.dev, c.swchain)
 		c.swchain = 0
@@ -182,12 +187,21 @@ func (c *vkContext) refresh(surf vk.Surface, width, height int) error {
 		vk.DestroySwapchain(c.dev, c.swchain)
 		c.swchain = 0
 	}
+	if c.swapBytes > 0 {
+		vk.SubExternalMemory(c.swapBytes)
+		c.swapBytes = 0
+	}
 	if err := mapSurfaceErr(err); err != nil {
 		return err
 	}
 	c.swchain = swchain
 	c.imgs = imgs
 	c.format = format
+	if len(imgs) > 0 {
+		// Approximate the swapchain image backing store (RGBA8/BGRA8 class).
+		c.swapBytes = uint64(width) * uint64(height) * 4 * uint64(len(imgs))
+		vk.AddExternalMemory(c.swapBytes)
+	}
 	pass, err := vk.CreateRenderPass(
 		c.dev,
 		format,

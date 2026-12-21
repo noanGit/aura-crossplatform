@@ -60,7 +60,7 @@ func (a *App) refreshWrappedLocked(force bool) {
 }
 
 func (a *App) wrappedSnapshotLocked() WrappedState {
-	if a.route.Name == "wrapped" || (a.route.Name == "home" && a.Cfg.Snapshot().WrappedShowOnHome) {
+	if a.route.Name == "wrapped" || (a.route.Name == "home" && a.Cfg.View().WrappedShowOnHome) {
 		a.refreshWrappedLocked(false)
 	}
 	return a.wrapped

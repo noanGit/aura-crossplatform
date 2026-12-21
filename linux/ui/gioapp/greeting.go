@@ -308,6 +308,13 @@ func (u *UI) homeGreetingWidget(snap appcore.Snapshot) layout.Widget {
 			elapsed = 0
 		}
 		titleAlpha, titleRise, statsAlpha, statsRise := greetingEntranceSample(elapsed, st.enterReduced)
+		enterDur := greetingEnterStatsDelay + greetingEnterStatsDur
+		if st.enterReduced {
+			enterDur = greetingEnterReducedDur
+		}
+		if elapsed < enterDur {
+			u.needsAnimation = true
+		}
 		titleOffset := int(math.Round(titleRise * float64(gtx.Dp(unit.Dp(greetingEnterTitleRiseDP)))))
 		statsOffset := int(math.Round(statsRise * float64(gtx.Dp(unit.Dp(greetingEnterStatsRiseDP)))))
 
@@ -325,6 +332,7 @@ func (u *UI) homeGreetingWidget(snap appcore.Snapshot) layout.Widget {
 			if p >= 1 {
 				st.transActive = false
 			} else {
+				u.needsAnimation = true
 				return u.drawGreetingTransition(gtx, width, st, p, titleAlpha, titleOffset, statsAlpha, statsOffset)
 			}
 		}

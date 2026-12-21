@@ -22,6 +22,26 @@ func CoverFileName(coverID string, size int) string {
 
 // CoverPath returns the cached cover file path if it exists, otherwise
 // schedules an asynchronous download and returns "".
+// SetCoverReadyCallback registers a function invoked when an asynchronous
+// cover download finishes, so the UI can refresh placeholders promptly.
+func (a *App) SetCoverReadyCallback(fn func()) {
+	if a == nil {
+		return
+	}
+	a.mu.Lock()
+	a.coverReady = fn
+	a.mu.Unlock()
+}
+
+func (a *App) notifyCoverReady() {
+	a.mu.Lock()
+	fn := a.coverReady
+	a.mu.Unlock()
+	if fn != nil {
+		fn()
+	}
+}
+
 func (a *App) CoverPath(coverID string, size int) string {
 	if coverID == "" {
 		return ""
@@ -61,10 +81,14 @@ func (a *App) CoverPath(coverID string, size int) string {
 }
 
 func (a *App) fetchCover(client *subsonic.Client, coverID string, size int, path, key string) {
+	ready := false
 	defer func() {
 		a.mu.Lock()
 		delete(a.coverInFlight, key)
 		a.mu.Unlock()
+		if ready {
+			a.notifyCoverReady()
+		}
 	}()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -96,6 +120,7 @@ func (a *App) fetchCover(client *subsonic.Client, coverID string, size int, path
 	if err := os.Rename(tmpName, path); err != nil {
 		return
 	}
+	ready = true
 }
 
 var remoteCoverHTTPClient = &http.Client{Timeout: 15 * time.Second}
@@ -124,10 +149,14 @@ func writeCoverFile(path string, data []byte) error {
 // fetchRemoteCover caches a catalogue cover URL (for example Deezer artwork)
 // beside the server's covers, without sending the server's auth headers.
 func (a *App) fetchRemoteCover(rawURL, path, key string) {
+	ready := false
 	defer func() {
 		a.mu.Lock()
 		delete(a.coverInFlight, key)
 		a.mu.Unlock()
+		if ready {
+			a.notifyCoverReady()
+		}
 	}()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -150,7 +179,9 @@ func (a *App) fetchRemoteCover(rawURL, path, key string) {
 	if err != nil || len(data) == 0 {
 		return
 	}
-	_ = writeCoverFile(path, data)
+	if writeCoverFile(path, data) == nil {
+		ready = true
+	}
 }
 
 // CoverPathForSong resolves a song's cover ID, falling back to album/track IDs.

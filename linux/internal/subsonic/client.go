@@ -45,6 +45,9 @@ type Client struct {
 
 	inflightMu sync.Mutex
 	inflight   map[string]*inflightCall
+
+	pruneMu   sync.Mutex
+	lastPrune time.Time
 }
 
 type inflightCall struct {

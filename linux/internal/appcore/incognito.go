@@ -8,7 +8,7 @@ func (a *App) incognitoEnabled() bool {
 	if a == nil || a.Cfg == nil {
 		return false
 	}
-	return a.Cfg.Snapshot().IncognitoEnabled()
+	return a.Cfg.View().IncognitoEnabled()
 }
 
 // resetTrackTrackingLocked prepares the per-track submission flags and starts

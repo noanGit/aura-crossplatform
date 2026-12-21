@@ -50,10 +50,12 @@ func (u *UI) sendUpdateEvent(ev updateEvent, blocking bool) {
 	}
 	if blocking {
 		u.update.events <- ev
+		u.requestRedraw()
 		return
 	}
 	select {
 	case u.update.events <- ev:
+		u.requestRedraw()
 	default:
 	}
 }

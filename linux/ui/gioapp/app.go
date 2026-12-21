@@ -5,9 +5,11 @@ import (
 	"image"
 	"image/color"
 	"io"
+	"os"
 	"runtime/debug"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/noanGit/aura-crossplatform/linux/internal/appcore"
@@ -68,12 +70,28 @@ type UI struct {
 	lists            map[string]*layout.List
 
 	homeShelfPages map[string]int
+	pageWindows    map[string]*pageCoverWindow
+	coverReady     atomic.Bool
+	coverRefresh   bool
 	greeting       greetingAnimState
 	splash         splashState
 
 	coverCacheMu sync.Mutex
-	coverCache   map[string]*coverCacheState
-	tintCache    map[string]color.NRGBA
+	coverCache   *lruCache[string, *coverCacheState]
+	tintCache    *lruCache[string, color.NRGBA]
+	tintPending  map[string]bool
+
+	// per-frame scheduling / text measurement caches
+	needsAnimation bool
+	invalidateOnce bool
+	textMetrics    *lruCache[textMeasureKey, image.Point]
+	measureOps     op.Ops
+
+	gridCache gridCacheState
+
+	logLayoutValid bool
+	logLayoutKey   logLayoutKey
+	logLayout      lyricLayout
 
 	// root pointer tracker (global window coordinates)
 	rootPointer struct {
@@ -89,6 +107,7 @@ type UI struct {
 	sidebarOpen        bool
 	sidebarInitialized bool
 	narrow             bool
+	windowMinimized    bool
 	lastWidth          int
 	lastHeight         int
 	lastRouteKey       string
@@ -128,7 +147,7 @@ type UI struct {
 	layoutOriginY        int
 
 	// lyrics view cache
-	lyricMetrics    map[string][]int
+	lyricMetrics    map[string]lyricLayout
 	lyricSync       map[string]lyricSyncState
 	lyricManual     map[string]time.Time
 	lyricPrevActive int
@@ -201,6 +220,14 @@ type UI struct {
 
 	// equalizer band faders
 	eqFaderStates [config.EqualizerBandCount]eqFaderState
+
+	// --debug performance overlay
+	debugEnabled   bool
+	debugSampler   *debugSampler
+	debugFPS       float64
+	debugFPSAccum  time.Duration
+	debugFPSCount  int
+	debugLastFrame time.Time
 }
 
 func Run() (code int) {
@@ -212,6 +239,7 @@ func Run() (code int) {
 		}
 	}()
 	appcore.PanicReporter = reportFatal
+	debugMode := debugFlagEnabled(os.Args[1:])
 	paths := config.DefaultPaths()
 	core, err := appcore.New(paths)
 	if err != nil {
@@ -220,6 +248,11 @@ func Run() (code int) {
 	}
 	i18n.Init(core.Snapshot().Cfg.Language)
 	ui := newUI(core)
+	ui.debugEnabled = debugMode
+	if debugMode {
+		ui.debugSampler = newDebugSampler()
+		defer ui.debugSampler.Close()
+	}
 	app.ID = "dev.noan.Aura.Crossplatform"
 	app.Icon = loadWindowIcons()
 	initialWindow, restoreMode := restoredWindowState(core.Snapshot().Cfg)
@@ -247,6 +280,8 @@ func Run() (code int) {
 		switch e := e.(type) {
 		case app.ConfigEvent:
 			ui.observeWindowConfig(e.Config, saver)
+			ui.windowMinimized = e.Config.Mode == app.Minimized
+			ui.window.Invalidate()
 		case app.DestroyEvent:
 			saver.flushNow()
 			core.Close()
@@ -281,7 +316,7 @@ func Run() (code int) {
 }
 
 func newUI(core *appcore.App) *UI {
-	return &UI{
+	u := &UI{
 		core:           core,
 		shaper:         text.NewShaper(text.WithCollection(loadFonts()), text.NoSystemFonts()),
 		images:         newImageStore(),
@@ -291,10 +326,13 @@ func newUI(core *appcore.App) *UI {
 		scrolls:        map[string]*scrollState{},
 		lists:          map[string]*layout.List{},
 		homeShelfPages: map[string]int{},
-		coverCache:     map[string]*coverCacheState{},
-		tintCache:      map[string]color.NRGBA{},
+		pageWindows:    map[string]*pageCoverWindow{},
+		coverCache:     newLRU[string, *coverCacheState](512),
+		tintCache:      newLRU[string, color.NRGBA](256),
+		tintPending:    map[string]bool{},
+		textMetrics:    newLRU[textMeasureKey, image.Point](2048),
 		scrollRequests: map[string]float32{},
-		lyricMetrics:   map[string][]int{},
+		lyricMetrics:   map[string]lyricLayout{},
 		lyricSync:      map[string]lyricSyncState{},
 		lyricManual:    map[string]time.Time{},
 		sidebarOpen:    true,
@@ -303,6 +341,21 @@ func newUI(core *appcore.App) *UI {
 		settingsPane:   "servers",
 		settingsInit:   map[string]bool{},
 		update:         newUpdateUIState(),
+	}
+	u.images.async = true
+	u.images.onReady = u.requestRedraw
+	if core != nil {
+		core.SetCoverReadyCallback(func() {
+			u.coverReady.Store(true)
+			u.requestRedraw()
+		})
+	}
+	return u
+}
+
+func (u *UI) requestRedraw() {
+	if u.window != nil {
+		u.window.Invalidate()
 	}
 }
 
@@ -334,6 +387,12 @@ func (u *UI) Frame(gtx layout.Context) {
 	u.haveWindowMetric = true
 	u.frameID++
 	defer u.clearStaleClickStates()
+	u.needsAnimation = false
+	u.invalidateOnce = false
+	u.coverRefresh = u.coverReady.Swap(false)
+	if u.debugEnabled {
+		u.updateDebugFPS(gtx.Now)
+	}
 	snap := u.core.Snapshot()
 	u.syncTitleBar(snap)
 	u.syncMadeSelection(snap)
@@ -369,7 +428,12 @@ func (u *UI) Frame(gtx layout.Context) {
 	splashAlpha := u.splashOpacity(splashNow)
 	if u.splashOpaque() || (splashAlpha >= 0.999 && !u.splash.done) {
 		u.drawSplashOverlay(gtx, splashNow, w, h, snap, false)
-		gtx.Execute(op.InvalidateCmd{At: gtx.Now.Add(time.Second / 60)})
+		if u.debugEnabled {
+			u.drawDebugOverlay(gtx, w, h)
+		}
+		if !u.windowMinimized {
+			gtx.Execute(op.InvalidateCmd{At: gtx.Now.Add(time.Second / 60)})
+		}
 		return
 	}
 
@@ -410,6 +474,9 @@ func (u *UI) Frame(gtx layout.Context) {
 		u.npAlpha = clampF(u.npAlpha+float32(dt.Seconds())/0.28, 0, 1)
 	} else if u.npAlpha > target {
 		u.npAlpha = clampF(u.npAlpha-float32(dt.Seconds())/0.28, 0, 1)
+	}
+	if u.npAlpha != target {
+		u.needsAnimation = true
 	}
 
 	// Now Playing replaces the library/sidebar area above the player bar, like
@@ -472,12 +539,78 @@ func (u *UI) Frame(gtx layout.Context) {
 	if !u.splash.done {
 		u.drawSplashOverlay(gtx, splashNow, w, h, snap, true)
 	}
+	if u.debugEnabled {
+		u.drawDebugOverlay(gtx, w, h)
+	}
 
 	// register global pointer tracker last so it sees all events, but passes them through
 	u.registerRootPointer(gtx, w, h)
 
-	// keep animations frame-driven at 60fps
-	gtx.Execute(op.InvalidateCmd{At: gtx.Now.Add(time.Second / 60)})
+	u.prunePageCoverWindows()
+	u.scheduleNextFrame(gtx, snap)
+}
+
+// scheduleNextFrame replaces the old unconditional 60 fps redraw loop. The
+// animated aurora stays at 60 fps whenever a visible window is showing it;
+// otherwise frames are driven by input, active animations, playback and
+// background loading state.
+func (u *UI) scheduleNextFrame(gtx layout.Context, snap appcore.Snapshot) {
+	const frame60 = time.Second / 60
+	if u.invalidateOnce {
+		u.invalidateOnce = false
+		gtx.Execute(op.InvalidateCmd{})
+		return
+	}
+	if u.needsAnimation {
+		gtx.Execute(op.InvalidateCmd{At: gtx.Now.Add(frame60)})
+		return
+	}
+	if !u.windowMinimized && !lightThemeActive {
+		// The aurora background is a continuous 60 fps animation whenever the
+		// window is on screen.
+		gtx.Execute(op.InvalidateCmd{At: gtx.Now.Add(frame60)})
+		return
+	}
+	delay := u.pollDelay(snap)
+	if !u.downloadsConfirmDeadline.IsZero() {
+		d := u.downloadsConfirmDeadline.Sub(gtx.Now)
+		if d < 0 {
+			d = 0
+		}
+		if delay == 0 || d < delay {
+			delay = d
+		}
+	}
+	if u.debugEnabled && !u.windowMinimized {
+		const overlayRefresh = 250 * time.Millisecond
+		if delay == 0 || delay > overlayRefresh {
+			delay = overlayRefresh
+		}
+	}
+	if delay > 0 {
+		if delay < frame60 {
+			delay = frame60
+		}
+		gtx.Execute(op.InvalidateCmd{At: gtx.Now.Add(delay)})
+	}
+}
+
+func (u *UI) pollDelay(snap appcore.Snapshot) time.Duration {
+	if snap.CurrentSong != nil && (snap.Playing || snap.CrossfadeActive) {
+		return 50 * time.Millisecond
+	}
+	if snap.Connecting || snap.Home.Loading || snap.Search.Loading || snap.PlaylistsLoading ||
+		snap.Detail.Loading || snap.Lyrics.Loading || snap.TrackInfo.Loading || snap.Share.Loading ||
+		snap.Radar.Loading || len(snap.Radar.TrackLoading) > 0 ||
+		snap.DownloadStats.Active > 0 || snap.DownloadStats.Waiting > 0 ||
+		snap.Scan.Scanning || snap.LastfmConnecting || snap.GeminiChecking || snap.LyricsServerTesting ||
+		u.update.downloading {
+		return 100 * time.Millisecond
+	}
+	if snap.PrefetchStarted && (!snap.AlbumsLoaded || !snap.SongsLoaded || !snap.ArtistsLoaded || !snap.FavoritesLoaded) {
+		return 150 * time.Millisecond
+	}
+	return 0
 }
 
 func (u *UI) anyEditorFocused(gtx layout.Context) bool {
@@ -533,6 +666,7 @@ func (u *UI) handleGlobalKeys(gtx layout.Context) {
 		if !ok || ke.State != key.Press {
 			continue
 		}
+		u.invalidateOnce = true
 		snap := u.core.Snapshot()
 		switch {
 		case ke.Name == "F" && ke.Modifiers == key.ModShortcut:
@@ -645,6 +779,7 @@ func (u *UI) readRootPointer(gtx layout.Context) {
 		u.rootPointer.pos = pe.Position
 		u.rootPointer.init = true
 		if pe.Kind == pointer.Press && pe.Buttons == pointer.ButtonPrimary {
+			u.invalidateOnce = true
 			pt := image.Pt(int(pe.Position.X), int(pe.Position.Y))
 			// A click outside a page-number field clears its focus. If the click
 			// lands inside a pager field, widget.Editor requests focus again
@@ -737,6 +872,9 @@ func (u *UI) drawShell(gtx layout.Context, snap appcore.Snapshot, w, h int) {
 	if pageRect.Dx() > 10 && pageRect.Dy() > 10 {
 		withRect(gtx, pageRect, func(gtx layout.Context) layout.Dimensions {
 			fade := clampF(float32(gtx.Now.Sub(u.routeFadeStart).Seconds()/0.22), 0, 1)
+			if fade < 0.99 {
+				u.needsAnimation = true
+			}
 			var stack paint.OpacityStack
 			if fade < 0.99 {
 				stack = paint.PushOpacity(gtx.Ops, fade)

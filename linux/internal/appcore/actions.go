@@ -44,7 +44,7 @@ func (a *App) songStreamLocked(song subsonic.Song, timeOffset int) (string, map[
 	if preview := strings.TrimSpace(song.PreviewURL); preview != "" {
 		return preview, nil, nil
 	}
-	cfg := a.Cfg.Snapshot()
+	cfg := a.Cfg.View()
 	if cfg.OfflineMode {
 		return "", nil, errOfflineNotDownloaded
 	}
@@ -66,7 +66,7 @@ func (a *App) songStreamLocked(song subsonic.Song, timeOffset int) (string, map[
 func (a *App) fadeDurationLocked() time.Duration {
 	ms := 50
 	if a.Cfg != nil {
-		ms = a.Cfg.Snapshot().FadeMS
+		ms = a.Cfg.View().FadeMS
 	}
 	if ms < 0 {
 		ms = 0
@@ -81,7 +81,7 @@ func (a *App) crossfadeDurationLocked() time.Duration {
 	if a.Cfg == nil {
 		return 0
 	}
-	cfg := a.Cfg.Snapshot()
+	cfg := a.Cfg.View()
 	if !cfg.Crossfade || cfg.CrossfadeSec <= 0 {
 		return 0
 	}
@@ -125,7 +125,7 @@ func (a *App) replayGainFactorLocked(song *subsonic.Song) float64 {
 	if a.Cfg == nil {
 		return 1
 	}
-	return replayGainFactor(song, a.Cfg.Snapshot().ReplayGain)
+	return replayGainFactor(song, a.Cfg.View().ReplayGain)
 }
 
 func (a *App) setPlayerVolumeLocked(player *audio.Player, volume float64, song *subsonic.Song) {
@@ -385,7 +385,7 @@ func (a *App) maybeStartCrossfadeLocked(pos, dur int64) {
 	if a.crossfadeActive || !a.isPlaying || a.currentSong == nil || a.client == nil {
 		return
 	}
-	cfg := a.Cfg.Snapshot()
+	cfg := a.Cfg.View()
 	if !cfg.Crossfade || cfg.CrossfadeSec <= 0 {
 		return
 	}
@@ -624,7 +624,7 @@ func (a *App) seekSecondsLocked(seconds float64) {
 		return
 	}
 	if a.streamBaseMS == 0 {
-		if tryPlayerSeekFirst(*a.currentSong, a.Cfg.Snapshot()) && a.player.Seek(seconds) {
+		if tryPlayerSeekFirst(*a.currentSong, a.Cfg.View()) && a.player.Seek(seconds) {
 			a.syncMPRISLocked()
 			return
 		}
@@ -779,7 +779,7 @@ func (a *App) maybeScrobbleLocked(pos, dur int64) {
 	if a.currentSong == nil || a.client == nil || dur <= 0 || strings.TrimSpace(a.currentSong.PreviewURL) != "" {
 		return
 	}
-	cfg := a.Cfg.Snapshot()
+	cfg := a.Cfg.View()
 	if !cfg.ScrobbleEnabled || cfg.OfflineMode || cfg.IncognitoEnabled() {
 		return
 	}
@@ -879,6 +879,24 @@ func (a *App) ensureFavoriteMapsLocked() {
 	}
 }
 
+func setBoolOverride(in map[string]bool, key string, value bool) map[string]bool {
+	out := make(map[string]bool, len(in)+1)
+	for k, v := range in {
+		out[k] = v
+	}
+	out[key] = value
+	return out
+}
+
+func setIntOverride(in map[string]int, key string, value int) map[string]int {
+	out := make(map[string]int, len(in)+1)
+	for k, v := range in {
+		out[k] = v
+	}
+	out[key] = value
+	return out
+}
+
 func (a *App) songStarredLocked(song subsonic.Song) bool {
 	a.ensureFavoriteMapsLocked()
 	if value, ok := a.favOverrides[song.ID]; ok {
@@ -899,7 +917,7 @@ func (a *App) setSongStarredLocked(song subsonic.Song, starred bool) {
 	if id == "" {
 		return
 	}
-	a.favOverrides[id] = starred
+	a.favOverrides = setBoolOverride(a.favOverrides, id, starred)
 	mark := ""
 	if starred {
 		mark = "1"
@@ -981,10 +999,7 @@ func (a *App) SetSongRating(song subsonic.Song, rating int) {
 			a.setNoteLocked("Could not update rating: " + err.Error())
 			return
 		}
-		if a.ratingOverrides == nil {
-			a.ratingOverrides = map[string]int{}
-		}
-		a.ratingOverrides[song.ID] = rating
+		a.ratingOverrides = setIntOverride(a.ratingOverrides, song.ID, rating)
 		if rating > 0 {
 			a.setNoteLocked("Rated " + itoa(rating) + " stars")
 		} else {
@@ -1042,7 +1057,7 @@ func (a *App) StartTrackRadio(song subsonic.Song) {
 }
 
 func (a *App) enqueueDownloadsLocked(songs []subsonic.Song, group, source string) (int, error) {
-	cfg := a.Cfg.Snapshot()
+	cfg := a.Cfg.View()
 	if cfg.OfflineMode {
 		return 0, errOfflineDownloads
 	}
@@ -1196,7 +1211,7 @@ func (a *App) GetTrackInfo(song subsonic.Song) {
 	seq := a.trackInfoSeq
 	a.trackInfo = TrackInfoState{SongID: song.ID, Song: song}
 	client := a.client
-	offline := a.Cfg != nil && a.Cfg.Snapshot().OfflineMode
+	offline := a.Cfg != nil && a.Cfg.View().OfflineMode
 	if client == nil || song.ID == "" || offline {
 		a.mu.Unlock()
 		return

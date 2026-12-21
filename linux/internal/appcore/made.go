@@ -19,7 +19,7 @@ func (a *App) mixesSeedLocked() string {
 }
 
 func (a *App) generateMixesLocked() {
-	mp := a.Cfg.Snapshot().MixPreferences
+	mp := a.Cfg.View().MixPreferences
 	disabledMoods := make([]string, 0, 4)
 	if !mp.MoodChill {
 		disabledMoods = append(disabledMoods, "chill")

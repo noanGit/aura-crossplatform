@@ -263,6 +263,7 @@ func clampProgress(p float64) float64 {
 func (m *Manager) updateProgress(id string, a *activeDownload, done, total int64, pct float64, lastSave *time.Time, lastPct *float64, now time.Time) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.generation.Add(1)
 	e := m.jobs[id]
 	if e == nil || e.Status != StatusDownloading || a.reason != "" {
 		return

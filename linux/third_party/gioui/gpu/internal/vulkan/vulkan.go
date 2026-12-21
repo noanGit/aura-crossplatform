@@ -142,6 +142,9 @@ const (
 
 func init() {
 	driver.NewVulkanDevice = newVulkanDevice
+	driver.MemoryUsage = func() (uint64, bool) {
+		return vk.MemoryUsage(), true
+	}
 }
 
 func newVulkanDevice(api driver.Vulkan) (driver.Device, error) {

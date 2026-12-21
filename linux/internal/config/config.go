@@ -272,6 +272,11 @@ type Store struct {
 	paths Paths
 	mu    sync.Mutex
 	cfg   Config
+
+	view        Config
+	viewVersion uint64
+	version     uint64
+	viewValid   bool
 }
 
 func Open(paths Paths) (*Store, error) {
@@ -311,9 +316,7 @@ func cloneInts(in []int) []int {
 	return append([]int(nil), in...)
 }
 
-func (s *Store) Snapshot() Config {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+func (s *Store) snapshotLocked() Config {
 	out := s.cfg
 	out.Servers = append([]subsonic.Server(nil), s.cfg.Servers...)
 	out.LastQueue = append([]subsonic.Song(nil), s.cfg.LastQueue...)
@@ -326,11 +329,36 @@ func (s *Store) Snapshot() Config {
 	return out
 }
 
+// Snapshot returns a deep copy of the configuration. Callers may mutate the
+// returned slices without affecting the store.
+func (s *Store) Snapshot() Config {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.snapshotLocked()
+}
+
+// View returns an immutable cached view of the configuration for hot paths
+// such as the per-frame application snapshot. Callers must not mutate the
+// returned slices. A new view is built only after a config update.
+func (s *Store) View() Config {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.viewValid && s.viewVersion == s.version {
+		return s.view
+	}
+	s.view = s.snapshotLocked()
+	s.viewVersion = s.version
+	s.viewValid = true
+	return s.view
+}
+
 func (s *Store) Update(fn func(*Config)) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	fn(&s.cfg)
 	normalizeConfig(&s.cfg)
+	s.version++
+	s.viewValid = false
 	return s.writeLocked()
 }
 
@@ -340,6 +368,8 @@ func (s *Store) UpdateMemory(fn func(*Config)) {
 	s.mu.Lock()
 	fn(&s.cfg)
 	normalizeConfig(&s.cfg)
+	s.version++
+	s.viewValid = false
 	s.mu.Unlock()
 }
 

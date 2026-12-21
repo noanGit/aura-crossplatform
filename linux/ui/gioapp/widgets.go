@@ -34,11 +34,13 @@ type clickArea struct {
 	rightClicked bool
 	rightPos     f32.Point
 	frame        uint64
+	sawEvent     bool
 }
 
 func (c *clickArea) update(gtx layout.Context) {
 	c.clicked = false
 	c.rightClicked = false
+	c.sawEvent = false
 	for {
 		ev, ok := gtx.Event(pointer.Filter{
 			Target: c,
@@ -47,6 +49,7 @@ func (c *clickArea) update(gtx layout.Context) {
 		if !ok {
 			break
 		}
+		c.sawEvent = true
 		pe, ok := ev.(pointer.Event)
 		if !ok {
 			continue
@@ -116,6 +119,9 @@ func (u *UI) stepHover(current *float32, target bool) float32 {
 			*current = want
 		}
 	}
+	if *current != want {
+		u.needsAnimation = true
+	}
 	return smoothHover01(*current)
 }
 
@@ -149,7 +155,7 @@ func (u *UI) clickState(key string) *clickArea {
 // were not laid out in the current frame. Without this, hiding a card or
 // navigating away can leave a stale hover state behind when its key returns.
 func (u *UI) clearStaleClickStates() {
-	for _, c := range u.clicks {
+	for key, c := range u.clicks {
 		if c == nil || c.frame == u.frameID {
 			continue
 		}
@@ -159,6 +165,11 @@ func (u *UI) clearStaleClickStates() {
 		c.pid = 0
 		c.clicked = false
 		c.rightClicked = false
+		// Drop very old entries so dynamically generated list keys do not
+		// accumulate in memory for the lifetime of the app.
+		if c.frame > 0 && u.frameID > c.frame+600 {
+			delete(u.clicks, key)
+		}
 	}
 }
 
@@ -167,6 +178,9 @@ func (u *UI) clearStaleClickStates() {
 func (u *UI) clickable(gtx layout.Context, key string, w layout.Widget, bg func(gtx layout.Context, size image.Point, c *clickArea)) (layout.Dimensions, *clickArea) {
 	c := u.clickState(key)
 	c.update(gtx)
+	if c.sawEvent {
+		u.invalidateOnce = true
+	}
 	c.frame = u.frameID
 	m := op.Record(gtx.Ops)
 	dims := w(gtx)
@@ -457,6 +471,9 @@ func (u *UI) setEditorText(key, text string) {
 func (u *UI) focusWrap(gtx layout.Context, key string, content layout.Widget, onFocus func()) layout.Dimensions {
 	c := u.clickState("focuswrap:" + key)
 	c.update(gtx)
+	if c.sawEvent {
+		u.invalidateOnce = true
+	}
 	c.frame = u.frameID
 	m := op.Record(gtx.Ops)
 	dims := content(gtx)
@@ -502,6 +519,7 @@ func (u *UI) drawEditorContent(gtx layout.Context, key, hint string, w, h int, s
 		if !ok {
 			break
 		}
+		u.invalidateOnce = true
 		switch ev.(type) {
 		case widget.ChangeEvent:
 			if onChange != nil {
@@ -595,6 +613,7 @@ func (u *UI) drawSlider(gtx layout.Context, key string, w, h int, value float32,
 		if !ok {
 			break
 		}
+		u.invalidateOnce = true
 		pe, ok := ev.(pointer.Event)
 		if !ok {
 			continue
@@ -876,6 +895,7 @@ func (u *UI) scrollAreaWith(gtx layout.Context, key string, measure func(cgtx la
 		if !ok {
 			break
 		}
+		u.invalidateOnce = true
 		pe, ok := ev.(pointer.Event)
 		if !ok {
 			continue
@@ -919,6 +939,9 @@ func (u *UI) scrollAreaWith(gtx layout.Context, key string, measure func(cgtx la
 	// wheel/touch scrolling
 	big := pointer.ScrollRange{Min: -(1 << 24), Max: 1 << 24}
 	delta := st.scroll.Update(gtx.Metric, gtx.Source, gtx.Now, gesture.Vertical, pointer.ScrollRange{}, big)
+	if delta != 0 {
+		u.invalidateOnce = true
+	}
 	manualLyricsScroll := false
 	if key == "np:lyrics" || key == "pane:lyrics" {
 		if delta != 0 || st.scroll.State() == gesture.StateDragging || st.barDragging {
@@ -1146,6 +1169,7 @@ func (u *UI) pager(gtx layout.Context, key string, page, totalPages int, th uiTh
 		if !ok {
 			break
 		}
+		u.invalidateOnce = true
 		if _, ok := ev.(widget.SubmitEvent); ok {
 			parsed, err := strconv.Atoi(strings.TrimSpace(st.ed.Text()))
 			if err != nil {

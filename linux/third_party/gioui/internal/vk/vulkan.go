@@ -409,6 +409,7 @@ import (
 	"math"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"unsafe"
 )
 
@@ -1429,6 +1430,60 @@ func CmdDispatch(cmdBuf CommandBuffer, x, y, z int) {
 	C.vkCmdDispatch(funcs.vkCmdDispatch, cmdBuf, C.uint32_t(x), C.uint32_t(y), C.uint32_t(z))
 }
 
+var (
+	memoryMu       sync.Mutex
+	memorySizes    = map[DeviceMemory]uint64{}
+	memoryUsage    atomic.Int64
+	externalMemory atomic.Int64
+)
+
+func trackDeviceMemory(mem DeviceMemory, size uint64) {
+	if mem == nilDeviceMemory || size == 0 {
+		return
+	}
+	memoryMu.Lock()
+	memorySizes[mem] = size
+	memoryMu.Unlock()
+	memoryUsage.Add(int64(size))
+}
+
+func untrackDeviceMemory(mem DeviceMemory) {
+	memoryMu.Lock()
+	size, ok := memorySizes[mem]
+	if ok {
+		delete(memorySizes, mem)
+	}
+	memoryMu.Unlock()
+	if ok {
+		memoryUsage.Add(-int64(size))
+	}
+}
+
+// AddExternalMemory accounts for GPU memory allocated outside the wrapper,
+// such as swapchain images.
+func AddExternalMemory(bytes uint64) {
+	if bytes > 0 {
+		externalMemory.Add(int64(bytes))
+	}
+}
+
+// SubExternalMemory releases memory accounted for by AddExternalMemory.
+func SubExternalMemory(bytes uint64) {
+	if bytes > 0 {
+		externalMemory.Add(-int64(bytes))
+	}
+}
+
+// MemoryUsage reports the number of bytes currently allocated through this
+// Vulkan wrapper for images, buffers and accounted external surfaces.
+func MemoryUsage() uint64 {
+	v := memoryUsage.Load() + externalMemory.Load()
+	if v < 0 {
+		return 0
+	}
+	return uint64(v)
+}
+
 func CreateImage(pd PhysicalDevice, d Device, format Format, width, height, mipmaps int, usage ImageUsageFlags) (Image, DeviceMemory, error) {
 	inf := C.VkImageCreateInfo{
 		sType:     C.VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
@@ -1469,6 +1524,7 @@ func CreateImage(pd PhysicalDevice, d Device, format Format, width, height, mipm
 		DestroyImage(d, img)
 		return nilImage, nilDeviceMemory, fmt.Errorf("vulkan: vkAllocateMemory: %w", err)
 	}
+	trackDeviceMemory(imgMem, uint64(memReqs.size))
 
 	if err := vkErr(C.vkBindImageMemory(funcs.vkBindImageMemory, d, img, imgMem, 0)); err != nil {
 		FreeMemory(d, imgMem)
@@ -1483,6 +1539,7 @@ func DestroyImage(d Device, img Image) {
 }
 
 func FreeMemory(d Device, mem DeviceMemory) {
+	untrackDeviceMemory(mem)
 	C.vkFreeMemory(funcs.vkFreeMemory, d, mem, nil)
 }
 
@@ -1537,6 +1594,7 @@ func CreateBuffer(pd PhysicalDevice, d Device, size int, usage BufferUsageFlags,
 		DestroyBuffer(d, buf)
 		return nilBuffer, nilDeviceMemory, fmt.Errorf("vulkan: vkAllocateMemory: %w", err)
 	}
+	trackDeviceMemory(mem, uint64(memReqs.size))
 
 	if err := vkErr(C.vkBindBufferMemory(funcs.vkBindBufferMemory, d, buf, mem, 0)); err != nil {
 		FreeMemory(d, mem)

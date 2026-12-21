@@ -180,15 +180,30 @@ func drawArtworkShadow(gtx layout.Context, r image.Rectangle, radius, blur, dy i
 }
 
 func (u *UI) measureTextExtent(gtx layout.Context, txt string, width int, opt textOptions) image.Point {
+	if opt.size == 0 {
+		opt.size = 14
+	}
 	if strings.TrimSpace(txt) == "" {
 		return image.Pt(0, gtx.Sp(opt.size))
 	}
-	tmp := &op.Ops{}
-	cg := gtx
-	cg.Ops = tmp
 	if width < 20 {
 		width = 20
 	}
+	if u.textMetrics == nil {
+		u.textMetrics = newLRU[textMeasureKey, image.Point](2048)
+	}
+	key := textMeasureKey{
+		txt: txt, width: width, size: opt.size, heading: opt.heading, bold: opt.bold,
+		align: opt.align, maxLines: opt.maxLines, truncate: opt.truncate,
+		lineHeight: opt.lineHeight, lineScale: opt.lineScale, wrapWords: opt.wrapWords,
+		metric: gtx.Metric,
+	}
+	if sz, ok := u.textMetrics.get(key); ok {
+		return sz
+	}
+	u.measureOps.Reset()
+	cg := gtx
+	cg.Ops = &u.measureOps
 	cg.Constraints = layout.Constraints{Min: image.Pt(0, 0), Max: image.Pt(width, 1<<20)}
 	if opt.align == text.Middle {
 		cg.Constraints.Min.X = width
@@ -197,12 +212,16 @@ func (u *UI) measureTextExtent(gtx layout.Context, txt string, width int, opt te
 	if d.Size.Y < gtx.Sp(opt.size) {
 		d.Size.Y = gtx.Sp(opt.size)
 	}
+	u.textMetrics.put(key, d.Size)
 	return d.Size
 }
 
 func (u *UI) rightClickArea(gtx layout.Context, key string, r image.Rectangle, fn func()) {
 	c := u.clickState(key)
 	c.update(gtx)
+	if c.sawEvent {
+		u.invalidateOnce = true
+	}
 	c.frame = u.frameID
 	area := clip.Rect(image.Rectangle{Max: r.Size()}).Push(gtx.Ops)
 	event.Op(gtx.Ops, c)
@@ -322,6 +341,7 @@ func (u *UI) drawNowPlayingLyricsPane(gtx layout.Context, snap appcore.Snapshot,
 }
 
 func (u *UI) drawBouncingDotsCentered(gtx layout.Context, W, H int) {
+	u.needsAnimation = true
 	dp := func(v float32) int { return gtx.Dp(unit.Dp(v)) }
 	dot := dp(11)
 	spacing := dp(9)
@@ -562,8 +582,9 @@ func (u *UI) nowPlayingLyricsSheet(gtx layout.Context, snap appcore.Snapshot, th
 		focus = 0
 	}
 	sig := fmt.Sprintf("%s|%s|%d", doc.Title, doc.Artist, len(doc.Lines))
-	metricsKey := fmt.Sprintf("%s|%d|%d|%s|%s", key, innerW, lineSize, snap.Lyrics.TrackKey, sig)
-	heights := u.measureLyricHeights(gtx, doc, innerW, lineSize, metricsKey)
+	metricsKey := fmt.Sprintf("%s|%d|%d|%d|%s|%s", key, innerW, lineSize, spacing, snap.Lyrics.TrackKey, sig)
+	lyrLayout := u.measureLyricLayout(gtx, doc, innerW, lineSize, spacing, metricsKey)
+	heights := lyrLayout.heights
 
 	browsing := false
 	if synced {
@@ -604,18 +625,16 @@ func (u *UI) nowPlayingLyricsSheet(gtx layout.Context, snap appcore.Snapshot, th
 	st.browsing = browsing
 	u.lyricSync[key] = st
 	if synced && active >= 0 && !browsing && (changed || prevBrowsing) {
-		center := topSpacer
-		for i := 0; i < active && i < len(heights); i++ {
-			center += heights[i] + spacing
-		}
-		if active < len(heights) {
-			center += heights[active] / 2
-		}
+		center := topSpacer + lyrLayout.offsets[active] + heights[active]/2
 		u.scrollRequests[key] = float32(center - H/2)
 	}
 	animT := float32(1)
 	if !st.animStart.IsZero() {
-		animT = clampF(float32(gtx.Now.Sub(st.animStart).Seconds()/0.42), 0, 1)
+		elapsed := gtx.Now.Sub(st.animStart).Seconds()
+		if elapsed < 0.42 {
+			u.needsAnimation = true
+		}
+		animT = clampF(float32(elapsed/0.42), 0, 1)
 		animT = animT * animT * (3 - 2*animT)
 	}
 	prevFocus := st.prev
@@ -624,7 +643,7 @@ func (u *UI) nowPlayingLyricsSheet(gtx layout.Context, snap appcore.Snapshot, th
 	}
 	fadeH := gtx.Dp(unit.Dp(110))
 
-	contentH := lyricContentHeight(heights, spacing, topSpacer, bottomSpacer)
+	contentH := topSpacer + lyrLayout.offsets[len(heights)] + bottomSpacer
 	return u.virtualScrollArea(gtx, key,
 		func(contentW, viewportH int) int { return contentH },
 		func(g layout.Context, off, contentW, viewportH int) {
@@ -632,7 +651,7 @@ func (u *UI) nowPlayingLyricsSheet(gtx layout.Context, snap appcore.Snapshot, th
 			if innerW < 60 {
 				innerW = 60
 			}
-			start, end, y := lyricVisibleRange(heights, spacing, topSpacer, off, viewportH, virtualListBufferRows)
+			start, end, y := lyricVisibleRangeLayout(lyrLayout, topSpacer, off, viewportH, virtualListBufferRows)
 			for li := start; li < end; li++ {
 				ln := doc.Lines[li]
 				lh := heights[li]

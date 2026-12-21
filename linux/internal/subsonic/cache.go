@@ -1,6 +1,7 @@
 package subsonic
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -108,13 +109,38 @@ func decodeKey(raw json.RawMessage, key string, out any) error {
 	if out == nil || key == "" {
 		return nil
 	}
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &fields); err != nil {
+	// Stream through the top-level object instead of materialising a
+	// map[string]json.RawMessage for every response.
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	tok, err := dec.Token()
+	if err != nil {
 		return err
 	}
-	if value, ok := fields[key]; ok && string(value) != "null" {
-		if err := json.Unmarshal(value, out); err != nil {
-			return fmt.Errorf("subsonic: decode %s: %w", key, err)
+	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
+		return fmt.Errorf("subsonic: decode %s: expected object", key)
+	}
+	for dec.More() {
+		tok, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		name, _ := tok.(string)
+		if name == key {
+			var value json.RawMessage
+			if err := dec.Decode(&value); err != nil {
+				return err
+			}
+			if bytes.Equal(bytes.TrimSpace(value), []byte("null")) {
+				return nil
+			}
+			if err := json.Unmarshal(value, out); err != nil {
+				return fmt.Errorf("subsonic: decode %s: %w", key, err)
+			}
+			return nil
+		}
+		var skip json.RawMessage
+		if err := dec.Decode(&skip); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -131,6 +157,17 @@ func (c *Client) SetCacheMaxBytes(maxBytes int64) {
 func (c *Client) pruneDiskCache(keepPath string) {
 	if c.cacheDir == "" || c.cacheMaxBytes <= 0 {
 		return
+	}
+	// Full directory scans are expensive for realistic cache limits; debounce
+	// them while keeping small test/emergency limits immediate.
+	if c.cacheMaxBytes > 1<<20 {
+		c.pruneMu.Lock()
+		if !c.lastPrune.IsZero() && time.Since(c.lastPrune) < 10*time.Second {
+			c.pruneMu.Unlock()
+			return
+		}
+		c.lastPrune = time.Now()
+		c.pruneMu.Unlock()
 	}
 	entries, err := os.ReadDir(c.cacheDir)
 	if err != nil {

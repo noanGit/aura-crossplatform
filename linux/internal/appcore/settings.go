@@ -158,7 +158,7 @@ func normalizeMixPreferences(prefs config.MixPreferences) config.MixPreferences 
 func (a *App) SaveWindowState(width, height int, mode string) error {
 	mode = config.NormalizeWindowMode(mode)
 	if width <= 0 || height <= 0 {
-		snap := a.Cfg.Snapshot()
+		snap := a.Cfg.View()
 		width, height = snap.WindowWidth, snap.WindowHeight
 	}
 	return a.Cfg.Update(func(c *config.Config) {

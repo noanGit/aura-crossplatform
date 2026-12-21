@@ -38,3 +38,12 @@ type Vulkan = driver.Vulkan
 // ErrDeviceLost is returned from GPU operations when the underlying GPU device
 // is lost and should be recreated.
 var ErrDeviceLost = driver.ErrDeviceLost
+
+// MemoryUsage reports bytes of GPU device memory currently allocated by the
+// active backend, if the backend tracks it.
+func MemoryUsage() (uint64, bool) {
+	if driver.MemoryUsage == nil {
+		return 0, false
+	}
+	return driver.MemoryUsage()
+}

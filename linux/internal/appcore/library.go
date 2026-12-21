@@ -4,6 +4,7 @@ import (
 	"context"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/noanGit/aura-crossplatform/linux/internal/subsonic"
@@ -20,7 +21,7 @@ func (a *App) startPrefetchLocked() {
 	if a.client == nil {
 		return
 	}
-	if a.Cfg.Snapshot().OfflineMode {
+	if a.Cfg.View().OfflineMode {
 		return
 	}
 	if a.prefetchCancel != nil {
@@ -49,7 +50,7 @@ func (a *App) startPrefetchLocked() {
 }
 
 func (a *App) prefetchLibrary(ctx context.Context, seq uint64, client *subsonic.Client) {
-	if ctx.Err() != nil || a.Cfg.Snapshot().OfflineMode {
+	if ctx.Err() != nil || a.Cfg.View().OfflineMode {
 		return
 	}
 	current := func() bool { return a.prefetchSeq.Load() == seq }
@@ -87,10 +88,9 @@ func (a *App) prefetchLibrary(ctx context.Context, seq uint64, client *subsonic.
 		if len(albums) > 0 {
 			a.mu.Lock()
 			if current() {
-				next := make([]subsonic.Album, 0, len(a.libraryAlbums)+len(albums))
-				next = append(next, a.libraryAlbums...)
-				next = append(next, albums...)
-				a.libraryAlbums = next
+				// Appending only writes beyond the length published to earlier
+				// snapshots, so it stays amortized O(1) without copying the list.
+				a.libraryAlbums = append(a.libraryAlbums, albums...)
 			}
 			a.mu.Unlock()
 		}
@@ -115,10 +115,7 @@ func (a *App) prefetchLibrary(ctx context.Context, seq uint64, client *subsonic.
 		if len(result.Songs) > 0 {
 			a.mu.Lock()
 			if current() {
-				next := make([]subsonic.Song, 0, len(a.librarySongs)+len(result.Songs))
-				next = append(next, a.librarySongs...)
-				next = append(next, result.Songs...)
-				a.librarySongs = next
+				a.librarySongs = append(a.librarySongs, result.Songs...)
 			}
 			a.mu.Unlock()
 		}
@@ -133,17 +130,27 @@ func (a *App) prefetchLibrary(ctx context.Context, seq uint64, client *subsonic.
 	}
 	a.mu.Unlock()
 
-	if loaded && ctx.Err() == nil && !a.Cfg.Snapshot().OfflineMode {
+	if loaded && ctx.Err() == nil && !a.Cfg.View().OfflineMode {
 		a.EnsureGenres()
 		a.EnsureMusicFolders()
 	}
 
-	if ctx.Err() != nil || a.Cfg.Snapshot().OfflineMode {
+	if ctx.Err() != nil || a.Cfg.View().OfflineMode {
 		return
 	}
-	_, _ = client.GetAlbumList2(ctx, "newest", 12, 0, "")
-	_, _ = client.GetAlbumList2(ctx, "recent", 8, 0, "")
-	_, _ = client.GetAlbumList2(ctx, "frequent", 8, 0, "")
+	var warm sync.WaitGroup
+	for _, shelf := range []struct {
+		kind string
+		size int
+	}{{"newest", 12}, {"recent", 8}, {"frequent", 8}} {
+		shelf := shelf
+		warm.Add(1)
+		go func() {
+			defer warm.Done()
+			_, _ = client.GetAlbumList2(ctx, shelf.kind, shelf.size, 0, "")
+		}()
+	}
+	warm.Wait()
 }
 
 func (a *App) LoadHome() {
@@ -161,7 +168,7 @@ func (a *App) RefreshHome() {
 // last scan.
 func (a *App) RefreshServer() {
 	a.mu.Lock()
-	if a.Cfg.Snapshot().OfflineMode {
+	if a.Cfg.View().OfflineMode {
 		a.mu.Unlock()
 		return
 	}
@@ -183,7 +190,7 @@ func (a *App) loadHomeLocked() {
 	if client == nil {
 		return
 	}
-	if a.Cfg.Snapshot().OfflineMode {
+	if a.Cfg.View().OfflineMode {
 		a.homeSeq++
 		a.home.Loading = false
 		if !a.home.Loaded {
@@ -198,10 +205,27 @@ func (a *App) loadHomeLocked() {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 		defer cancel()
-		newest, errNewest := client.GetAlbumList2(ctx, "newest", 12, 0, "")
-		recent, _ := client.GetAlbumList2(ctx, "recent", 8, 0, "")
-		frequent, _ := client.GetAlbumList2(ctx, "frequent", 8, 0, "")
-		random, errRandom := client.GetAlbumList2(ctx, "random", 12, 0, "")
+		var newest, recent, frequent, random []subsonic.Album
+		var errNewest, errRandom error
+		var wg sync.WaitGroup
+		wg.Add(4)
+		go func() {
+			defer wg.Done()
+			newest, errNewest = client.GetAlbumList2(ctx, "newest", 12, 0, "")
+		}()
+		go func() {
+			defer wg.Done()
+			recent, _ = client.GetAlbumList2(ctx, "recent", 8, 0, "")
+		}()
+		go func() {
+			defer wg.Done()
+			frequent, _ = client.GetAlbumList2(ctx, "frequent", 8, 0, "")
+		}()
+		go func() {
+			defer wg.Done()
+			random, errRandom = client.GetAlbumList2(ctx, "random", 12, 0, "")
+		}()
+		wg.Wait()
 		a.mu.Lock()
 		defer a.mu.Unlock()
 		if a.homeSeq != seq || a.client != client {
@@ -229,7 +253,7 @@ func (a *App) loadPlaylistsLocked() {
 	if client == nil || a.playlistsLoading {
 		return
 	}
-	if a.Cfg.Snapshot().OfflineMode {
+	if a.Cfg.View().OfflineMode {
 		a.playlistsLoading = false
 		if !a.playlistsLoaded {
 			a.playlistsError = "offline mode"
@@ -290,7 +314,7 @@ func (a *App) startSearchLocked(query string) {
 		a.search.Error = "not connected"
 		return
 	}
-	if a.Cfg.Snapshot().OfflineMode {
+	if a.Cfg.View().OfflineMode {
 		a.search.Loading = false
 		a.search.Loaded = false
 		a.search.Error = "offline mode"

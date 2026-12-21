@@ -68,7 +68,7 @@ func (c *Controller) applyClientOptions(client *subsonic.Client) {
 	}
 	var cfg config.Config
 	if c.Cfg != nil {
-		cfg = c.Cfg.Snapshot()
+		cfg = c.Cfg.View()
 	} else {
 		cfg = config.Default()
 	}
@@ -98,7 +98,7 @@ func (c *Controller) SaveServer(ctx context.Context, id, friendly, rawURL, usern
 	if !strings.HasPrefix(rawURL, "http://") && !strings.HasPrefix(rawURL, "https://") {
 		return subsonic.Server{}, errors.New("server URL must start with http:// or https://")
 	}
-	snapshot := c.Cfg.Snapshot()
+	snapshot := c.Cfg.View()
 	var srv subsonic.Server
 	found := false
 	if id != "" {
@@ -160,7 +160,7 @@ func (c *Controller) SaveServer(ctx context.Context, id, friendly, rawURL, usern
 }
 
 func (c *Controller) ActivateServer(id string) (subsonic.Server, error) {
-	snapshot := c.Cfg.Snapshot()
+	snapshot := c.Cfg.View()
 	var srv subsonic.Server
 	found := false
 	for _, existing := range snapshot.Servers {
@@ -198,7 +198,7 @@ func (c *Controller) Connect(ctx context.Context, rawURL, username, password str
 	if !strings.HasPrefix(rawURL, "http://") && !strings.HasPrefix(rawURL, "https://") {
 		return subsonic.Server{}, errors.New("server URL must start with http:// or https://")
 	}
-	snapshot := c.Cfg.Snapshot()
+	snapshot := c.Cfg.View()
 	var srv subsonic.Server
 	found := false
 	for _, existing := range snapshot.Servers {

@@ -77,25 +77,61 @@ func (u *UI) fullWidth(gtx layout.Context, w layout.Widget) layout.Dimensions {
 
 func (u *UI) vstack(gap int, children ...layout.Widget) layout.Widget {
 	return func(gtx layout.Context) layout.Dimensions {
+		if len(children) == 0 {
+			return layout.Dimensions{Size: gtx.Constraints.Constrain(image.Pt(gtx.Constraints.Min.X, maxInt(gtx.Constraints.Min.Y, 0)))}
+		}
 		baseY := u.layoutOriginY
 		cursor := 0
-		fc := make([]layout.FlexChild, len(children))
-		for i, ch := range children {
-			child := ch
-			fc[i] = layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				if gtx.Constraints.Max.X > 0 {
-					gtx.Constraints.Min.X = gtx.Constraints.Max.X
-				}
-				gtx.Constraints.Min.Y = 0
-				prev := u.layoutOriginY
-				u.layoutOriginY = baseY + cursor
-				d := child(gtx)
-				u.layoutOriginY = prev
-				cursor += d.Size.Y + gap
-				return d
-			})
+		remaining := gtx.Constraints.Max.Y
+		crossMin := gtx.Constraints.Min.X
+		crossMax := gtx.Constraints.Max.X
+		maxW := crossMin
+		maxBaseline := 0
+		for i, child := range children {
+			avail := remaining
+			if avail < 0 {
+				avail = 0
+			}
+			cgtx := gtx
+			cgtx.Constraints = layout.Constraints{
+				Min: image.Pt(crossMin, 0),
+				Max: image.Pt(crossMax, avail),
+			}
+			if cgtx.Constraints.Max.X > 0 {
+				cgtx.Constraints.Min.X = cgtx.Constraints.Max.X
+			}
+			prev := u.layoutOriginY
+			u.layoutOriginY = baseY + cursor
+			var d layout.Dimensions
+			if cursor == 0 {
+				d = child(cgtx)
+			} else {
+				tr := op.Offset(image.Pt(0, cursor)).Push(gtx.Ops)
+				d = child(cgtx)
+				tr.Pop()
+			}
+			u.layoutOriginY = prev
+			if d.Size.X > maxW {
+				maxW = d.Size.X
+			}
+			if b := d.Size.Y - d.Baseline; b > maxBaseline {
+				maxBaseline = b
+			}
+			cursor += d.Size.Y
+			if i < len(children)-1 {
+				cursor += gap
+			}
+			remaining -= d.Size.Y
+			if remaining < 0 {
+				remaining = 0
+			}
 		}
-		return layout.Flex{Axis: layout.Vertical, Gap: gap}.Layout(gtx, fc...)
+		h := cursor
+		if h < gtx.Constraints.Min.Y {
+			h = gtx.Constraints.Min.Y
+		}
+		sz := gtx.Constraints.Constrain(image.Pt(maxW, h))
+		return layout.Dimensions{Size: sz, Baseline: sz.Y - maxBaseline}
 	}
 }
 
@@ -1163,6 +1199,7 @@ func (u *UI) homeShelfWidget(title, keyPrefix string, albums []subsonic.Album, t
 			return hd
 		}
 		page := u.homeShelfPage(keyPrefix, len(albums), perPage)
+		u.applyHomeAlbumWindow(keyPrefix, albums, page, perPage, cover)
 		start := page * perPage
 		end := minInt(len(albums), start+perPage)
 		withRect(gtx, image.Rect(0, hd.Size.Y, W, hd.Size.Y+listH), func(g layout.Context) layout.Dimensions {
@@ -1200,6 +1237,7 @@ func (u *UI) homeArtistShelfWidget(title, keyPrefix string, artists []subsonic.A
 			return hd
 		}
 		page := u.homeShelfPage(keyPrefix, len(artists), perPage)
+		u.applyHomeArtistWindow(keyPrefix, artists, page, perPage, cover)
 		start := page * perPage
 		end := minInt(len(artists), start+perPage)
 		withRect(gtx, image.Rect(0, hd.Size.Y, W, hd.Size.Y+listH), func(g layout.Context) layout.Dimensions {
@@ -1257,6 +1295,7 @@ func (u *UI) homeSongShelfWidget(title, keyPrefix string, songs []subsonic.Song,
 			return hd
 		}
 		page := u.homeShelfPage(keyPrefix, len(songs), perPage)
+		u.applyHomeSongWindow(keyPrefix, songs, page, perPage, cover)
 		start := page * perPage
 		end := minInt(len(songs), start+perPage)
 		withRect(gtx, image.Rect(0, hd.Size.Y, W, hd.Size.Y+listH), func(g layout.Context) layout.Dimensions {

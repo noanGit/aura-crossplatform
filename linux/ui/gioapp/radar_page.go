@@ -488,9 +488,10 @@ func (u *UI) radarTrackListWidget(snap appcore.Snapshot, release appcore.RadarRe
 		glassPanel(gtx, image.Rect(0, 0, W, H), 16)
 		innerW := W - 2*pad
 		withRect(gtx, image.Rect(pad, pad, W-pad, H-pad), func(lg layout.Context) layout.Dimensions {
-			for i, track := range tracks {
+			startIdx, endIdx := u.cullItems(len(tracks), 0, rowH, virtualListBufferRows)
+			for i := startIdx; i < endIdx; i++ {
 				idx := i
-				tr := track
+				tr := tracks[i]
 				y := i * rowH
 				withRect(lg, image.Rect(0, y, innerW, y+rowH), func(rg layout.Context) layout.Dimensions {
 					song, inLibrary, ok := appcore.RadarTrackSong(release, tr, onServer)

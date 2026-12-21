@@ -318,7 +318,7 @@ func (a *App) failLyricsServer(seq uint64, message string) {
 }
 
 func (a *App) TestLyricsServerSignIn() {
-	cfg := a.Cfg.Snapshot()
+	cfg := a.Cfg.View()
 	appSecret := a.Secrets.Get(secrets.GlobalKey)
 	a.mu.Lock()
 	server := a.server

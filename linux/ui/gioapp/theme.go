@@ -2,6 +2,7 @@ package gioapp
 
 import (
 	"bytes"
+	"container/list"
 	"fmt"
 	"hash/fnv"
 	"image"
@@ -181,24 +182,108 @@ type imageEntry struct {
 	rgba *image.RGBA
 }
 
+// lruCache is a small generic LRU map. It is not internally synchronised;
+// callers protect it with their own mutex (or use it from the UI goroutine).
+type lruCache[K comparable, V any] struct {
+	max   int
+	ll    *list.List
+	items map[K]*list.Element
+}
+
+type lruItem[K comparable, V any] struct {
+	key K
+	val V
+}
+
+func newLRU[K comparable, V any](max int) *lruCache[K, V] {
+	return &lruCache[K, V]{max: max, ll: list.New(), items: map[K]*list.Element{}}
+}
+
+func (c *lruCache[K, V]) get(key K) (V, bool) {
+	var zero V
+	if c == nil || c.items == nil {
+		return zero, false
+	}
+	if el, ok := c.items[key]; ok {
+		c.ll.MoveToFront(el)
+		return el.Value.(*lruItem[K, V]).val, true
+	}
+	return zero, false
+}
+
+func (c *lruCache[K, V]) put(key K, val V) {
+	if c == nil {
+		return
+	}
+	if c.ll == nil {
+		c.ll = list.New()
+	}
+	if c.items == nil {
+		c.items = map[K]*list.Element{}
+	}
+	if el, ok := c.items[key]; ok {
+		el.Value.(*lruItem[K, V]).val = val
+		c.ll.MoveToFront(el)
+		return
+	}
+	el := c.ll.PushFront(&lruItem[K, V]{key: key, val: val})
+	c.items[key] = el
+	if c.max > 0 && c.ll.Len() > c.max {
+		oldest := c.ll.Back()
+		if oldest != nil {
+			c.ll.Remove(oldest)
+			delete(c.items, oldest.Value.(*lruItem[K, V]).key)
+		}
+	}
+}
+
+func (c *lruCache[K, V]) remove(key K) bool {
+	if c == nil || c.items == nil {
+		return false
+	}
+	if el, ok := c.items[key]; ok {
+		c.ll.Remove(el)
+		delete(c.items, key)
+		return true
+	}
+	return false
+}
+
+func (c *lruCache[K, V]) clear() {
+	if c == nil {
+		return
+	}
+	c.ll = list.New()
+	c.items = map[K]*list.Element{}
+}
+
 type imageStore struct {
 	mu         sync.Mutex
-	images     map[string]*imageEntry
-	icons      map[string]*imageEntry
-	tints      map[string]*imageEntry
-	blurs      map[string]*imageEntry
-	hoverBlurs map[string]*imageEntry
-	embedded   map[string]*imageEntry
+	images     *lruCache[string, *imageEntry]
+	icons      *lruCache[string, *imageEntry]
+	tints      *lruCache[string, *imageEntry]
+	blurs      *lruCache[string, *imageEntry]
+	hoverBlurs *lruCache[string, *imageEntry]
+	embedded   *lruCache[string, *imageEntry]
+
+	async   bool
+	onReady func()
+	pending map[string]bool
+	failed  map[string]time.Time
+	evicted map[string]bool
 }
 
 func newImageStore() *imageStore {
 	return &imageStore{
-		images:     map[string]*imageEntry{},
-		icons:      map[string]*imageEntry{},
-		tints:      map[string]*imageEntry{},
-		blurs:      map[string]*imageEntry{},
-		hoverBlurs: map[string]*imageEntry{},
-		embedded:   map[string]*imageEntry{},
+		images:     newLRU[string, *imageEntry](96),
+		icons:      newLRU[string, *imageEntry](256),
+		tints:      newLRU[string, *imageEntry](512),
+		blurs:      newLRU[string, *imageEntry](16),
+		hoverBlurs: newLRU[string, *imageEntry](192),
+		embedded:   newLRU[string, *imageEntry](64),
+		pending:    map[string]bool{},
+		failed:     map[string]time.Time{},
+		evicted:    map[string]bool{},
 	}
 }
 
@@ -218,6 +303,77 @@ func decodeImage(data []byte) (*image.RGBA, image.Point, error) {
 	return dst, image.Pt(b.Dx(), b.Dy()), nil
 }
 
+func (s *imageStore) notifyReady() {
+	if s.onReady != nil {
+		s.onReady()
+	}
+}
+
+// beginAsyncLocked marks key as in flight. It returns false when work is
+// already pending or recently failed, so hot draw loops never spawn duplicate
+// decoders.
+func (s *imageStore) beginAsyncLocked(key string) bool {
+	if s.pending == nil {
+		s.pending = map[string]bool{}
+	}
+	if s.pending[key] {
+		return false
+	}
+	if s.failed != nil {
+		if t, ok := s.failed[key]; ok && time.Since(t) < 5*time.Second {
+			return false
+		}
+	}
+	s.pending[key] = true
+	return true
+}
+
+func (s *imageStore) finishAsyncLocked(key string, ok bool) {
+	delete(s.pending, key)
+	if !ok {
+		if s.failed == nil {
+			s.failed = map[string]time.Time{}
+		}
+		if len(s.failed) > 256 {
+			for k := range s.failed {
+				delete(s.failed, k)
+				break
+			}
+		}
+		s.failed[key] = time.Now()
+	} else {
+		delete(s.failed, key)
+	}
+}
+
+// evictCover drops a decoded cover (and its derived blur textures) from
+// memory. Disk cache files are intentionally left intact.
+func (s *imageStore) evictCover(path string) {
+	if s == nil || path == "" {
+		return
+	}
+	s.mu.Lock()
+	s.images.remove(path)
+	s.hoverBlurs.remove(path)
+	s.blurs.remove(path)
+	if s.pending["cover:"+path] {
+		if s.evicted == nil {
+			s.evicted = map[string]bool{}
+		}
+		s.evicted[path] = true
+	}
+	s.mu.Unlock()
+}
+
+func (s *imageStore) touchCover(path string) {
+	if s == nil || path == "" {
+		return
+	}
+	s.mu.Lock()
+	_, _ = s.images.get(path)
+	s.mu.Unlock()
+}
+
 func (s *imageStore) iconTint(name string, size int, tint color.NRGBA) *imageEntry {
 	key := canonicalIcon(name)
 	if key == "" {
@@ -226,7 +382,7 @@ func (s *imageStore) iconTint(name string, size int, tint color.NRGBA) *imageEnt
 	size = nearestIconSize(size)
 	cacheKey := fmt.Sprintf("%s_%d_#%02x%02x%02x", key, size, tint.R, tint.G, tint.B)
 	s.mu.Lock()
-	if e, ok := s.tints[cacheKey]; ok {
+	if e, ok := s.tints.get(cacheKey); ok {
 		s.mu.Unlock()
 		return e
 	}
@@ -254,35 +410,19 @@ func (s *imageStore) iconTint(name string, size int, tint color.NRGBA) *imageEnt
 	}
 	e := &imageEntry{op: paint.NewImageOp(img), size: image.Pt(b.Dx(), b.Dy())}
 	s.mu.Lock()
-	if existing, ok := s.tints[cacheKey]; ok {
+	if existing, ok := s.tints.get(cacheKey); ok {
 		s.mu.Unlock()
 		return existing
 	}
-	s.tints[cacheKey] = e
+	s.tints.put(cacheKey, e)
 	s.mu.Unlock()
 	return e
 }
 
-// blurred creates a genuinely smoothed backdrop for Now Playing: the cover is
-// area-downsampled to a work image, then averaged with three separable box-blur
-// passes. Keeping a few hundred pixels of smooth gradient avoids both the old
-// 14px mosaic and the blocky cell edges of an upscaled tiny preview.
-func (s *imageStore) blurred(coverPath string) *imageEntry {
-	s.mu.Lock()
-	if e, ok := s.blurs[coverPath]; ok {
-		s.mu.Unlock()
-		return e
-	}
-	s.mu.Unlock()
-	base := s.cover(coverPath)
-	if base == nil || base.rgba == nil {
+func downsampleBlur(rgba *image.RGBA, pt image.Point, n, radius, passes int) *imageEntry {
+	if rgba == nil || pt.X <= 0 || pt.Y <= 0 {
 		return nil
 	}
-	rgba := base.rgba
-	pt := base.size
-	const n = 384
-	const blurRadius = 20
-	const blurPasses = 3
 	work := image.NewNRGBA(image.Rect(0, 0, n, n))
 	for sy := 0; sy < n; sy++ {
 		for sx := 0; sx < n; sx++ {
@@ -312,14 +452,67 @@ func (s *imageStore) blurred(coverPath string) *imageEntry {
 			work.SetNRGBA(sx, sy, color.NRGBA{R: uint8(r / count), G: uint8(g / count), B: uint8(b / count), A: 0xff})
 		}
 	}
-	boxBlurNRGBA(work, blurRadius, blurPasses)
-	e := &imageEntry{op: paint.NewImageOp(work), size: image.Pt(n, n)}
+	boxBlurNRGBA(work, radius, passes)
+	return &imageEntry{op: paint.NewImageOp(work), size: image.Pt(n, n)}
+}
+
+// blurred creates a genuinely smoothed backdrop for Now Playing: the cover is
+// area-downsampled to a work image, then averaged with three separable box-blur
+// passes. Keeping a few hundred pixels of smooth gradient avoids both the old
+// 14px mosaic and the blocky cell edges of an upscaled tiny preview. In async
+// mode the work runs off the UI thread and triggers a redraw when ready.
+func (s *imageStore) blurred(coverPath string) *imageEntry {
 	s.mu.Lock()
-	if existing, ok := s.blurs[coverPath]; ok {
+	if e, ok := s.blurs.get(coverPath); ok {
+		s.mu.Unlock()
+		return e
+	}
+	async := s.async
+	if async && !s.beginAsyncLocked("blur:"+coverPath) {
+		s.mu.Unlock()
+		return nil
+	}
+	if async {
+		base, ok := s.images.get(coverPath)
+		s.mu.Unlock()
+		if !ok || base == nil || base.rgba == nil {
+			s.mu.Lock()
+			delete(s.pending, "blur:"+coverPath)
+			s.mu.Unlock()
+			s.cover(coverPath)
+			return nil
+		}
+		rgba, pt := base.rgba, base.size
+		go func() {
+			e := downsampleBlur(rgba, pt, 384, 20, 3)
+			s.mu.Lock()
+			if existing, ok := s.blurs.get(coverPath); ok {
+				e = existing
+			} else if e != nil {
+				s.blurs.put(coverPath, e)
+			}
+			s.finishAsyncLocked("blur:"+coverPath, e != nil)
+			s.mu.Unlock()
+			if e != nil {
+				s.notifyReady()
+			}
+		}()
+		return nil
+	}
+	s.mu.Unlock()
+	base := s.cover(coverPath)
+	if base == nil || base.rgba == nil {
+		return nil
+	}
+	e := downsampleBlur(base.rgba, base.size, 384, 20, 3)
+	s.mu.Lock()
+	if existing, ok := s.blurs.get(coverPath); ok {
 		s.mu.Unlock()
 		return existing
 	}
-	s.blurs[coverPath] = e
+	if e != nil {
+		s.blurs.put(coverPath, e)
+	}
 	s.mu.Unlock()
 	return e
 }
@@ -332,55 +525,55 @@ const hoverBlurSize = 96
 // shared across every card showing that artwork.
 func (s *imageStore) hoverBlurred(coverPath string) *imageEntry {
 	s.mu.Lock()
-	if e, ok := s.hoverBlurs[coverPath]; ok {
+	if e, ok := s.hoverBlurs.get(coverPath); ok {
 		s.mu.Unlock()
 		return e
+	}
+	async := s.async
+	if async && !s.beginAsyncLocked("hover:"+coverPath) {
+		s.mu.Unlock()
+		return nil
+	}
+	if async {
+		base, ok := s.images.get(coverPath)
+		s.mu.Unlock()
+		if !ok || base == nil || base.rgba == nil || base.size.X <= 0 || base.size.Y <= 0 {
+			s.mu.Lock()
+			delete(s.pending, "hover:"+coverPath)
+			s.mu.Unlock()
+			return nil
+		}
+		rgba, pt := base.rgba, base.size
+		go func() {
+			e := downsampleBlur(rgba, pt, hoverBlurSize, 2, 1)
+			s.mu.Lock()
+			if existing, ok := s.hoverBlurs.get(coverPath); ok {
+				e = existing
+			} else if e != nil {
+				s.hoverBlurs.put(coverPath, e)
+			}
+			s.finishAsyncLocked("hover:"+coverPath, e != nil)
+			s.mu.Unlock()
+			if e != nil {
+				s.notifyReady()
+			}
+		}()
+		return nil
 	}
 	s.mu.Unlock()
 	base := s.cover(coverPath)
 	if base == nil || base.rgba == nil || base.size.X <= 0 || base.size.Y <= 0 {
 		return nil
 	}
-	rgba := base.rgba
-	pt := base.size
-	const n = hoverBlurSize
-	work := image.NewNRGBA(image.Rect(0, 0, n, n))
-	for sy := 0; sy < n; sy++ {
-		for sx := 0; sx < n; sx++ {
-			var r, g, b, count uint32
-			x0 := sx * pt.X / n
-			x1 := (sx + 1) * pt.X / n
-			y0 := sy * pt.Y / n
-			y1 := (sy + 1) * pt.Y / n
-			if x1 <= x0 {
-				x1 = x0 + 1
-			}
-			if y1 <= y0 {
-				y1 = y0 + 1
-			}
-			for y := y0; y < y1 && y < pt.Y; y++ {
-				for x := x0; x < x1 && x < pt.X; x++ {
-					c := rgba.RGBAAt(x, y)
-					r += uint32(c.R)
-					g += uint32(c.G)
-					b += uint32(c.B)
-					count++
-				}
-			}
-			if count == 0 {
-				count = 1
-			}
-			work.SetNRGBA(sx, sy, color.NRGBA{R: uint8(r / count), G: uint8(g / count), B: uint8(b / count), A: 0xff})
-		}
-	}
-	boxBlurNRGBA(work, 2, 1)
-	e := &imageEntry{op: paint.NewImageOp(work), size: image.Pt(n, n)}
+	e := downsampleBlur(base.rgba, base.size, hoverBlurSize, 2, 1)
 	s.mu.Lock()
-	if existing, ok := s.hoverBlurs[coverPath]; ok {
+	if existing, ok := s.hoverBlurs.get(coverPath); ok {
 		s.mu.Unlock()
 		return existing
 	}
-	s.hoverBlurs[coverPath] = e
+	if e != nil {
+		s.hoverBlurs.put(coverPath, e)
+	}
 	s.mu.Unlock()
 	return e
 }
@@ -465,7 +658,7 @@ func (s *imageStore) icon(name string, size int, colorName string) *imageEntry {
 	size = nearestIconSize(size)
 	path := fmt.Sprintf("icons/%s_%d_%s.png", key, size, colorName)
 	s.mu.Lock()
-	if e, ok := s.icons[path]; ok {
+	if e, ok := s.icons.get(path); ok {
 		s.mu.Unlock()
 		return e
 	}
@@ -483,11 +676,11 @@ func (s *imageStore) icon(name string, size int, colorName string) *imageEntry {
 	}
 	e := &imageEntry{op: paint.NewImageOp(rgba), size: pt, rgba: rgba}
 	s.mu.Lock()
-	if existing, ok := s.icons[path]; ok {
+	if existing, ok := s.icons.get(path); ok {
 		s.mu.Unlock()
 		return existing
 	}
-	s.icons[path] = e
+	s.icons.put(path, e)
 	s.mu.Unlock()
 	return e
 }
@@ -495,7 +688,7 @@ func (s *imageStore) icon(name string, size int, colorName string) *imageEntry {
 // embedded loads and caches an image bundled in ui/assets.
 func (s *imageStore) embeddedAsset(name string) *imageEntry {
 	s.mu.Lock()
-	if e, ok := s.embedded[name]; ok {
+	if e, ok := s.embedded.get(name); ok {
 		s.mu.Unlock()
 		return e
 	}
@@ -510,20 +703,57 @@ func (s *imageStore) embeddedAsset(name string) *imageEntry {
 	}
 	e := &imageEntry{op: paint.NewImageOp(rgba), size: pt, rgba: rgba}
 	s.mu.Lock()
-	if existing, ok := s.embedded[name]; ok {
+	if existing, ok := s.embedded.get(name); ok {
 		s.mu.Unlock()
 		return existing
 	}
-	s.embedded[name] = e
+	s.embedded.put(name, e)
 	s.mu.Unlock()
 	return e
 }
 
 func (s *imageStore) cover(path string) *imageEntry {
 	s.mu.Lock()
-	if e, ok := s.images[path]; ok {
+	if s.evicted != nil {
+		delete(s.evicted, path)
+	}
+	if e, ok := s.images.get(path); ok {
 		s.mu.Unlock()
 		return e
+	}
+	if s.async {
+		if !s.beginAsyncLocked("cover:" + path) {
+			s.mu.Unlock()
+			return nil
+		}
+		s.mu.Unlock()
+		go func() {
+			var e *imageEntry
+			if data, err := os.ReadFile(path); err == nil {
+				if rgba, pt, err := decodeImage(data); err == nil {
+					e = &imageEntry{op: paint.NewImageOp(rgba), size: pt, rgba: rgba}
+				}
+			}
+			s.mu.Lock()
+			if s.evicted != nil && s.evicted[path] {
+				delete(s.evicted, path)
+				delete(s.pending, "cover:"+path)
+				e = nil
+				s.mu.Unlock()
+				return
+			}
+			if existing, ok := s.images.get(path); ok {
+				e = existing
+			} else if e != nil {
+				s.images.put(path, e)
+			}
+			s.finishAsyncLocked("cover:"+path, e != nil)
+			s.mu.Unlock()
+			if e != nil {
+				s.notifyReady()
+			}
+		}()
+		return nil
 	}
 	s.mu.Unlock()
 	data, err := os.ReadFile(path)
@@ -536,11 +766,11 @@ func (s *imageStore) cover(path string) *imageEntry {
 	}
 	e := &imageEntry{op: paint.NewImageOp(rgba), size: pt, rgba: rgba}
 	s.mu.Lock()
-	if existing, ok := s.images[path]; ok {
+	if existing, ok := s.images.get(path); ok {
 		s.mu.Unlock()
 		return existing
 	}
-	s.images[path] = e
+	s.images.put(path, e)
 	s.mu.Unlock()
 	return e
 }
@@ -918,6 +1148,21 @@ type textOptions struct {
 	wrapWords  bool
 }
 
+type textMeasureKey struct {
+	txt        string
+	width      int
+	size       unit.Sp
+	heading    bool
+	bold       bool
+	align      text.Alignment
+	maxLines   int
+	truncate   bool
+	lineHeight unit.Sp
+	lineScale  float32
+	wrapWords  bool
+	metric     unit.Metric
+}
+
 func (u *UI) drawText(gtx layout.Context, txt string, opt textOptions) layout.Dimensions {
 	if opt.size == 0 {
 		opt.size = 14
@@ -1171,21 +1416,36 @@ func minMax(gtx layout.Context, maxW, maxH int) layout.Context {
 	return gtx
 }
 
-func row(gtx layout.Context, gap int, children ...layout.Widget) layout.Dimensions {
-	return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle, Gap: gap}.Layout(gtx,
-		toFlexChildren(children)...)
+var flexChildrenPool = sync.Pool{
+	New: func() any {
+		s := make([]layout.FlexChild, 0, 8)
+		return &s
+	},
 }
 
-func toFlexChildren(children []layout.Widget) []layout.FlexChild {
-	out := make([]layout.FlexChild, len(children))
-	for i, c := range children {
-		out[i] = layout.Rigid(c)
+func flexLayout(gtx layout.Context, f layout.Flex, children []layout.Widget) layout.Dimensions {
+	p := flexChildrenPool.Get().(*[]layout.FlexChild)
+	s := (*p)[:0]
+	for _, c := range children {
+		s = append(s, layout.Rigid(c))
 	}
-	return out
+	*p = s
+	d := f.Layout(gtx, s...)
+	for i := range s {
+		s[i] = layout.FlexChild{}
+	}
+	s = s[:0]
+	*p = s
+	flexChildrenPool.Put(p)
+	return d
+}
+
+func row(gtx layout.Context, gap int, children ...layout.Widget) layout.Dimensions {
+	return flexLayout(gtx, layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle, Gap: gap}, children)
 }
 
 func col(gtx layout.Context, gap int, children ...layout.Widget) layout.Dimensions {
-	return layout.Flex{Axis: layout.Vertical, Gap: gap}.Layout(gtx, toFlexChildren(children)...)
+	return flexLayout(gtx, layout.Flex{Axis: layout.Vertical, Gap: gap}, children)
 }
 
 var coverHoverShade = color.NRGBA{R: 0, G: 0, B: 0, A: 0x52}
@@ -1265,7 +1525,10 @@ func (u *UI) coverPathCached(coverID string, size int) string {
 	key := fmt.Sprintf("%s|%d", coverID, size)
 	now := time.Now()
 	u.coverCacheMu.Lock()
-	if st, ok := u.coverCache[key]; ok {
+	if u.coverCache == nil {
+		u.coverCache = newLRU[string, *coverCacheState](512)
+	}
+	if st, ok := u.coverCache.get(key); ok {
 		if st.loaded {
 			u.coverCacheMu.Unlock()
 			return st.path
@@ -1278,10 +1541,13 @@ func (u *UI) coverPathCached(coverID string, size int) string {
 	u.coverCacheMu.Unlock()
 	path := u.core.CoverPath(coverID, size)
 	u.coverCacheMu.Lock()
-	st := u.coverCache[key]
-	if st == nil {
+	if u.coverCache == nil {
+		u.coverCache = newLRU[string, *coverCacheState](512)
+	}
+	st, ok := u.coverCache.get(key)
+	if !ok {
 		st = &coverCacheState{}
-		u.coverCache[key] = st
+		u.coverCache.put(key, st)
 	}
 	st.checkedAt = now
 	if path != "" {
@@ -1295,6 +1561,7 @@ func (u *UI) coverPathCached(coverID string, size int) string {
 // --- Aurora background ---
 
 type auroraState struct {
+	mu         sync.Mutex
 	hue        float64
 	frames     []paint.ImageOp
 	startedAt  time.Time
@@ -1445,17 +1712,32 @@ func (u *UI) ensureAurora(snap appcore.Snapshot) *auroraState {
 	if u.aurora == nil {
 		u.aurora = &auroraState{startedAt: time.Now(), hue: hue}
 	}
-	if len(u.aurora.frames) > 0 && math.Abs(u.aurora.hue-hue) < 0.012 {
-		return u.aurora
+	st := u.aurora
+	st.mu.Lock()
+	if len(st.frames) > 0 && math.Abs(st.hue-hue) < 0.012 {
+		st.mu.Unlock()
+		return st
 	}
-	u.aurora.hue = hue
-	frames := make([]paint.ImageOp, 0, glowFrameCount)
-	for i := 0; i < glowFrameCount; i++ {
-		phase := float64(i) / glowFrameCount * 2 * math.Pi
-		frames = append(frames, paint.NewImageOp(glowFrame(phase, hue)))
+	if st.generating {
+		st.mu.Unlock()
+		return st
 	}
-	u.aurora.frames = frames
-	return u.aurora
+	st.generating = true
+	st.mu.Unlock()
+	go func() {
+		frames := make([]paint.ImageOp, 0, glowFrameCount)
+		for i := 0; i < glowFrameCount; i++ {
+			phase := float64(i) / glowFrameCount * 2 * math.Pi
+			frames = append(frames, paint.NewImageOp(glowFrame(phase, hue)))
+		}
+		st.mu.Lock()
+		st.frames = frames
+		st.hue = hue
+		st.generating = false
+		st.mu.Unlock()
+		u.requestRedraw()
+	}()
+	return st
 }
 
 // auroraFramePhase maps an elapsed time to the two surrounding glow frames.
@@ -1493,7 +1775,11 @@ func (u *UI) drawGlow(gtx layout.Context, snap appcore.Snapshot, w, h int) {
 		return
 	}
 	st := u.ensureAurora(snap)
-	if len(st.frames) < 2 {
+	st.mu.Lock()
+	frames := st.frames
+	startedAt := st.startedAt
+	st.mu.Unlock()
+	if len(frames) < 2 {
 		return
 	}
 	glowHpx := gtx.Dp(unit.Dp(420))
@@ -1504,8 +1790,8 @@ func (u *UI) drawGlow(gtx layout.Context, snap appcore.Snapshot, w, h int) {
 		return
 	}
 	cycle := 18.0
-	elapsed := gtx.Now.Sub(st.startedAt).Seconds()
-	i0, i1, frac := auroraFramePhase(elapsed, cycle, len(st.frames))
+	elapsed := gtx.Now.Sub(startedAt).Seconds()
+	i0, i1, frac := auroraFramePhase(elapsed, cycle, len(frames))
 	drawFrame := func(fr paint.ImageOp, alpha float32) {
 		if alpha <= 0.001 {
 			return
@@ -1521,8 +1807,8 @@ func (u *UI) drawGlow(gtx layout.Context, snap appcore.Snapshot, w, h int) {
 		paint.PaintOp{}.Add(gtx.Ops)
 		trans.Pop()
 	}
-	drawFrame(st.frames[i0], 1.0)
-	drawFrame(st.frames[i1], frac)
+	drawFrame(frames[i0], 1.0)
+	drawFrame(frames[i1], frac)
 }
 
 func gridFade(y, h int) float64 {
@@ -1539,31 +1825,71 @@ func gridFade(y, h int) float64 {
 	return 0.4 * (1 - (t-0.5)/0.5)
 }
 
+type gridCacheState struct {
+	valid      bool
+	w, h, cell int
+	fine, firm color.NRGBA
+	op         paint.ImageOp
+}
+
+func premultipliedSRGB(c color.NRGBA) color.RGBA {
+	if c.A == 0 {
+		return color.RGBA{}
+	}
+	a := float64(c.A) / 255
+	conv := func(v uint8) uint8 {
+		lin := srgbToLinear(float64(v)/255) * a
+		return uint8(clamp01(linearToSRGB(lin))*255 + 0.5)
+	}
+	return color.RGBA{R: conv(c.R), G: conv(c.G), B: conv(c.B), A: c.A}
+}
+
+func buildGridImage(w, h, cell int, fine, firm color.NRGBA) *image.RGBA {
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	fc := premultipliedSRGB(fine)
+	fm := premultipliedSRGB(firm)
+	const major = 5
+	for y := 0; y < h; y++ {
+		yLine := y%cell == 0
+		yMajor := (y/cell)%major == 0
+		row := img.Pix[y*img.Stride:]
+		for x := 0; x < w; x++ {
+			xLine := x%cell == 0
+			if !xLine && !yLine {
+				continue
+			}
+			xMajor := (x/cell)%major == 0
+			c := fc
+			if (yLine && yMajor) || (xLine && xMajor) {
+				c = fm
+			}
+			off := x * 4
+			row[off] = c.R
+			row[off+1] = c.G
+			row[off+2] = c.B
+			row[off+3] = c.A
+		}
+	}
+	return img
+}
+
 func (u *UI) drawGrid(gtx layout.Context, w, h int) {
 	cell := gtx.Dp(unit.Dp(16))
-	if cell <= 0 {
+	if cell <= 0 || w <= 0 || h <= 0 {
 		return
 	}
-	const major = 5
-	// Keep the cutting-mat grid uniform and very quiet. The previous per-band
-	// fade quantised the tiny alpha to zero at different heights, so fine lines
-	// visibly snapped off leaving only the major ones.
 	fine := colGridFine
 	firm := colGridFirm
-	for x, idx := 0, 0; x < w; x, idx = x+cell, idx+1 {
-		c := fine
-		if idx%major == 0 {
-			c = firm
-		}
-		fillRect(gtx, image.Rect(x, 0, x+1, h), c)
+	gc := &u.gridCache
+	if !gc.valid || gc.w != w || gc.h != h || gc.cell != cell || gc.fine != fine || gc.firm != firm {
+		gc.op = paint.NewImageOp(buildGridImage(w, h, cell, fine, firm))
+		gc.op.Filter = paint.FilterNearest
+		gc.w, gc.h, gc.cell = w, h, cell
+		gc.fine, gc.firm = fine, firm
+		gc.valid = true
 	}
-	for y, idx := 0, 0; y < h; y, idx = y+cell, idx+1 {
-		c := fine
-		if idx%major == 0 {
-			c = firm
-		}
-		fillRect(gtx, image.Rect(0, y, w, y+1), c)
-	}
+	gc.op.Add(gtx.Ops)
+	paint.PaintOp{}.Add(gtx.Ops)
 }
 
 func (u *UI) snapshotCoverID(snap appcore.Snapshot) string {
@@ -1697,9 +2023,9 @@ func (u *UI) tintForCover(coverID string) (color.NRGBA, bool) {
 	}
 	u.coverCacheMu.Lock()
 	if u.tintCache == nil {
-		u.tintCache = map[string]color.NRGBA{}
+		u.tintCache = newLRU[string, color.NRGBA](256)
 	}
-	if c, ok := u.tintCache[coverID]; ok {
+	if c, ok := u.tintCache.get(coverID); ok {
 		u.coverCacheMu.Unlock()
 		return c, true
 	}
@@ -1715,12 +2041,44 @@ func (u *UI) tintForCover(coverID string) (color.NRGBA, bool) {
 	if entry == nil || entry.rgba == nil {
 		return color.NRGBA{}, false
 	}
+	if u.images.async {
+		u.coverCacheMu.Lock()
+		if u.tintPending == nil {
+			u.tintPending = map[string]bool{}
+		}
+		if u.tintPending[coverID] {
+			u.coverCacheMu.Unlock()
+			return color.NRGBA{}, false
+		}
+		u.tintPending[coverID] = true
+		u.coverCacheMu.Unlock()
+		rgba := entry.rgba
+		go func() {
+			tint, ok := dominantTone(rgba)
+			u.coverCacheMu.Lock()
+			if ok {
+				if u.tintCache == nil {
+					u.tintCache = newLRU[string, color.NRGBA](256)
+				}
+				u.tintCache.put(coverID, tint)
+			}
+			delete(u.tintPending, coverID)
+			u.coverCacheMu.Unlock()
+			if ok {
+				u.requestRedraw()
+			}
+		}()
+		return color.NRGBA{}, false
+	}
 	tint, ok := dominantTone(entry.rgba)
 	if !ok {
 		return color.NRGBA{}, false
 	}
 	u.coverCacheMu.Lock()
-	u.tintCache[coverID] = tint
+	if u.tintCache == nil {
+		u.tintCache = newLRU[string, color.NRGBA](256)
+	}
+	u.tintCache.put(coverID, tint)
 	u.coverCacheMu.Unlock()
 	return tint, true
 }

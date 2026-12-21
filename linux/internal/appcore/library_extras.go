@@ -65,7 +65,7 @@ func (a *App) loadGenres(force bool) {
 	a.genresSeq++
 	seq := a.genresSeq
 	client := a.client
-	offline := a.Cfg.Snapshot().OfflineMode
+	offline := a.Cfg.View().OfflineMode
 	if client == nil || offline {
 		a.genres = fallbackGenres(a.librarySongs)
 		a.genresLoaded = true
@@ -106,7 +106,7 @@ func (a *App) ensureMusicFoldersLocked() {
 	a.musicFoldersSeq++
 	seq := a.musicFoldersSeq
 	client := a.client
-	if client == nil || a.Cfg.Snapshot().OfflineMode {
+	if client == nil || a.Cfg.View().OfflineMode {
 		if client == nil {
 			a.musicFolders = nil
 		}
@@ -158,7 +158,7 @@ func (a *App) RunLibraryScan(full bool) {
 		a.mu.Unlock()
 		return
 	}
-	if a.Cfg.Snapshot().OfflineMode {
+	if a.Cfg.View().OfflineMode {
 		a.scan = LibraryScanState{Scanning: false, Full: full, Error: "offline mode"}
 		a.setNoteLocked("Library scan failed: offline mode")
 		a.mu.Unlock()
@@ -215,7 +215,7 @@ func (a *App) runLibraryScan(client *subsonic.Client, full bool) {
 				a.mu.Unlock()
 				return
 			}
-			if a.Cfg.Snapshot().OfflineMode {
+			if a.Cfg.View().OfflineMode {
 				a.scan.Scanning = false
 				a.scan.Error = "offline mode"
 				a.setNoteLocked("Library scan stopped: offline mode")
