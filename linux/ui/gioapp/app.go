@@ -121,6 +121,12 @@ type UI struct {
 	tunerButtonRect image.Rectangle
 	npAlpha         float32
 
+	// layout/scroll culling state
+	renderViewportActive bool
+	renderViewportOff    int
+	renderViewportH      int
+	layoutOriginY        int
+
 	// lyrics view cache
 	lyricMetrics    map[string][]int
 	lyricSync       map[string]lyricSyncState
@@ -170,7 +176,10 @@ type UI struct {
 
 	// share modal / clipboard
 	shareOpen           bool
+	shareKind           string
 	shareSong           subsonic.Song
+	shareAlbum          subsonic.Album
+	shareArtist         subsonic.Artist
 	shareCopiedPlatform string
 	lastClipboardSeq    uint64
 
@@ -391,15 +400,16 @@ func (u *UI) Frame(gtx layout.Context) {
 		u.lastRouteKey = rkey
 		u.routeFadeStart = gtx.Now
 	}
-	// now playing fade
+	// Now Playing slides up from the bottom while fading in, matching the
+	// official Mac overlay's 0.28 s ease-in-out transition.
 	target := float32(0)
 	if u.nowPlayingOpen {
 		target = 1
 	}
 	if u.npAlpha < target {
-		u.npAlpha = clampF(u.npAlpha+float32(dt.Seconds())/0.22, 0, 1)
+		u.npAlpha = clampF(u.npAlpha+float32(dt.Seconds())/0.28, 0, 1)
 	} else if u.npAlpha > target {
-		u.npAlpha = clampF(u.npAlpha-float32(dt.Seconds())/0.22, 0, 1)
+		u.npAlpha = clampF(u.npAlpha-float32(dt.Seconds())/0.28, 0, 1)
 	}
 
 	// Now Playing replaces the library/sidebar area above the player bar, like
@@ -408,28 +418,34 @@ func (u *UI) Frame(gtx layout.Context) {
 	if npH < 1 {
 		npH = h
 	}
-	if snap.Connected && u.npAlpha > 0.999 {
-		u.drawNowPlaying(gtx, snap, th, w, npH)
+	if !snap.Connected {
+		u.drawBackground(gtx, snap, false)
+		u.drawWelcome(gtx, snap)
+	} else {
+		// Keep the root background behind the translucent player bar identical in
+		// both normal and full-screen states, so the bar never flashes at the end
+		// of the Now Playing transition.
+		u.drawBackground(gtx, snap, false)
+		if u.npAlpha > 0.999 {
+			u.drawNowPlaying(gtx, snap, th, w, npH)
+		} else {
+			u.drawShell(gtx, snap, w, h)
+			// search suggestions are drawn above shell/sidebar but below Now Playing
+			if len(u.suggestions) > 0 && !u.suggestHidden {
+				u.drawSuggestionsOverlay(gtx, snap, w, h)
+			}
+			if u.npAlpha > 0.001 {
+				u.drawNowPlaying(gtx, snap, th, w, npH)
+			}
+		}
+		// The player bar is always drawn last, in the same order and over the
+		// same background, during and after the full-screen animation.
 		barH := u.playerBarHeight(gtx, h)
 		u.playerBarRect = image.Rect(0, npH, w, h)
 		withRect(gtx, image.Rect(0, npH, w, h), func(g layout.Context) layout.Dimensions {
 			u.drawPlayerBar(g, snap, th, w, barH)
 			return layout.Dimensions{Size: image.Pt(w, barH)}
 		})
-	} else {
-		u.drawBackground(gtx, snap, false)
-		if !snap.Connected {
-			u.drawWelcome(gtx, snap)
-		} else {
-			u.drawShell(gtx, snap, w, h)
-		}
-		// search suggestions are drawn above shell/sidebar but below Now Playing
-		if snap.Connected && len(u.suggestions) > 0 && !u.suggestHidden {
-			u.drawSuggestionsOverlay(gtx, snap, w, h)
-		}
-		if snap.Connected && u.npAlpha > 0.001 {
-			u.drawNowPlaying(gtx, snap, th, w, npH)
-		}
 	}
 	// Menus and modals sit above Now Playing so they can be opened from it.
 	if snap.Connected {
@@ -785,13 +801,6 @@ func (u *UI) drawShell(gtx layout.Context, snap appcore.Snapshot, w, h int) {
 		}
 	}
 
-	// player bar
-	barRect := image.Rect(0, contentH, w, h)
-	u.playerBarRect = barRect
-	withRect(gtx, barRect, func(gtx layout.Context) layout.Dimensions {
-		u.drawPlayerBar(gtx, snap, th, w, barH)
-		return layout.Dimensions{Size: image.Pt(w, barH)}
-	})
 }
 
 func (u *UI) drawScrim(gtx layout.Context, w, h int, alpha float32) {

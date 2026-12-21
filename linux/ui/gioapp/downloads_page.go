@@ -216,21 +216,54 @@ func (u *UI) downloadsBody(snap appcore.Snapshot, th uiTheme) layout.Widget {
 			}
 			gtx.Constraints.Min.X = W
 			gap := gtx.Dp(unit.Dp(12))
-			y := 0
+			heights := make([]int, len(activeJobs))
+			offsets := make([]int, len(activeJobs))
+			totalH := 0
 			for i, job := range activeJobs {
-				j := job
-				idx := i
-				h := u.downloadCardHeight(gtx, W, j)
-				withRect(gtx, image.Rect(0, y, W, y+h), func(cg layout.Context) layout.Dimensions {
-					u.downloadJobCard(cg, j, idx, snap, th)
-					return layout.Dimensions{Size: image.Pt(W, h)}
-				})
-				y += h + gap
+				h := u.downloadCardHeight(gtx, W, job)
+				heights[i] = h
+				offsets[i] = totalH
+				totalH += h + gap
 			}
 			if len(activeJobs) > 0 {
-				y -= gap
+				totalH -= gap
 			}
-			return layout.Dimensions{Size: image.Pt(W, y)}
+			start, end := 0, len(activeJobs)
+			if u.renderViewportActive {
+				viewTop := u.renderViewportOff - u.layoutOriginY
+				viewBottom := viewTop + u.renderViewportH
+				first, last := len(activeJobs), -1
+				for i, h := range heights {
+					top := offsets[i]
+					if top+h > viewTop && top < viewBottom {
+						if first == len(activeJobs) {
+							first = i
+						}
+						last = i
+					}
+				}
+				if last < 0 {
+					return layout.Dimensions{Size: image.Pt(W, totalH)}
+				}
+				start = first - virtualListBufferRows
+				if start < 0 {
+					start = 0
+				}
+				end = last + 1 + virtualListBufferRows
+				if end > len(activeJobs) {
+					end = len(activeJobs)
+				}
+			}
+			for i := start; i < end; i++ {
+				j := activeJobs[i]
+				y := offsets[i]
+				h := heights[i]
+				withRect(gtx, image.Rect(0, y, W, y+h), func(cg layout.Context) layout.Dimensions {
+					u.downloadJobCard(cg, j, i, snap, th)
+					return layout.Dimensions{Size: image.Pt(W, h)}
+				})
+			}
+			return layout.Dimensions{Size: image.Pt(W, totalH)}
 		})
 	}
 	if len(downloadedSongs) > 0 {

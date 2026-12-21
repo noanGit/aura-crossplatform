@@ -338,10 +338,11 @@ func (u *UI) drawAddToPlaylistModal(gtx layout.Context, snap appcore.Snapshot, t
 					return layout.Dimensions{Size: image.Pt(cw, 56)}
 				}
 				rH := cg.Dp(unit.Dp(44))
-				y := 0
-				for i, playlist := range snap.Playlists {
-					pl := playlist
+				startIdx, endIdx := u.cullItems(len(snap.Playlists), 0, rH, virtualListBufferRows)
+				for i := startIdx; i < endIdx; i++ {
+					pl := snap.Playlists[i]
 					idx := i
+					y := i * rH
 					withRect(cg, image.Rect(0, y, cw, y+rH), func(rg layout.Context) layout.Dimensions {
 						_, c := u.clickable(rg, fmt.Sprintf("playlistmodal:add:item:%d:%s", idx, pl.ID), func(dg layout.Context) layout.Dimensions {
 							name := pl.Name
@@ -363,9 +364,8 @@ func (u *UI) drawAddToPlaylistModal(gtx layout.Context, snap appcore.Snapshot, t
 						}
 						return layout.Dimensions{Size: image.Pt(cw, rH)}
 					})
-					y += rH
 				}
-				return layout.Dimensions{Size: image.Pt(cw, y)}
+				return layout.Dimensions{Size: image.Pt(cw, len(snap.Playlists)*rH)}
 			})
 			return layout.Dimensions{Size: image.Pt(listW, listH)}
 		})
@@ -409,12 +409,13 @@ func (u *UI) playlistSongsTableWidget(playlist subsonic.PlaylistWithSongs, th ui
 			u.trackHeadStyled(hg, false)
 			return layout.Dimensions{Size: image.Pt(tableW, headH)}
 		})
-		y := headH
-		for i, song := range playlist.Entries {
-			idx := i
-			s := song
+		totalH := headH + len(playlist.Entries)*rowH
+		startIdx, endIdx := u.cullItems(len(playlist.Entries), headH, rowH, virtualListBufferRows)
+		for idx := startIdx; idx < endIdx; idx++ {
+			song := playlist.Entries[idx]
+			y := headH + idx*rowH
 			withRect(gtx, image.Rect(0, y, tableW, y+rowH), func(rg layout.Context) layout.Dimensions {
-				u.trackRowEx(rg, fmt.Sprintf("playlist:%s:%d", playlist.ID, idx), s, idx+1, th, snap, func() {
+				u.trackRowEx(rg, fmt.Sprintf("playlist:%s:%d", playlist.ID, idx), song, idx+1, th, snap, func() {
 					u.core.PlayList(playlist.Entries, idx, false)
 				}, true)
 				return layout.Dimensions{Size: image.Pt(tableW, rowH)}
@@ -438,8 +439,7 @@ func (u *UI) playlistSongsTableWidget(playlist subsonic.PlaylistWithSongs, th ui
 					return layout.Dimensions{Size: image.Pt(bs, bs)}
 				})
 			}
-			y += rowH
 		}
-		return layout.Dimensions{Size: image.Pt(W, y)}
+		return layout.Dimensions{Size: image.Pt(W, totalH)}
 	}
 }

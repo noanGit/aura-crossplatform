@@ -126,7 +126,12 @@ func (u *UI) drawPlayerBar(gtx layout.Context, snap appcore.Snapshot, th uiTheme
 					u.openTrackMenu(*song)
 				}
 				if c.clicked {
-					u.openSongAlbum(*song)
+					if u.nowPlayingOpen {
+						u.nowPlayingOpen = false
+					} else {
+						u.nowPlayingOpen = true
+						u.core.EnsureLyrics()
+					}
 				}
 				return layout.Dimensions{Size: image.Pt(coverSize, coverSize)}
 			})
@@ -363,6 +368,9 @@ func (u *UI) drawPlayerBar(gtx layout.Context, snap appcore.Snapshot, th uiTheme
 				u.nowPlayingOpen = false
 				return
 			}
+			if snap.CurrentSong == nil {
+				return
+			}
 			u.nowPlayingOpen = true
 			u.core.EnsureLyrics()
 		}},
@@ -495,32 +503,54 @@ func (u *UI) drawRightPane(gtx layout.Context, snap appcore.Snapshot, th uiTheme
 	})
 }
 
+const virtualListBufferRows = 4
+
+func queueVisibleRange(total, off, viewportH, rowH, buffer int) (start, end int) {
+	return visibleItemRange(total, 0, rowH, off, viewportH, buffer)
+}
+
 func (u *UI) queuePaneContent(gtx layout.Context, snap appcore.Snapshot, th uiTheme, W, H int) {
-	u.scrollArea(gtx, "pane:queue", func(gtx layout.Context) layout.Dimensions {
-		return layout.Inset{Top: unit.Dp(2), Left: unit.Dp(10), Right: unit.Dp(10), Bottom: unit.Dp(14)}.Layout(gtx, func(g layout.Context) layout.Dimensions {
-			return u.fullWidth(g, func(g layout.Context) layout.Dimensions {
-				songs := snap.Queue
-				if len(songs) == 0 {
+	songs := snap.Queue
+	if len(songs) == 0 {
+		u.scrollArea(gtx, "pane:queue", func(gtx layout.Context) layout.Dimensions {
+			return layout.Inset{Top: unit.Dp(2), Left: unit.Dp(10), Right: unit.Dp(10), Bottom: unit.Dp(14)}.Layout(gtx, func(g layout.Context) layout.Dimensions {
+				return u.fullWidth(g, func(g layout.Context) layout.Dimensions {
 					inner := g
 					inner.Constraints = layout.Constraints{Min: image.Pt(g.Constraints.Max.X, H), Max: image.Pt(g.Constraints.Max.X, H)}
 					u.drawText(inner, i18n.T("The queue is empty. Play an album or a song to fill it."), textOptions{size: 15, color: colTextDim, align: text.Middle, wrapWords: true})
 					return layout.Dimensions{Size: image.Pt(g.Constraints.Max.X, H)}
-				}
-				W2 := g.Constraints.Max.X
-				rowH := gtxDp(g, 64)
-				display := playback.DisplayOrder(len(songs), snap.QueuePos)
-				for row, songsIdx := range display {
-					sg := songs[songsIdx]
-					y := row * rowH
-					withRect(g, image.Rect(0, y, W2, y+rowH), func(rg layout.Context) layout.Dimensions {
-						u.queueRow(rg, queueRowKey(songsIdx), sg, songsIdx == snap.QueuePos, th, snap)
-						return layout.Dimensions{Size: image.Pt(W2, rowH)}
-					})
-				}
-				return layout.Dimensions{Size: image.Pt(W2, len(display)*rowH)}
+				})
 			})
 		})
-	})
+		return
+	}
+	rowH := gtxDp(gtx, 64)
+	topPad := gtxDp(gtx, 2)
+	leftPad := gtxDp(gtx, 10)
+	rightPad := gtxDp(gtx, 10)
+	bottomPad := gtxDp(gtx, 14)
+	display := playback.DisplayOrder(len(songs), snap.QueuePos)
+	u.virtualScrollArea(gtx, "pane:queue",
+		func(contentW, viewportH int) int {
+			return topPad + len(display)*rowH + bottomPad
+		},
+		func(g layout.Context, off, contentW, viewportH int) {
+			innerW := contentW - leftPad - rightPad
+			if innerW < 1 {
+				innerW = contentW
+			}
+			start, end := queueVisibleRange(len(display), off-topPad, viewportH, rowH, virtualListBufferRows)
+			for row := start; row < end; row++ {
+				songsIdx := display[row]
+				sg := songs[songsIdx]
+				y := topPad + row*rowH
+				withRect(g, image.Rect(leftPad, y, leftPad+innerW, y+rowH), func(rg layout.Context) layout.Dimensions {
+					u.queueRow(rg, queueRowKey(songsIdx), sg, songsIdx == snap.QueuePos, th, snap)
+					return layout.Dimensions{Size: image.Pt(innerW, rowH)}
+				})
+			}
+		},
+	)
 }
 
 func (u *UI) queueRow(rg layout.Context, key string, song subsonic.Song, current bool, th uiTheme, snap appcore.Snapshot) {
@@ -618,6 +648,55 @@ func (u *UI) measureLyricHeights(gtx layout.Context, doc appcore.LyricsDocument,
 	return heights
 }
 
+func lyricContentHeight(heights []int, spacing, topSpacer, bottomSpacer int) int {
+	total := topSpacer + bottomSpacer + len(heights)*spacing
+	for _, h := range heights {
+		total += h
+	}
+	return total
+}
+
+// lyricVisibleRange returns the half-open range [start,end) of lyric lines to
+// render for the viewport at off, padded by buffer lines above and below, and
+// the absolute y position of the first rendered line.
+func lyricVisibleRange(heights []int, spacing, topSpacer, off, viewportH, buffer int) (start, end, startY int) {
+	if len(heights) == 0 {
+		return 0, 0, topSpacer
+	}
+	if off < 0 {
+		off = 0
+	}
+	y := topSpacer
+	first := 0
+	for first < len(heights) && y+heights[first] < off {
+		y += heights[first] + spacing
+		first++
+	}
+	if first >= len(heights) {
+		return len(heights), len(heights), y
+	}
+	lastExclusive := first
+	yy := y
+	bottomLimit := off + viewportH
+	for lastExclusive < len(heights) && yy < bottomLimit {
+		yy += heights[lastExclusive] + spacing
+		lastExclusive++
+	}
+	start = first - buffer
+	if start < 0 {
+		start = 0
+	}
+	end = lastExclusive + buffer
+	if end > len(heights) {
+		end = len(heights)
+	}
+	startY = topSpacer
+	for i := 0; i < start; i++ {
+		startY += heights[i] + spacing
+	}
+	return start, end, startY
+}
+
 func lyricOpacityAt(target, idx int) float32 {
 	d := target - idx
 	if d < 0 {
@@ -701,7 +780,8 @@ func (u *UI) lyricsView(gtx layout.Context, snap appcore.Snapshot, th uiTheme, k
 		activeSize = 22
 		spacingDP = 14
 	}
-	innerW := W - padX*2
+	padPx := gtx.Dp(unit.Dp(float32(padX)))
+	innerW := W - 2*padPx
 	if innerW < 60 {
 		innerW = 60
 	}
@@ -784,66 +864,64 @@ func (u *UI) lyricsView(gtx layout.Context, snap appcore.Snapshot, th uiTheme, k
 		prevActive = maxInt(0, active)
 	}
 
-	return u.scrollArea(gtx, key, func(gtx layout.Context) layout.Dimensions {
-		return layout.Inset{Left: unit.Dp(float32(padX)), Right: unit.Dp(float32(padX))}.Layout(gtx, func(g layout.Context) layout.Dimensions {
-			return u.fullWidth(g, func(g layout.Context) layout.Dimensions {
-				innerW := g.Constraints.Max.X
-				y := topSpacer
-				for i, line := range doc.Lines {
-					li := i
-					ln := line
-					lh := heights[i]
-					lineText := u.lyricDisplayText(doc, ln)
-					if timed {
-						targetOp := lyricOpacityAt(active, li)
-						prevOp := lyricOpacityAt(prevActive, li)
-						op := prevOp + (targetOp-prevOp)*animT
-						targetScale := lyricScaleAt(active, li)
-						prevScale := lyricScaleAt(prevActive, li)
-						scale := prevScale + (targetScale-prevScale)*animT
-						if browsing {
-							// While the reader scrolls a synced sheet by hand, show every
-							// line plainly instead of hiding distant ones.
-							op = 0.80
-							if li == active {
-								scale = 1
-							} else {
-								scale = 0.66
-							}
-						}
-						if op > 0.01 && strings.TrimSpace(lineText) != "" {
-							alpha := uint8(clamp01(float64(op)) * 255)
-							textColor := textAlphaA(alpha)
-							r := image.Rect(0, y, innerW, y+lh)
-							withRect(g, r, func(lg layout.Context) layout.Dimensions {
-								lw, lhh := innerW, lh
-								drawLine := func(dg layout.Context) layout.Dimensions {
-									return u.drawLyricLineScaled(dg, lineText, float32(activeSize), textColor, scale, lw, lhh)
-								}
-								_, lc := u.clickable(lg, fmt.Sprintf("lyric:%s:%d", key, li), drawLine, nil)
-								if lc.clicked {
-									u.core.SeekSeconds(ln.Time + 0.01)
-								}
-								return layout.Dimensions{Size: image.Pt(lw, lhh)}
-							})
-						}
-					} else {
-						if strings.TrimSpace(lineText) != "" {
-							r := image.Rect(0, y, innerW, y+lh)
-							withRect(g, r, func(lg layout.Context) layout.Dimensions {
-								lw, lhh := innerW, lh
-								u.drawTextRect(lg, image.Rect(0, 0, lw, lhh), lineText, textOptions{
-									size: unit.Sp(activeSize), color: textAlphaA(0xCC), bold: true, wrapWords: true,
-								})
-								return layout.Dimensions{Size: image.Pt(lw, lhh)}
-							})
+	contentH := lyricContentHeight(heights, spacing, topSpacer, bottomSpacer)
+	return u.virtualScrollArea(gtx, key,
+		func(contentW, viewportH int) int { return contentH },
+		func(g layout.Context, off, contentW, viewportH int) {
+			innerW := contentW - 2*padPx
+			if innerW < 60 {
+				innerW = 60
+			}
+			start, end, y := lyricVisibleRange(heights, spacing, topSpacer, off, viewportH, virtualListBufferRows)
+			for li := start; li < end; li++ {
+				ln := doc.Lines[li]
+				lh := heights[li]
+				lineText := u.lyricDisplayText(doc, ln)
+				if timed {
+					targetOp := lyricOpacityAt(active, li)
+					prevOp := lyricOpacityAt(prevActive, li)
+					op := prevOp + (targetOp-prevOp)*animT
+					targetScale := lyricScaleAt(active, li)
+					prevScale := lyricScaleAt(prevActive, li)
+					scale := prevScale + (targetScale-prevScale)*animT
+					if browsing {
+						// While the reader scrolls a synced sheet by hand, show every
+						// line plainly instead of hiding distant ones.
+						op = 0.80
+						if li == active {
+							scale = 1
+						} else {
+							scale = 0.66
 						}
 					}
-					y += lh + spacing
+					if op > 0.01 && strings.TrimSpace(lineText) != "" {
+						alpha := uint8(clamp01(float64(op)) * 255)
+						textColor := textAlphaA(alpha)
+						r := image.Rect(padPx, y, padPx+innerW, y+lh)
+						withRect(g, r, func(lg layout.Context) layout.Dimensions {
+							lw, lhh := innerW, lh
+							drawLine := func(dg layout.Context) layout.Dimensions {
+								return u.drawLyricLineScaled(dg, lineText, float32(activeSize), textColor, scale, lw, lhh)
+							}
+							_, lc := u.clickable(lg, fmt.Sprintf("lyric:%s:%d", key, li), drawLine, nil)
+							if lc.clicked {
+								u.core.SeekSeconds(ln.Time + 0.01)
+							}
+							return layout.Dimensions{Size: image.Pt(lw, lhh)}
+						})
+					}
+				} else if strings.TrimSpace(lineText) != "" {
+					r := image.Rect(padPx, y, padPx+innerW, y+lh)
+					withRect(g, r, func(lg layout.Context) layout.Dimensions {
+						lw, lhh := innerW, lh
+						u.drawTextRect(lg, image.Rect(0, 0, lw, lhh), lineText, textOptions{
+							size: unit.Sp(activeSize), color: textAlphaA(0xCC), bold: true, wrapWords: true,
+						})
+						return layout.Dimensions{Size: image.Pt(lw, lhh)}
+					})
 				}
-				y += bottomSpacer
-				return layout.Dimensions{Size: image.Pt(innerW, y)}
-			})
-		})
-	})
+				y += lh + spacing
+			}
+		},
+	)
 }

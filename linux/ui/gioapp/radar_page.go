@@ -294,9 +294,10 @@ func (u *UI) radarReleaseListWidget(snap appcore.Snapshot, th uiTheme) layout.Wi
 		glassPanel(gtx, image.Rect(0, 0, W, H), 16)
 		innerW := W - 2*pad
 		withRect(gtx, image.Rect(pad, pad, W-pad, H-pad), func(lg layout.Context) layout.Dimensions {
-			for i, rel := range releases {
+			startIdx, endIdx := u.cullItems(len(releases), 0, rowH, virtualListBufferRows)
+			for i := startIdx; i < endIdx; i++ {
 				idx := i
-				release := rel
+				release := releases[i]
 				y := i * rowH
 				withRect(lg, image.Rect(0, y, innerW, y+rowH), func(rg layout.Context) layout.Dimensions {
 					key := fmt.Sprintf("radar:release:%s", release.ID)

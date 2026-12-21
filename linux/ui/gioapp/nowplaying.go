@@ -82,6 +82,25 @@ func (u *UI) drawNowPlaying(gtx layout.Context, snap appcore.Snapshot, th uiThem
 	prevLight := lightThemeActive
 	applyThemePalette(false)
 	defer applyThemePalette(prevLight)
+
+	progress, offsetY := nowPlayingTransition(u.npAlpha, H)
+	viewport := clip.Rect(image.Rect(0, 0, W, H)).Push(gtx.Ops)
+	defer viewport.Pop()
+	if offsetY != 0 {
+		tr := op.Offset(image.Pt(0, offsetY)).Push(gtx.Ops)
+		u.drawNowPlayingContent(gtx, snap, th, W, H, progress)
+		tr.Pop()
+		return
+	}
+	u.drawNowPlayingContent(gtx, snap, th, W, H, progress)
+}
+
+func nowPlayingTransition(alpha float32, height int) (opacity float32, offsetY int) {
+	progress := float32(smoothMotion01(float64(alpha)))
+	return progress, int(math.Round((1 - float64(progress)) * float64(height)))
+}
+
+func (u *UI) drawNowPlayingContent(gtx layout.Context, snap appcore.Snapshot, th uiTheme, W, H int, opacity float32) {
 	withRect(gtx, image.Rect(0, 0, W, H), func(g layout.Context) layout.Dimensions {
 		u.clickable(g, "np:blocker", func(g layout.Context) layout.Dimensions {
 			return layout.Dimensions{Size: image.Pt(W, H)}
@@ -89,14 +108,11 @@ func (u *UI) drawNowPlaying(gtx layout.Context, snap appcore.Snapshot, th uiThem
 		return layout.Dimensions{Size: image.Pt(W, H)}
 	})
 	var stack paint.OpacityStack
-	if u.npAlpha < 0.995 {
-		stack = paint.PushOpacity(gtx.Ops, u.npAlpha)
+	pushed := opacity < 0.995
+	if pushed {
+		stack = paint.PushOpacity(gtx.Ops, opacity)
+		defer stack.Pop()
 	}
-	defer func() {
-		if u.npAlpha < 0.995 {
-			stack.Pop()
-		}
-	}()
 	u.drawNowPlayingBackdrop(gtx, snap, W, H)
 
 	dp := func(v float32) int { return gtx.Dp(unit.Dp(v)) }
@@ -120,6 +136,38 @@ func (u *UI) drawNowPlaying(gtx layout.Context, snap appcore.Snapshot, th uiThem
 			return layout.Dimensions{Size: rightRect.Size()}
 		})
 	}
+	u.drawNowPlayingCloseButton(gtx, W, H)
+}
+
+// drawNowPlayingCloseButton mirrors the official top-trailing chevron-down
+// circle, inset by the same amount from the top and trailing edges.
+func (u *UI) drawNowPlayingCloseButton(gtx layout.Context, W, H int) {
+	dp := func(v float32) int { return gtx.Dp(unit.Dp(v)) }
+	size := dp(30)
+	inset := dp(22)
+	x := W - inset - size
+	y := inset
+	if x < dp(8) {
+		x = dp(8)
+	}
+	if y+size > H-dp(8) {
+		y = H - dp(8) - size
+	}
+	if y < dp(8) {
+		y = dp(8)
+	}
+	withRect(gtx, image.Rect(x, y, x+size, y+size), func(g layout.Context) layout.Dimensions {
+		_, c := u.clickable(g, "np:close", func(ig layout.Context) layout.Dimensions {
+			u.drawIconTintCentered(ig, image.Rect(0, 0, size, size), "close", 13, colTextDim)
+			return layout.Dimensions{Size: image.Pt(size, size)}
+		}, func(ig layout.Context, sz image.Point, c *clickArea) {
+			fillRRect(ig, image.Rectangle{Max: sz}, sz.Y/2, surfaceA(lerpByte(0x14, 0x24, c.hoverT())))
+		})
+		if c.clicked {
+			u.nowPlayingOpen = false
+		}
+		return layout.Dimensions{Size: image.Pt(size, size)}
+	})
 }
 
 func drawArtworkShadow(gtx layout.Context, r image.Rectangle, radius, blur, dy int, opacity float32) {
@@ -574,78 +622,77 @@ func (u *UI) nowPlayingLyricsSheet(gtx layout.Context, snap appcore.Snapshot, th
 	if prevFocus < 0 || prevFocus >= len(doc.Lines) {
 		prevFocus = focus
 	}
-	scrollOffset := u.scrollState(key).offset
 	fadeH := gtx.Dp(unit.Dp(110))
 
-	return u.scrollArea(gtx, key, func(gtx layout.Context) layout.Dimensions {
-		return layout.Inset{Left: unit.Dp(float32(padX)), Right: unit.Dp(float32(padX))}.Layout(gtx, func(g layout.Context) layout.Dimensions {
-			return u.fullWidth(g, func(g layout.Context) layout.Dimensions {
-				innerW := g.Constraints.Max.X
-				y := topSpacer
-				for i, line := range doc.Lines {
-					li := i
-					ln := line
-					lh := heights[i]
-					lineText := u.lyricDisplayText(doc, ln)
-					if synced {
-						targetOp := float32(0.8)
-						if !browsing {
-							targetOp = lyricOpacityAt(focus, li)
-						}
-						prevOp := float32(0.8)
-						if !browsing && prevBrowsing {
-							prevOp = 0.8
-						} else if browsing && !prevBrowsing {
-							prevOp = lyricOpacityAt(prevFocus, li)
-						} else if !browsing {
-							prevOp = lyricOpacityAt(prevFocus, li)
-						}
-						op := prevOp + (targetOp-prevOp)*animT
-						targetScale := float32(1)
-						if li != focus {
-							targetScale = 0.66
-						}
-						prevScale := float32(1)
-						if li != prevFocus {
-							prevScale = 0.66
-						}
-						scale := prevScale + (targetScale-prevScale)*animT
-						cyScreen := float64(y+lh/2) - float64(scrollOffset)
-						op *= edgeFadeMask(cyScreen, float64(H), float64(fadeH))
-						if op > 0.01 && strings.TrimSpace(lineText) != "" {
-							alpha := uint8(clamp01(float64(op)) * 255)
-							r := image.Rect(0, y, innerW, y+lh)
-							withRect(g, r, func(lg layout.Context) layout.Dimensions {
-								lw, lhh := innerW, lh
-								drawLine := func(dg layout.Context) layout.Dimensions {
-									return u.drawLyricLineScaled(dg, lineText, float32(lineSize), whiteA(alpha), scale, lw, lhh)
-								}
-								_, lc := u.clickable(lg, fmt.Sprintf("lyric:%s:%d", key, li), drawLine, nil)
-								if lc.clicked {
-									u.core.SeekSeconds(ln.Time + 0.01)
-								}
-								return layout.Dimensions{Size: image.Pt(lw, lhh)}
-							})
-						}
-					} else {
-						cyScreen := float64(y+lh/2) - float64(scrollOffset)
-						op := float32(0.8) * edgeFadeMask(cyScreen, float64(H), float64(fadeH))
-						if op > 0.01 && strings.TrimSpace(lineText) != "" {
-							alpha := uint8(clamp01(float64(op)) * 255)
-							r := image.Rect(0, y, innerW, y+lh)
-							withRect(g, r, func(lg layout.Context) layout.Dimensions {
-								u.drawTextRect(lg, image.Rect(0, 0, innerW, lh), lineText, textOptions{
-									size: unit.Sp(lineSize), color: whiteA(alpha), bold: true, wrapWords: true,
-								})
-								return layout.Dimensions{Size: image.Pt(innerW, lh)}
-							})
-						}
+	contentH := lyricContentHeight(heights, spacing, topSpacer, bottomSpacer)
+	return u.virtualScrollArea(gtx, key,
+		func(contentW, viewportH int) int { return contentH },
+		func(g layout.Context, off, contentW, viewportH int) {
+			innerW := contentW - 2*padX
+			if innerW < 60 {
+				innerW = 60
+			}
+			start, end, y := lyricVisibleRange(heights, spacing, topSpacer, off, viewportH, virtualListBufferRows)
+			for li := start; li < end; li++ {
+				ln := doc.Lines[li]
+				lh := heights[li]
+				lineText := u.lyricDisplayText(doc, ln)
+				if synced {
+					targetOp := float32(0.8)
+					if !browsing {
+						targetOp = lyricOpacityAt(focus, li)
 					}
-					y += lh + spacing
+					prevOp := float32(0.8)
+					if !browsing && prevBrowsing {
+						prevOp = 0.8
+					} else if browsing && !prevBrowsing {
+						prevOp = lyricOpacityAt(prevFocus, li)
+					} else if !browsing {
+						prevOp = lyricOpacityAt(prevFocus, li)
+					}
+					op := prevOp + (targetOp-prevOp)*animT
+					targetScale := float32(1)
+					if li != focus {
+						targetScale = 0.66
+					}
+					prevScale := float32(1)
+					if li != prevFocus {
+						prevScale = 0.66
+					}
+					scale := prevScale + (targetScale-prevScale)*animT
+					cyScreen := float64(y+lh/2) - float64(off)
+					op *= edgeFadeMask(cyScreen, float64(viewportH), float64(fadeH))
+					if op > 0.01 && strings.TrimSpace(lineText) != "" {
+						alpha := uint8(clamp01(float64(op)) * 255)
+						r := image.Rect(padX, y, padX+innerW, y+lh)
+						withRect(g, r, func(lg layout.Context) layout.Dimensions {
+							lw, lhh := innerW, lh
+							drawLine := func(dg layout.Context) layout.Dimensions {
+								return u.drawLyricLineScaled(dg, lineText, float32(lineSize), whiteA(alpha), scale, lw, lhh)
+							}
+							_, lc := u.clickable(lg, fmt.Sprintf("lyric:%s:%d", key, li), drawLine, nil)
+							if lc.clicked {
+								u.core.SeekSeconds(ln.Time + 0.01)
+							}
+							return layout.Dimensions{Size: image.Pt(lw, lhh)}
+						})
+					}
+				} else {
+					cyScreen := float64(y+lh/2) - float64(off)
+					op := float32(0.8) * edgeFadeMask(cyScreen, float64(viewportH), float64(fadeH))
+					if op > 0.01 && strings.TrimSpace(lineText) != "" {
+						alpha := uint8(clamp01(float64(op)) * 255)
+						r := image.Rect(padX, y, padX+innerW, y+lh)
+						withRect(g, r, func(lg layout.Context) layout.Dimensions {
+							u.drawTextRect(lg, image.Rect(0, 0, innerW, lh), lineText, textOptions{
+								size: unit.Sp(lineSize), color: whiteA(alpha), bold: true, wrapWords: true,
+							})
+							return layout.Dimensions{Size: image.Pt(innerW, lh)}
+						})
+					}
 				}
-				y += bottomSpacer
-				return layout.Dimensions{Size: image.Pt(innerW, y)}
-			})
-		})
-	})
+				y += lh + spacing
+			}
+		},
+	)
 }

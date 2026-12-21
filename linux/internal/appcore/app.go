@@ -25,7 +25,7 @@ const (
 	AlbumsPageSize    = 30
 	ArtistsPageSize   = 30
 	FavoritesPageSize = 100
-	AppVersion        = "0.12.1"
+	AppVersion        = "0.13.0"
 )
 
 type LogEntry struct {
@@ -95,11 +95,14 @@ type TrackInfoState struct {
 }
 
 // ShareState holds the streaming-platform links resolved for the open Share
-// sheet. Links are fetched asynchronously when the sheet opens.
+// sheet. Kind is "song", "album" or "artist"; TargetID identifies the item
+// and SongID is kept for song shares.
 type ShareState struct {
-	SongID  string
-	Loading bool
-	Links   songlink.SongLinks
+	Kind     string
+	TargetID string
+	SongID   string
+	Loading  bool
+	Links    songlink.SongLinks
 }
 
 type Snapshot struct {

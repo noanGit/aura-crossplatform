@@ -808,8 +808,9 @@ func (u *UI) drawAlbumMenuOverlay(gtx layout.Context, snap appcore.Snapshot, W, 
 			u.core.DownloadAlbum(subsonic.AlbumWithSongs{Album: album})
 		})})
 	}
+	addDivider()
+	items = append(items, menuItem{icon: "share", label: i18n.T("Share"), action: closeAnd(func() { u.openShareAlbumModal(album) })})
 	if album.ArtistID != "" {
-		addDivider()
 		artistName := album.Artist
 		if artistName == "" && len(album.Artists) > 0 {
 			artistName = album.Artists[0].Name
@@ -854,6 +855,8 @@ func (u *UI) drawArtistMenuOverlay(gtx layout.Context, snap appcore.Snapshot, W,
 	addDivider()
 	starred := artistStarred(artist, snap)
 	items = append(items, menuItem{icon: "favorite", label: favoriteLabel(starred), accent: starred, action: closeAnd(func() { u.core.ToggleFavoriteArtist(artist) })})
+	addDivider()
+	items = append(items, menuItem{icon: "share", label: i18n.T("Share"), action: closeAnd(func() { u.openShareArtistModal(artist) })})
 	u.drawMenuPopup(gtx, snap, W, H, "artistmenu", u.artistMenuPos, items, func() { u.artistMenuOpen = false })
 }
 

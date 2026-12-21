@@ -144,3 +144,78 @@ func TestFetchLinksFallsBackToDeezerUniversal(t *testing.T) {
 		t.Fatalf("page URL = %q", links.PageURL)
 	}
 }
+
+func TestFetchAlbumAndArtistLinks(t *testing.T) {
+	itunes := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Query().Get("entity") {
+		case "album":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"resultCount": 1,
+				"results": []map[string]any{{
+					"collectionId":      500,
+					"collectionName":    "Cool Album",
+					"artistName":        "Alesso",
+					"collectionViewUrl": "https://music.apple.com/us/album/cool-album/500?uo=4",
+				}},
+			})
+		case "musicArtist":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"resultCount": 1,
+				"results": []map[string]any{{
+					"artistName":    "Alesso",
+					"artistLinkUrl": "https://music.apple.com/us/artist/alesso/432?uo=4",
+				}},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer itunes.Close()
+
+	deezer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/search/album":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": []map[string]any{{
+					"id": 700, "title": "Cool Album", "link": "https://www.deezer.com/album/700",
+					"artist": map[string]any{"name": "Alesso"},
+				}},
+			})
+		case "/search/artist":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": []map[string]any{{
+					"id": 800, "name": "Alesso", "link": "https://www.deezer.com/artist/800",
+				}},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer deezer.Close()
+
+	svc := newServiceWithBases(itunes.Client(), itunes.URL, deezer.URL)
+	album := svc.FetchAlbumLinks(context.Background(), "Cool Album", "Alesso")
+	if album.PageURL != "" {
+		t.Fatalf("album universal link should be empty: %q", album.PageURL)
+	}
+	if album.AppleMusic == nil || album.AppleMusic.URL != "https://music.apple.com/us/album/cool-album/500" || album.AppleMusic.IsSearch {
+		t.Fatalf("album apple link = %#v", album.AppleMusic)
+	}
+	if album.Deezer == nil || album.Deezer.URL != "https://www.deezer.com/album/700" {
+		t.Fatalf("album deezer link = %#v", album.Deezer)
+	}
+	if album.Spotify == nil || !album.Spotify.IsSearch || !strings.Contains(album.Spotify.URL, "Alesso%20Cool%20Album") {
+		t.Fatalf("album spotify fallback = %#v", album.Spotify)
+	}
+
+	artist := svc.FetchArtistLinks(context.Background(), "Alesso")
+	if artist.AppleMusic == nil || artist.AppleMusic.URL != "https://music.apple.com/us/artist/alesso/432" {
+		t.Fatalf("artist apple link = %#v", artist.AppleMusic)
+	}
+	if artist.Deezer == nil || artist.Deezer.URL != "https://www.deezer.com/artist/800" {
+		t.Fatalf("artist deezer link = %#v", artist.Deezer)
+	}
+	if artist.YouTubeMusic == nil || !artist.YouTubeMusic.IsSearch || !strings.Contains(artist.YouTubeMusic.URL, "Alesso") {
+		t.Fatalf("artist youtube fallback = %#v", artist.YouTubeMusic)
+	}
+}

@@ -61,6 +61,9 @@ func (u *UI) pageInset(gtx layout.Context, body layout.Widget) layout.Dimensions
 
 func (u *UI) pageInsetTop(gtx layout.Context, body layout.Widget, top unit.Dp) layout.Dimensions {
 	return layout.Inset{Top: top, Left: unit.Dp(34), Right: unit.Dp(34), Bottom: unit.Dp(40)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+		prev := u.layoutOriginY
+		u.layoutOriginY += gtx.Dp(top)
+		defer func() { u.layoutOriginY = prev }()
 		return u.fullWidth(gtx, body)
 	})
 }
@@ -74,6 +77,8 @@ func (u *UI) fullWidth(gtx layout.Context, w layout.Widget) layout.Dimensions {
 
 func (u *UI) vstack(gap int, children ...layout.Widget) layout.Widget {
 	return func(gtx layout.Context) layout.Dimensions {
+		baseY := u.layoutOriginY
+		cursor := 0
 		fc := make([]layout.FlexChild, len(children))
 		for i, ch := range children {
 			child := ch
@@ -82,7 +87,12 @@ func (u *UI) vstack(gap int, children ...layout.Widget) layout.Widget {
 					gtx.Constraints.Min.X = gtx.Constraints.Max.X
 				}
 				gtx.Constraints.Min.Y = 0
-				return child(gtx)
+				prev := u.layoutOriginY
+				u.layoutOriginY = baseY + cursor
+				d := child(gtx)
+				u.layoutOriginY = prev
+				cursor += d.Size.Y + gap
+				return d
 			})
 		}
 		return layout.Flex{Axis: layout.Vertical, Gap: gap}.Layout(gtx, fc...)
@@ -715,8 +725,9 @@ func (u *UI) albumGrid(gtx layout.Context, keyPrefix string, albums []subsonic.A
 	cardH := cover + textH
 	rows := (len(albums) + cols - 1) / cols
 	totalH := rows*cardH + maxInt(0, rows-1)*gap
-	for i, album := range albums {
-		al := album
+	startRow, endRow := u.cullItems(rows, 0, cardH+gap, virtualListBufferRows)
+	for i := startRow * cols; i < len(albums) && i < endRow*cols; i++ {
+		al := albums[i]
 		idx := i
 		x := (i % cols) * (cover + gap)
 		y := (i / cols) * (cardH + gap)
@@ -783,8 +794,9 @@ func (u *UI) artistGrid(gtx layout.Context, keyPrefix string, artists []subsonic
 	cardH := cover + textH
 	rows := (len(artists) + cols - 1) / cols
 	totalH := rows*cardH + maxInt(0, rows-1)*gap
-	for i, artist := range artists {
-		ar := artist
+	startRow, endRow := u.cullItems(rows, 0, cardH+gap, virtualListBufferRows)
+	for i := startRow * cols; i < len(artists) && i < endRow*cols; i++ {
+		ar := artists[i]
 		idx := i
 		x := (i % cols) * (cover + gap)
 		y := (i / cols) * (cardH + gap)
@@ -832,8 +844,9 @@ func (u *UI) recentFlow(gtx layout.Context, keyPrefix string, albums []subsonic.
 	}
 	rows := (len(albums) + cols - 1) / cols
 	totalH := rows*cardH + maxInt(0, rows-1)*gapY
-	for i, album := range albums {
-		al := album
+	startRow, endRow := u.cullItems(rows, 0, cardH+gapY, virtualListBufferRows)
+	for i := startRow * cols; i < len(albums) && i < endRow*cols; i++ {
+		al := albums[i]
 		idx := i
 		x := (i % cols) * (cardW + gapX)
 		y := (i / cols) * (cardH + gapY)
@@ -1031,8 +1044,9 @@ func (u *UI) homeQuickPicks(gtx layout.Context, keyPrefix string, albums []subso
 	cardH := gtx.Dp(unit.Dp(70))
 	rows := (len(albums) + cols - 1) / cols
 	totalH := rows*cardH + maxInt(0, rows-1)*gap
-	for i, album := range albums {
-		al := album
+	startRow, endRow := u.cullItems(rows, 0, cardH+gap, virtualListBufferRows)
+	for i := startRow * cols; i < len(albums) && i < endRow*cols; i++ {
+		al := albums[i]
 		idx := i
 		x := (i % cols) * (cardW + gap)
 		y := (i / cols) * (cardH + gap)
@@ -1621,8 +1635,9 @@ func (u *UI) favoritesTab(snap appcore.Snapshot, th uiTheme) pagedTabParts {
 		children = append(children, func(gtx layout.Context) layout.Dimensions {
 			W := gtx.Constraints.Max.X
 			rowH := gtx.Dp(unit.Dp(36))
-			for i, artist := range artists {
-				ar := artist
+			startIdx, endIdx := u.cullItems(len(artists), 0, rowH, virtualListBufferRows)
+			for i := startIdx; i < endIdx; i++ {
+				ar := artists[i]
 				y := i * rowH
 				withRect(gtx, image.Rect(0, y, W, y+rowH), func(rg layout.Context) layout.Dimensions {
 					_, c := u.clickable(rg, fmt.Sprintf("fav-artist:%d:%s", i, ar.ID), func(g layout.Context) layout.Dimensions {
@@ -1682,8 +1697,9 @@ func (u *UI) playlistGrid(gtx layout.Context, keyPrefix string, playlists []subs
 	cardH := cover + textH
 	rows := (len(playlists) + cols - 1) / cols
 	totalH := rows*cardH + maxInt(0, rows-1)*gap
-	for i, playlist := range playlists {
-		pl := playlist
+	startRow, endRow := u.cullItems(rows, 0, cardH+gap, virtualListBufferRows)
+	for i := startRow * cols; i < len(playlists) && i < endRow*cols; i++ {
+		pl := playlists[i]
 		idx := i
 		x := (i % cols) * (cover + gap)
 		y := (i / cols) * (cardH + gap)
@@ -1794,8 +1810,9 @@ func (u *UI) searchBody(snap appcore.Snapshot, th uiTheme) layout.Widget {
 		children = append(children, func(gtx layout.Context) layout.Dimensions {
 			W := gtx.Constraints.Max.X
 			rowH := gtx.Dp(unit.Dp(42))
-			for i, artist := range artists {
-				ar := artist
+			startIdx, endIdx := u.cullItems(len(artists), 0, rowH, virtualListBufferRows)
+			for i := startIdx; i < endIdx; i++ {
+				ar := artists[i]
 				y := i * rowH
 				withRect(gtx, image.Rect(0, y, W, y+rowH), func(rg layout.Context) layout.Dimensions {
 					rowKey := fmt.Sprintf("search-artist:%d:%s", i, ar.ID)
@@ -1847,8 +1864,9 @@ func (u *UI) searchBody(snap appcore.Snapshot, th uiTheme) layout.Widget {
 		children = append(children, func(gtx layout.Context) layout.Dimensions {
 			W := gtx.Constraints.Max.X
 			rowH := gtx.Dp(unit.Dp(58))
-			for i, album := range albums {
-				al := album
+			startIdx, endIdx := u.cullItems(len(albums), 0, rowH, virtualListBufferRows)
+			for i := startIdx; i < endIdx; i++ {
+				al := albums[i]
 				y := i * rowH
 				withRect(gtx, image.Rect(0, y, W, y+rowH), func(rg layout.Context) layout.Dimensions {
 					rowKey := fmt.Sprintf("search-album:%d:%s", i, al.ID)
@@ -2385,9 +2403,12 @@ func (u *UI) songTableWidgetWithPlay(keyPrefix string, songs []subsonic.Song, sh
 			trailing = trackPlayButtonSize(gtx, rowH) + gtx.Dp(unit.Dp(12))
 		}
 		head := u.trackHeadStyledTrailing(gtx, showTrackNumbers, trailing)
-		y := head.Size.Y
-		for i, song := range songs {
-			idx := i
+		yStart := head.Size.Y
+		totalH := yStart + len(songs)*rowH
+		startIdx, endIdx := u.cullItems(len(songs), yStart, rowH, virtualListBufferRows)
+		for idx := startIdx; idx < endIdx; idx++ {
+			song := songs[idx]
+			y := yStart + idx*rowH
 			r := image.Rect(0, y, W, y+rowH)
 			withRect(gtx, r, func(rg layout.Context) layout.Dimensions {
 				num := idx + 1
@@ -2411,9 +2432,8 @@ func (u *UI) songTableWidgetWithPlay(keyPrefix string, songs []subsonic.Song, sh
 				}, !showTrackNumbers, play)
 				return layout.Dimensions{Size: r.Size()}
 			})
-			y += rowH
 		}
-		return layout.Dimensions{Size: image.Pt(W, y)}
+		return layout.Dimensions{Size: image.Pt(W, totalH)}
 	}
 }
 

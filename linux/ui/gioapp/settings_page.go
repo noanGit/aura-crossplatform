@@ -926,9 +926,10 @@ func (u *UI) settingsServersPane(snap appcore.Snapshot, th uiTheme) layout.Widge
 			}
 			gtx.Constraints.Min.X = W
 			rowH := gtx.Dp(unit.Dp(54))
-			y := 0
-			for _, srv := range servers {
-				server := srv
+			startIdx, endIdx := u.cullItems(len(servers), 0, rowH, virtualListBufferRows)
+			for i := startIdx; i < endIdx; i++ {
+				server := servers[i]
+				y := i * rowH
 				withRect(gtx, image.Rect(0, y, W, y+rowH), func(rg layout.Context) layout.Dimensions {
 					textRight := W - 156
 					if textRight < 100 {
@@ -961,9 +962,8 @@ func (u *UI) settingsServersPane(snap appcore.Snapshot, th uiTheme) layout.Widge
 					})
 					return layout.Dimensions{Size: image.Pt(W, rowH)}
 				})
-				y += rowH
 			}
-			return layout.Dimensions{Size: image.Pt(W, y)}
+			return layout.Dimensions{Size: image.Pt(W, len(servers)*rowH)}
 		}
 	}
 

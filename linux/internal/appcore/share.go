@@ -20,7 +20,7 @@ func (a *App) ShareSong(song subsonic.Song) {
 	a.mu.Lock()
 	seq := a.shareSeq + 1
 	a.shareSeq = seq
-	a.share = ShareState{SongID: song.ID, Loading: true}
+	a.share = ShareState{Kind: "song", TargetID: song.ID, SongID: song.ID, Loading: true}
 	svc := a.songLinks
 	a.mu.Unlock()
 	if svc == nil {
@@ -35,7 +35,67 @@ func (a *App) ShareSong(song subsonic.Song) {
 		if a.shareSeq != seq {
 			return
 		}
-		a.share = ShareState{SongID: song.ID, Loading: false, Links: links}
+		a.share = ShareState{Kind: "song", TargetID: song.ID, SongID: song.ID, Loading: false, Links: links}
+	}()
+}
+
+// ShareAlbum opens the async link resolution for an album's Share sheet.
+func (a *App) ShareAlbum(album subsonic.Album) {
+	name := strings.TrimSpace(album.Name)
+	if name == "" {
+		return
+	}
+	artist := strings.TrimSpace(album.Artist)
+	if artist == "" && len(album.Artists) > 0 {
+		artist = strings.TrimSpace(album.Artists[0].Name)
+	}
+	a.mu.Lock()
+	seq := a.shareSeq + 1
+	a.shareSeq = seq
+	a.share = ShareState{Kind: "album", TargetID: album.ID, Loading: true}
+	svc := a.songLinks
+	a.mu.Unlock()
+	if svc == nil {
+		svc = songlink.NewService()
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+		defer cancel()
+		links := svc.FetchAlbumLinks(ctx, name, artist)
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		if a.shareSeq != seq {
+			return
+		}
+		a.share = ShareState{Kind: "album", TargetID: album.ID, Loading: false, Links: links}
+	}()
+}
+
+// ShareArtist opens the async link resolution for an artist's Share sheet.
+func (a *App) ShareArtist(artist subsonic.Artist) {
+	name := strings.TrimSpace(artist.Name)
+	if name == "" {
+		return
+	}
+	a.mu.Lock()
+	seq := a.shareSeq + 1
+	a.shareSeq = seq
+	a.share = ShareState{Kind: "artist", TargetID: artist.ID, Loading: true}
+	svc := a.songLinks
+	a.mu.Unlock()
+	if svc == nil {
+		svc = songlink.NewService()
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+		defer cancel()
+		links := svc.FetchArtistLinks(ctx, name)
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		if a.shareSeq != seq {
+			return
+		}
+		a.share = ShareState{Kind: "artist", TargetID: artist.ID, Loading: false, Links: links}
 	}()
 }
 

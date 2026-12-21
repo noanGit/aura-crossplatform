@@ -99,26 +99,63 @@ func (t *shareTestTransport) RoundTrip(req *http.Request) (*http.Response, error
 func newShareTestApp(t *testing.T) (*App, *shareTestTransport) {
 	t.Helper()
 	itunes := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"resultCount": 1,
-			"results": []map[string]any{{
-				"trackId":      99,
-				"trackName":    "Cool Song",
-				"artistName":   "Alesso",
-				"trackViewUrl": "https://music.apple.com/us/album/x/99?i=99&uo=4",
-			}},
-		})
+		switch r.URL.Query().Get("entity") {
+		case "album":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"resultCount": 1,
+				"results": []map[string]any{{
+					"collectionId":      500,
+					"collectionName":    "Cool Album",
+					"artistName":        "Alesso",
+					"collectionViewUrl": "https://music.apple.com/us/album/cool-album/500?uo=4",
+				}},
+			})
+		case "musicArtist":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"resultCount": 1,
+				"results": []map[string]any{{
+					"artistName":    "Alesso",
+					"artistLinkUrl": "https://music.apple.com/us/artist/alesso/432?uo=4",
+				}},
+			})
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"resultCount": 1,
+				"results": []map[string]any{{
+					"trackId":      99,
+					"trackName":    "Cool Song",
+					"artistName":   "Alesso",
+					"trackViewUrl": "https://music.apple.com/us/album/x/99?i=99&uo=4",
+				}},
+			})
+		}
 	}))
 	t.Cleanup(itunes.Close)
 	deezer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"data": []map[string]any{{
-				"id":     7,
-				"title":  "Cool Song",
-				"link":   "https://www.deezer.com/track/7",
-				"artist": map[string]any{"name": "Alesso"},
-			}},
-		})
+		switch r.URL.Path {
+		case "/search/album":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": []map[string]any{{
+					"id": 700, "title": "Cool Album", "link": "https://www.deezer.com/album/700",
+					"artist": map[string]any{"name": "Alesso"},
+				}},
+			})
+		case "/search/artist":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": []map[string]any{{
+					"id": 800, "name": "Alesso", "link": "https://www.deezer.com/artist/800",
+				}},
+			})
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": []map[string]any{{
+					"id":     7,
+					"title":  "Cool Song",
+					"link":   "https://www.deezer.com/track/7",
+					"artist": map[string]any{"name": "Alesso"},
+				}},
+			})
+		}
 	}))
 	t.Cleanup(deezer.Close)
 	itURL, _ := url.Parse(itunes.URL)
@@ -175,5 +212,28 @@ func TestCopySongLinkUsesUniversalLink(t *testing.T) {
 	tr.mu.Unlock()
 	if itunesHits == 0 {
 		t.Fatal("expected the iTunes catalogue to be queried")
+	}
+}
+
+func TestShareAlbumAndArtistResolveLinks(t *testing.T) {
+	a, _ := newShareTestApp(t)
+
+	a.ShareAlbum(subsonic.Album{ID: "al1", Name: "Cool Album", Artist: "Alesso"})
+	snap := waitSnapshot(t, a, func(s Snapshot) bool {
+		return s.Share.Kind == "album" && s.Share.TargetID == "al1" && !s.Share.Loading
+	})
+	if snap.Share.Links.PageURL != "" {
+		t.Fatalf("album page URL = %q", snap.Share.Links.PageURL)
+	}
+	if snap.Share.Links.AppleMusic == nil || snap.Share.Links.Deezer == nil {
+		t.Fatalf("album links = %#v", snap.Share.Links)
+	}
+
+	a.ShareArtist(subsonic.Artist{ID: "ar1", Name: "Alesso"})
+	snap = waitSnapshot(t, a, func(s Snapshot) bool {
+		return s.Share.Kind == "artist" && s.Share.TargetID == "ar1" && !s.Share.Loading
+	})
+	if snap.Share.Links.AppleMusic == nil || snap.Share.Links.Deezer == nil {
+		t.Fatalf("artist links = %#v", snap.Share.Links)
 	}
 }

@@ -12,6 +12,7 @@ import (
 
 	"gioui.org/f32"
 	"gioui.org/layout"
+	"gioui.org/op"
 	"gioui.org/op/clip"
 	"gioui.org/op/paint"
 	"gioui.org/text"
@@ -41,10 +42,7 @@ func sharePlatformRows(links songlink.SongLinks) []sharePlatformRowSpec {
 	}
 }
 
-func (u *UI) openShareModal(song subsonic.Song) {
-	if song.ID == "" && strings.TrimSpace(song.Title) == "" {
-		return
-	}
+func (u *UI) prepareShareModal() {
 	u.trackMenuOpen = false
 	u.albumMenuOpen = false
 	u.artistMenuOpen = false
@@ -52,7 +50,6 @@ func (u *UI) openShareModal(song subsonic.Song) {
 	u.tunerOpen = false
 	u.closePlaylistModals()
 	u.shareOpen = true
-	u.shareSong = song
 	u.shareCopiedPlatform = ""
 	if u.scrolls != nil {
 		if st := u.scrolls["sharemodal:scroll"]; st != nil {
@@ -60,65 +57,102 @@ func (u *UI) openShareModal(song subsonic.Song) {
 			st.target = 0
 		}
 	}
+}
+
+func (u *UI) openShareModal(song subsonic.Song) {
+	if song.ID == "" && strings.TrimSpace(song.Title) == "" {
+		return
+	}
+	u.prepareShareModal()
+	u.shareKind = "song"
+	u.shareSong = song
+	u.shareAlbum = subsonic.Album{}
+	u.shareArtist = subsonic.Artist{}
 	if u.core != nil {
 		u.core.ShareSong(song)
 	}
 }
 
+func (u *UI) openShareAlbumModal(album subsonic.Album) {
+	if album.ID == "" && strings.TrimSpace(album.Name) == "" {
+		return
+	}
+	u.prepareShareModal()
+	u.shareKind = "album"
+	u.shareAlbum = album
+	u.shareSong = subsonic.Song{}
+	u.shareArtist = subsonic.Artist{}
+	if u.core != nil {
+		u.core.ShareAlbum(album)
+	}
+}
+
+func (u *UI) openShareArtistModal(artist subsonic.Artist) {
+	if artist.ID == "" && strings.TrimSpace(artist.Name) == "" {
+		return
+	}
+	u.prepareShareModal()
+	u.shareKind = "artist"
+	u.shareArtist = artist
+	u.shareSong = subsonic.Song{}
+	u.shareAlbum = subsonic.Album{}
+	if u.core != nil {
+		u.core.ShareArtist(artist)
+	}
+}
+
 func (u *UI) closeShareModal() {
 	u.shareOpen = false
+	u.shareKind = ""
 	u.shareSong = subsonic.Song{}
+	u.shareAlbum = subsonic.Album{}
+	u.shareArtist = subsonic.Artist{}
 	u.shareCopiedPlatform = ""
 }
 
-func drawSharePlayTriangle(g layout.Context, r image.Rectangle, c color.NRGBA) {
-	if r.Dx() <= 0 || r.Dy() <= 0 {
-		return
-	}
-	var p clip.Path
-	p.Begin(g.Ops)
-	p.MoveTo(f32.Pt(float32(r.Min.X), float32(r.Min.Y)))
-	p.LineTo(f32.Pt(float32(r.Max.X), float32(r.Min.Y+r.Dy()/2)))
-	p.LineTo(f32.Pt(float32(r.Min.X), float32(r.Max.Y)))
-	p.Close()
-	paint.FillShape(g.Ops, c, clip.Outline{Path: p.End()}.Op())
-}
-
-func (u *UI) drawSharePlatformIcon(g layout.Context, r image.Rectangle, icon string, c color.NRGBA) {
-	white := color.NRGBA{R: 0xFF, G: 0xFF, B: 0xFF, A: 0xFF}
+func sharePlatformIconAsset(icon string) string {
 	switch icon {
 	case "spotify":
-		fillMenuEllipse(g, r, c)
-		tri := image.Rect(r.Min.X+r.Dx()*34/100, r.Min.Y+r.Dy()*27/100, r.Min.X+r.Dx()*77/100, r.Min.Y+r.Dy()*73/100)
-		drawSharePlayTriangle(g, tri, white)
+		return "share/spotify.png"
 	case "apple":
-		u.drawIconTintCentered(g, r, "note", 18, c)
+		return "share/applemusic.png"
 	case "youtube":
-		fillRRect(g, r, g.Dp(unit.Dp(6)), c)
-		tri := image.Rect(r.Min.X+r.Dx()*35/100, r.Min.Y+r.Dy()*27/100, r.Min.X+r.Dx()*77/100, r.Min.Y+r.Dy()*73/100)
-		drawSharePlayTriangle(g, tri, white)
+		return "share/youtubemusic.png"
 	case "deezer":
-		// A small waveform: five bars of different heights.
-		heights := []float64{0.38, 0.78, 1.0, 0.62, 0.46}
-		bw := float64(r.Dx()) * 0.14
-		gap := float64(r.Dx()) * 0.075
-		total := bw*float64(len(heights)) + gap*float64(len(heights)-1)
-		x0 := float64(r.Min.X) + (float64(r.Dx())-total)/2
-		cy := float64(r.Min.Y) + float64(r.Dy())/2
-		for i, h := range heights {
-			bh := float64(r.Dy()) * h
-			x := x0 + float64(i)*(bw+gap)
-			rr := image.Rect(int(x), int(cy-bh/2), int(x+bw+0.5), int(cy+bh/2+0.5))
-			fillRRect(g, rr, maxInt(1, int(bw/2)), c)
-		}
+		return "share/deezer.png"
 	case "yandex":
-		fillMenuEllipse(g, r, c)
-		u.drawTextRow(g, r, "Y", textOptions{size: 16, color: white, bold: true, align: text.Middle})
+		return "share/yandexmusic.png"
 	case "universal":
-		fillMenuEllipse(g, r, c)
-		inner := image.Rect(r.Min.X+r.Dx()*22/100, r.Min.Y+r.Dy()*22/100, r.Min.X+r.Dx()*78/100, r.Min.Y+r.Dy()*78/100)
-		drawTrackMenuVectorIcon(g, inner, "link", white, uiTheme{})
+		return "share/universal.png"
+	default:
+		return ""
 	}
+}
+
+func (u *UI) drawSharePlatformIcon(g layout.Context, r image.Rectangle, icon string, alpha float32) {
+	if r.Dx() <= 0 || r.Dy() <= 0 || alpha <= 0.002 {
+		return
+	}
+	e := u.images.embeddedAsset(sharePlatformIconAsset(icon))
+	if e == nil {
+		return
+	}
+	if alpha < 0.999 {
+		stack := paint.PushOpacity(g.Ops, clampF(alpha, 0, 1))
+		defer stack.Pop()
+	}
+	withRect(g, r, func(ig layout.Context) layout.Dimensions {
+		size := r.Size()
+		scale := f32.Affine2D{}.Scale(f32.Point{}, f32.Pt(
+			float32(size.X)/float32(maxInt(1, e.size.X)),
+			float32(size.Y)/float32(maxInt(1, e.size.Y)),
+		))
+		tr := op.Affine(scale).Push(ig.Ops)
+		e.op.Add(ig.Ops)
+		paint.PaintOp{}.Add(ig.Ops)
+		tr.Pop()
+		return layout.Dimensions{Size: size}
+	})
 }
 
 func drawShareCopyIcon(g layout.Context, r image.Rectangle, copied bool, tint color.NRGBA) {
@@ -128,11 +162,21 @@ func drawShareCopyIcon(g layout.Context, r image.Rectangle, copied bool, tint co
 		drawSettingsCheck(g, check, color.NRGBA{R: 0xFF, G: 0xFF, B: 0xFF, A: 0xFF})
 		return
 	}
-	w := float32(maxInt(1, g.Dp(unit.Dp(1.4))))
+	w := float32(maxInt(1, g.Dp(unit.Dp(1.5))))
 	bx, by := float32(r.Min.X), float32(r.Min.Y)
 	bw, bh := float32(r.Dx()), float32(r.Dy())
-	strokeRRect(g, image.Rect(int(bx+bw*0.12), int(by+bh*0.12), int(bx+bw*0.68), int(by+bh*0.68)), maxInt(2, g.Dp(unit.Dp(3))), w, tint)
-	strokeRRect(g, image.Rect(int(bx+bw*0.32), int(by+bh*0.32), int(bx+bw*0.88), int(by+bh*0.88)), maxInt(2, g.Dp(unit.Dp(3))), w, tint)
+	pt := func(nx, ny float32) f32.Point { return f32.Pt(bx+nx*bw, by+ny*bh) }
+	// Front sheet and the top-left edge of the sheet behind it.
+	radius := maxInt(2, g.Dp(unit.Dp(2)))
+	strokeRRect(g, image.Rect(int(bx+bw*0.30), int(by+bh*0.30), int(bx+bw*0.90), int(by+bh*0.90)), radius, w, tint)
+	strokeMenuPath(g, w, tint, func(p *clip.Path) {
+		p.MoveTo(pt(0.10, 0.60))
+		p.LineTo(pt(0.10, 0.22))
+		p.QuadTo(pt(0.10, 0.10), pt(0.22, 0.10))
+		p.LineTo(pt(0.58, 0.10))
+		p.QuadTo(pt(0.70, 0.10), pt(0.70, 0.22))
+		p.LineTo(pt(0.70, 0.40))
+	})
 }
 
 func (u *UI) drawShareLinkRow(g layout.Context, rowX, rowW, rowY, rowH int, spec sharePlatformRowSpec, th uiTheme) {
@@ -150,18 +194,18 @@ func (u *UI) drawShareLinkRow(g layout.Context, rowX, rowW, rowY, rowH int, spec
 		if hover > 0.001 {
 			fillHoverRRect(dg, image.Rect(0, 0, rowW, rowH), dg.Dp(unit.Dp(12)), hoverA(0x0C), hover)
 		}
-		iconCol := spec.iconColor
+		iconAlpha := float32(1)
 		nameCol := colText
 		subCol := colMuted
 		if disabled {
-			iconCol = withAlpha(iconCol, 0x66)
+			iconAlpha = 0.38
 			nameCol = withAlpha(nameCol, 0x66)
 			subCol = withAlpha(subCol, 0x88)
 		}
 		iconSize := dg.Dp(unit.Dp(28))
 		iconX := dg.Dp(unit.Dp(16))
 		iconY := (rowH - iconSize) / 2
-		u.drawSharePlatformIcon(dg, image.Rect(iconX, iconY, iconX+iconSize, iconY+iconSize), spec.icon, iconCol)
+		u.drawSharePlatformIcon(dg, image.Rect(iconX, iconY, iconX+iconSize, iconY+iconSize), spec.icon, iconAlpha)
 		textLeft := iconX + iconSize + dg.Dp(unit.Dp(14))
 		copySize := dg.Dp(unit.Dp(32))
 		rightReserve := dg.Dp(unit.Dp(48))
@@ -228,7 +272,7 @@ func (u *UI) drawShareLinkRow(g layout.Context, rowX, rowW, rowY, rowH int, spec
 	})
 }
 
-func (u *UI) drawShareLinks(cg layout.Context, links songlink.SongLinks, th uiTheme) layout.Dimensions {
+func (u *UI) drawShareLinks(cg layout.Context, links songlink.SongLinks, th uiTheme, includeUniversal bool) layout.Dimensions {
 	cw := cg.Constraints.Max.X
 	if cw <= 0 {
 		cw = cg.Constraints.Min.X
@@ -251,27 +295,52 @@ func (u *UI) drawShareLinks(cg layout.Context, links songlink.SongLinks, th uiTh
 		u.drawShareLinkRow(cg, padX, rowW, y, rowH, rows[i], th)
 		y += rowH + gap
 	}
-	// Divider before the Universal Link row.
-	divY := y - gap + dividerH/2
-	fillRect(cg, image.Rect(padX+cg.Dp(unit.Dp(4)), divY, cw-padX-cg.Dp(unit.Dp(4)), divY+1), surfaceA(0x18))
-	y += dividerH
-	if len(rows) > 5 {
-		u.drawShareLinkRow(cg, padX, rowW, y, rowH, rows[5], th)
-		y += rowH
+	if includeUniversal {
+		// Divider before the Universal Link row.
+		divY := y - gap + dividerH/2
+		fillRect(cg, image.Rect(padX+cg.Dp(unit.Dp(4)), divY, cw-padX-cg.Dp(unit.Dp(4)), divY+1), surfaceA(0x18))
+		y += dividerH
+		if len(rows) > 5 {
+			u.drawShareLinkRow(cg, padX, rowW, y, rowH, rows[5], th)
+			y += rowH
+		}
 	}
 	return layout.Dimensions{Size: image.Pt(cw, y+cg.Dp(unit.Dp(6)))}
+}
+
+func shareStateMatches(state appcore.ShareState, kind, targetID string) bool {
+	if kind == "song" && state.SongID != "" && state.SongID == targetID {
+		return true
+	}
+	return state.Kind == kind && state.TargetID == targetID
 }
 
 func (u *UI) drawShareModal(gtx layout.Context, snap appcore.Snapshot, th uiTheme, W, H int) {
 	if !u.shareOpen {
 		return
 	}
-	song := u.shareSong
+	kind := u.shareKind
+	if kind == "" {
+		kind = "song"
+	}
+	targetID := u.shareSong.ID
+	switch kind {
+	case "album":
+		targetID = u.shareAlbum.ID
+	case "artist":
+		targetID = u.shareArtist.ID
+	default:
+		kind = "song"
+	}
 	u.drawScrim(gtx, W, H, 0.55)
 	u.drawModalBackdrop(gtx, "sharemodal:backdrop", W, H, func() { u.closeShareModal() })
 
 	pw := gtx.Dp(unit.Dp(460))
-	ph := gtx.Dp(unit.Dp(540))
+	phDP := unit.Dp(540)
+	if kind != "song" {
+		phDP = unit.Dp(450)
+	}
+	ph := gtx.Dp(phDP)
 	rect := modalRect(W, H, pw, ph)
 	u.modalPanel(gtx, "sharemodal:panel", rect, func(pg layout.Context) {
 		pw, ph := rect.Dx(), rect.Dy()
@@ -282,14 +351,14 @@ func (u *UI) drawShareModal(gtx layout.Context, snap appcore.Snapshot, th uiThem
 		footerY := ph - pad - btnH
 		bodyTop := titleH
 		bodyBottom := footerY - pg.Dp(unit.Dp(8))
-		loading := snap.Share.SongID != song.ID || snap.Share.Loading
+		loading := snap.Share.Loading || !shareStateMatches(snap.Share, kind, targetID)
 		if loading {
 			u.drawTextRow(pg, image.Rect(pad, bodyTop, pw-pad, bodyBottom), i18n.T("Finding links..."), textOptions{size: 14, color: colTextDim, align: text.Middle})
 		} else if bodyBottom > bodyTop {
 			bodyRect := image.Rect(0, bodyTop, pw, bodyBottom)
 			withRect(pg, bodyRect, func(bg layout.Context) layout.Dimensions {
 				u.scrollArea(bg, "sharemodal:scroll", func(cg layout.Context) layout.Dimensions {
-					return u.drawShareLinks(cg, snap.Share.Links, th)
+					return u.drawShareLinks(cg, snap.Share.Links, th, kind == "song")
 				})
 				return layout.Dimensions{Size: bodyRect.Size()}
 			})

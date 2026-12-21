@@ -746,6 +746,52 @@ func (u *UI) drawSwitch(gtx layout.Context, key string, on bool, th uiTheme, onT
 
 // --- Scroll area ---
 
+const virtualListBuffer = 4
+
+// visibleItemRange returns the half-open item range intersecting the viewport
+// expanded by buffer items on both sides. itemStartY is the content-space y of
+// item zero and itemHeight is the distance between item starts.
+func visibleItemRange(total, itemStartY, itemHeight, viewportOff, viewportH, buffer int) (start, end int) {
+	if total <= 0 || itemHeight <= 0 {
+		return 0, 0
+	}
+	relTop := viewportOff - itemStartY
+	relBottom := relTop + viewportH
+	lo := relTop - buffer*itemHeight
+	hi := relBottom + buffer*itemHeight
+	if hi <= 0 || lo >= total*itemHeight {
+		return 0, 0
+	}
+	start = 0
+	if lo > 0 {
+		start = lo / itemHeight
+	}
+	end = total
+	if hi < total*itemHeight {
+		end = (hi + itemHeight - 1) / itemHeight
+	}
+	if start < 0 {
+		start = 0
+	}
+	if end > total {
+		end = total
+	}
+	if end < start {
+		return 0, 0
+	}
+	return start, end
+}
+
+// cullItems returns the item range to render for a list or grid whose widget
+// begins at content-space y = u.layoutOriginY. Without an active scroll
+// viewport it returns the full range.
+func (u *UI) cullItems(total, localStartY, itemHeight, buffer int) (start, end int) {
+	if !u.renderViewportActive {
+		return 0, total
+	}
+	return visibleItemRange(total, u.layoutOriginY+localStartY, itemHeight, u.renderViewportOff, u.renderViewportH, buffer)
+}
+
 type scrollState struct {
 	scroll      gesture.Scroll
 	offset      float32
@@ -774,6 +820,35 @@ func (u *UI) scrollState(key string) *scrollState {
 }
 
 func (u *UI) scrollArea(gtx layout.Context, key string, content layout.Widget) layout.Dimensions {
+	var call op.CallOp
+	return u.scrollAreaWith(gtx, key,
+		func(cgtx layout.Context, viewportH int) int {
+			m := op.Record(cgtx.Ops)
+			dims := content(cgtx)
+			call = m.Stop()
+			return dims.Size.Y
+		},
+		func(gtx layout.Context, off, contentW, viewportH int) {
+			call.Add(gtx.Ops)
+		},
+	)
+}
+
+// virtualScrollArea is the virtualized counterpart of scrollArea. The caller
+// supplies the total content height up front and draws only the rows/lines
+// intersecting the viewport (plus its own buffer) inside draw. gtx passed to
+// draw is already clipped to the viewport, scroll-transformed, and has content
+// width constraints; absolute content coordinates are expected.
+func (u *UI) virtualScrollArea(gtx layout.Context, key string, totalHeight func(contentW, viewportH int) int, draw func(gtx layout.Context, off, contentW, viewportH int)) layout.Dimensions {
+	return u.scrollAreaWith(gtx, key,
+		func(cgtx layout.Context, viewportH int) int {
+			return totalHeight(cgtx.Constraints.Max.X, viewportH)
+		},
+		draw,
+	)
+}
+
+func (u *UI) scrollAreaWith(gtx layout.Context, key string, measure func(cgtx layout.Context, viewportH int) int, draw func(gtx layout.Context, off, contentW, viewportH int)) layout.Dimensions {
 	st := u.scrollState(key)
 	w := gtx.Constraints.Max.X
 	h := gtx.Constraints.Max.Y
@@ -875,16 +950,41 @@ func (u *UI) scrollArea(gtx layout.Context, key string, content layout.Widget) l
 			contentW = w - gutter
 		}
 	}
-	// measure and record content
 	cgtx := gtx
 	cgtx.Constraints = layout.Constraints{
 		Min: image.Point{},
 		Max: image.Pt(contentW, 1<<20),
 	}
-	m := op.Record(cgtx.Ops)
-	dims := content(cgtx)
-	call := m.Stop()
-	contentH := dims.Size.Y
+	prevViewActive := u.renderViewportActive
+	prevViewOff := u.renderViewportOff
+	prevViewH := u.renderViewportH
+	prevOrigin := u.layoutOriginY
+	// While content is recorded for measuring, cull against the current viewport
+	// plus the wheel target so a fast tick cannot reveal a blank strip before
+	// the easing catches up.
+	viewOff := int(math.Round(float64(st.offset)))
+	viewH := h
+	targetOff := int(math.Round(float64(st.target)))
+	if targetOff < viewOff {
+		if viewOff > 0 {
+			viewH += viewOff - targetOff
+		}
+		viewOff = targetOff
+	} else if targetOff > viewOff {
+		viewH += targetOff - viewOff
+	}
+	if viewOff < 0 {
+		viewOff = 0
+	}
+	u.renderViewportActive = true
+	u.renderViewportOff = viewOff
+	u.renderViewportH = viewH
+	u.layoutOriginY = 0
+	contentH := measure(cgtx, h)
+	u.renderViewportActive = prevViewActive
+	u.renderViewportOff = prevViewOff
+	u.renderViewportH = prevViewH
+	u.layoutOriginY = prevOrigin
 	if contentH < h {
 		contentH = h
 	}
@@ -939,7 +1039,24 @@ func (u *UI) scrollArea(gtx layout.Context, key string, content layout.Widget) l
 	area := clip.Rect(viewport).Push(gtx.Ops)
 	st.scroll.Add(gtx.Ops)
 	trans := op.Offset(image.Pt(0, -off)).Push(gtx.Ops)
-	call.Add(gtx.Ops)
+	dgtx := gtx
+	dgtx.Constraints = layout.Constraints{
+		Min: image.Point{},
+		Max: image.Pt(contentW, 1<<20),
+	}
+	prevViewActive = u.renderViewportActive
+	prevViewOff = u.renderViewportOff
+	prevViewH = u.renderViewportH
+	prevOrigin = u.layoutOriginY
+	u.renderViewportActive = true
+	u.renderViewportOff = off
+	u.renderViewportH = h
+	u.layoutOriginY = 0
+	draw(dgtx, off, contentW, h)
+	u.renderViewportActive = prevViewActive
+	u.renderViewportOff = prevViewOff
+	u.renderViewportH = prevViewH
+	u.layoutOriginY = prevOrigin
 	trans.Pop()
 	area.Pop()
 	// scrollbar (lyrics are driven automatically and stay free of a visible bar)
