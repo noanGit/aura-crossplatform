@@ -2,6 +2,7 @@
 name = "aurora"
 version = "0.1.0"
 edition = "2024"
+description = "Aurora. Based on Aura. An unofficial cross-platform Rust + egui port of Aura."
 
 [dependencies]
 eframe = { version = "0.32.3", default-features = false, features = ["wgpu", "default_fonts", "x11", "wayland"] }

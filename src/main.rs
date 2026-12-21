@@ -24,7 +24,7 @@ use eframe::egui;
 use model::Paths;
 
 fn window_icon() -> Option<Arc<egui::IconData>> {
-    let bytes = assets::asset_bytes("appicon/aura_256.png")?;
+    let bytes = assets::asset_bytes("appicon/aurora_256.png")?;
     let img = image::load_from_memory(bytes).ok()?.to_rgba8();
     let (w, h) = img.dimensions();
     Some(Arc::new(egui::IconData { rgba: img.into_raw(), width: w, height: h }))

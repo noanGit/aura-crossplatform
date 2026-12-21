@@ -4331,6 +4331,13 @@ fn pane_about(app: &mut App, ui: &mut egui::Ui, theme: &Theme) -> bool {
             theme.text_dim,
             12.0,
         );
+        note_block(ui, "Aurora. Based on Aura.", theme.text_dim, 12.0);
+        note_block(
+            ui,
+            "Unofficial cross-platform Rust port of Aura by adrbn.",
+            theme.muted,
+            12.0,
+        );
         let (_, ar) = ui.allocate_space(Vec2::new(w, 36.0));
         let copy_r = Rect::from_min_size(ar.min, Vec2::new(auto_button_w("Copy", false), 36.0));
         if button_at(
@@ -4374,7 +4381,7 @@ fn pane_about(app: &mut App, ui: &mut egui::Ui, theme: &Theme) -> bool {
             ui,
             "about:source",
             "Source & updates",
-            "https://github.com/noanGit/aura-crossplatform",
+            "https://github.com/noanGit/aura-crossplatform/tree/aurora",
             &mut app.images,
             theme,
         );
@@ -4383,6 +4390,14 @@ fn pane_about(app: &mut App, ui: &mut egui::Ui, theme: &Theme) -> bool {
             "about:privacy",
             "Privacy Policy",
             "https://github.com/noanGit/aura-crossplatform/blob/main/PRIVACY.md",
+            &mut app.images,
+            theme,
+        );
+        link_row(
+            ui,
+            "about:official",
+            "Official Aura (adrbn)",
+            "https://github.com/adrbn/aura",
             &mut app.images,
             theme,
         );

@@ -1734,7 +1734,7 @@ fn home_wrapped_card(app: &mut App, ui: &mut Ui, th: &Theme, rect: Rect) -> bool
         pos2(rect.left() + 14.0, rect.center().y - cover * 0.5),
         Vec2::splat(cover),
     );
-    if let Some(tex) = app.images.embedded(ui.ctx(), "appicon/aura_256.png") {
+    if let Some(tex) = app.images.embedded(ui.ctx(), "appicon/aurora_256.png") {
         theme::fill_rrect(&painter, cover_rect, 10.0, Color32::from_black_alpha(0x66));
         paint_texture(ui, tex, cover_rect);
         theme::stroke_rrect(
