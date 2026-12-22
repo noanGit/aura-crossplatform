@@ -67,6 +67,8 @@ impl AudioEngine {
 
         let thread_state = ThreadState {
             player: None,
+            player_pos: None,
+            rate: 1.0,
             volume: 1.0,
             playing: false,
             ended: true,
@@ -207,6 +209,8 @@ fn smoothstep01(t: f32) -> f32 {
 
 struct ThreadState {
     player: Option<Player>,
+    player_pos: Option<Arc<AtomicI64>>,
+    rate: f32,
     volume: f32,
     playing: bool,
     ended: bool,
@@ -235,9 +239,16 @@ impl ThreadState {
         self.playing_flag.store(value, Ordering::Relaxed);
     }
 
+    fn sync_player_pos(&mut self) {
+        if let Some(tp) = &self.player_pos {
+            self.pos.store(tp.load(Ordering::Relaxed), Ordering::Relaxed);
+        }
+    }
+
     fn stop_current(&mut self) {
         // Dropping the Player signals its source to stop; the DeviceSink stays alive.
         self.player = None;
+        self.player_pos = None;
         self.fade_out = None;
         self.fade_in_remaining = 0.0;
         self.fade_in_total = 0.0;
@@ -331,10 +342,12 @@ impl ThreadState {
             player.set_volume(self.volume);
         }
         let eq_src = EqSource::new(decoder, self.eq.clone());
-        player.append(eq_src);
+        let tracker = Arc::new(AtomicI64::new(0));
+        player.append(PositionSource::new(eq_src, tracker.clone()));
         player.play();
 
         self.player = Some(player);
+        self.player_pos = Some(tracker);
         self.ended = false;
         self.pos.store(0, Ordering::Relaxed);
         self.set_playing(true);
@@ -470,10 +483,7 @@ impl ThreadState {
                 if let Some(player) = &self.player {
                     if self.playing && !player.is_paused() {
                         player.pause();
-                        if let Some(p) = &self.player {
-                            self.pos
-                                .store(p.get_pos().as_millis() as i64, Ordering::Relaxed);
-                        }
+                        self.sync_player_pos();
                         self.set_playing(false);
                     } else {
                         player.play();
@@ -493,8 +503,7 @@ impl ThreadState {
                 if let Some(player) = &self.player {
                     if self.playing {
                         player.pause();
-                        let pos = player.get_pos().as_millis() as i64;
-                        self.pos.store(pos, Ordering::Relaxed);
+                        self.sync_player_pos();
                         self.set_playing(false);
                     }
                 }
@@ -521,8 +530,13 @@ impl ThreadState {
             }
             Cmd::Seek(ms) => {
                 let ms = ms.max(0);
+                let rate = self.rate.max(0.25) as f64;
+                let raw = Duration::from_secs_f64((ms as f64 / 1000.0 / rate).max(0.0));
                 if let Some(player) = &self.player {
-                    if player.try_seek(Duration::from_millis(ms as u64)).is_ok() {
+                    if player.try_seek(raw).is_ok() {
+                        if let Some(tp) = &self.player_pos {
+                            tp.store(ms, Ordering::Relaxed);
+                        }
                         self.pos.store(ms, Ordering::Relaxed);
                     }
                 }
@@ -531,6 +545,8 @@ impl ThreadState {
                 if let Ok(mut g) = self.eq.lock() { *g = gains; }
             }
             Cmd::SetRate(rate) => {
+                let rate = rate.clamp(0.25, 4.0);
+                self.rate = rate;
                 if let Some(player) = &self.player {
                     player.set_speed(rate);
                 }
@@ -576,11 +592,14 @@ impl ThreadState {
                 }
             }
         }
-        let Some(player) = &self.player else {
+        if self.player.is_none() {
             return;
-        };
-
-        let ended_now = self.playing && !player.is_paused() && player.empty();
+        }
+        self.sync_player_pos();
+        let ended_now = self
+            .player
+            .as_ref()
+            .is_some_and(|player| self.playing && !player.is_paused() && player.empty());
         if ended_now {
             if !self.ended {
                 self.ended = true;
@@ -589,9 +608,6 @@ impl ThreadState {
             }
             return;
         }
-
-        let position = player.get_pos().as_millis() as i64;
-        self.pos.store(position, Ordering::Relaxed);
     }
 }
 
@@ -1068,6 +1084,69 @@ impl Biquad {
         self.z1[ch] = self.b1 * x - self.a1 * y + self.z2[ch];
         self.z2[ch] = self.b2 * x - self.a2 * y;
         y
+    }
+}
+
+/// Counts source samples consumed by the decoder, giving the track position in
+/// original content time regardless of the player's varispeed rate.
+struct PositionSource<I: Source> {
+    input: I,
+    pos: Arc<AtomicI64>,
+    channels: usize,
+    sample_rate: f64,
+    chan_idx: usize,
+    frames: u64,
+    base_ms: f64,
+}
+
+impl<I: Source> PositionSource<I> {
+    fn new(input: I, pos: Arc<AtomicI64>) -> Self {
+        let channels = (input.channels().get() as usize).max(1);
+        let sample_rate = (input.sample_rate().get() as f64).max(1.0);
+        Self { input, pos, channels, sample_rate, chan_idx: 0, frames: 0, base_ms: 0.0 }
+    }
+
+    fn store_position(&self) {
+        let ms = (self.base_ms + self.frames as f64 * 1000.0 / self.sample_rate).round() as i64;
+        self.pos.store(ms, Ordering::Relaxed);
+    }
+}
+
+impl<I: Source> Iterator for PositionSource<I> {
+    type Item = I::Item;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let v = self.input.next()?;
+        self.chan_idx += 1;
+        if self.chan_idx >= self.channels {
+            self.chan_idx = 0;
+            self.frames += 1;
+            if self.frames % 64 == 0 {
+                self.store_position();
+            }
+        }
+        Some(v)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.input.size_hint()
+    }
+}
+
+impl<I: Source> Source for PositionSource<I> {
+    fn current_span_len(&self) -> Option<usize> { self.input.current_span_len() }
+    fn channels(&self) -> rodio::ChannelCount { self.input.channels() }
+    fn sample_rate(&self) -> rodio::SampleRate { self.input.sample_rate() }
+    fn total_duration(&self) -> Option<Duration> { self.input.total_duration() }
+    fn try_seek(&mut self, pos: Duration) -> Result<(), SeekError> {
+        let r = self.input.try_seek(pos);
+        if r.is_ok() {
+            self.base_ms = pos.as_secs_f64() * 1000.0;
+            self.chan_idx = 0;
+            self.frames = 0;
+            self.store_position();
+        }
+        r
     }
 }
 
