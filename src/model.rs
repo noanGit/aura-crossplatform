@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 pub const APP_NAME: &str = "Aurora";
+pub const APP_ID: &str = "dev.noan.Aurora";
 pub const APP_BRAND: &str = "Aurora";
 pub const APP_BASED_PREFIX: &str = "Based on ";
 pub const APP_BASED_ACCENT: &str = "Aura";

@@ -41,6 +41,7 @@ fn main() -> eframe::Result {
         .with_min_inner_size([800.0, 600.0])
         .with_maximized(mode == "maximized")
         .with_fullscreen(mode == "fullscreen")
+        .with_app_id(model::APP_ID)
         .with_title(model::APP_NAME);
     if let Some(icon) = window_icon() { viewport = viewport.with_icon(icon); }
 
@@ -57,7 +58,7 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
     eframe::run_native(
-        model::APP_NAME,
+        model::APP_ID,
         options,
         Box::new(move |cc| {
             theme::install_fonts(&cc.egui_ctx);
