@@ -2969,6 +2969,19 @@ fn downloads_dir_bytes(ui: &egui::Ui, dir: &std::path::Path) -> i64 {
     v
 }
 
+fn cache_size_bytes_cached(ui: &egui::Ui, app: &App) -> i64 {
+    let now = ui.input(|i| i.time);
+    let id = egui::Id::new("aura_cached_cache_size_bytes");
+    if let Some((t, v)) = ui.data(|d| d.get_temp::<(f64, i64)>(id)) {
+        if now >= t && now - t < 60.0 {
+            return v;
+        }
+    }
+    let v = app.cache_size_bytes();
+    ui.data_mut(|d| d.insert_temp(id, (now, v)));
+    v
+}
+
 fn pane_settings_downloads(app: &mut App, ui: &mut egui::Ui, theme: &Theme) -> bool {
     let mut dirty = false;
     pane_heading(ui, "Downloads", theme);
@@ -3085,7 +3098,7 @@ fn pane_settings_downloads(app: &mut App, ui: &mut egui::Ui, theme: &Theme) -> b
 
     let cache_enabled = app.cfg.cache_enabled;
     let cache_bytes = if cache_enabled {
-        app.cache_size_bytes() as i64
+        cache_size_bytes_cached(ui, app)
     } else {
         0
     };
@@ -3193,6 +3206,9 @@ fn pane_settings_downloads(app: &mut App, ui: &mut egui::Ui, theme: &Theme) -> b
                 if confirming {
                     app.ui.settings_clear_cache_confirm = false;
                     app.clear_cache();
+                    ui.data_mut(|d| {
+                        d.insert_temp(egui::Id::new("aura_cached_cache_size_bytes"), (0.0_f64, 0_i64));
+                    });
                     app.ui.settings_cache_cleared = true;
                 } else {
                     app.ui.settings_clear_cache_confirm = true;
