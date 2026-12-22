@@ -2159,7 +2159,9 @@ fn pane_playback(app: &mut App, ui: &mut egui::Ui, theme: &Theme) -> bool {
         for (val, title, detail) in opts {
             let selected = app.cfg.stream_quality.eq_ignore_ascii_case(val);
             if select_row(ui, title, detail, selected, theme) && !selected {
-                app.cfg.stream_quality = val.to_string();
+                let (q, br) = normalize_stream_quality(val);
+                app.cfg.stream_quality = q.to_string();
+                app.cfg.max_bitrate = br;
                 dirty = true;
             }
         }
@@ -3048,7 +3050,7 @@ fn pane_settings_downloads(app: &mut App, ui: &mut egui::Ui, theme: &Theme) -> b
         for (val, title, detail) in opts {
             let selected = app.cfg.download_quality.eq_ignore_ascii_case(val);
             if select_row(ui, title, detail, selected, theme) && !selected {
-                app.cfg.download_quality = val.to_string();
+                app.cfg.download_quality = normalize_download_quality(val).to_string();
                 dirty = true;
             }
         }

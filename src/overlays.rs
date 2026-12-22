@@ -15,7 +15,7 @@ use eframe::egui::{
 
 use crate::images::{IconColor, ImageCache};
 use crate::model::{
-    Album, Artist, LyricLine, Song, default_cover_colors, format_bytes, format_duration,
+    Album, Artist, LyricLine, Song, default_cover_colors, format_bytes, format_duration, normalize_stream_quality,
 };
 use crate::state::{App, MenuTarget};
 use crate::theme::{self, PLAYER_H, Theme};
@@ -2816,16 +2816,11 @@ fn track_info_playback_format(app: &App, song: &Song) -> String {
     match suffix.as_str() {
         "ogg" | "opus" | "wma" => format!("MP3 (Auto-transcoded from {})", upper),
         "flac" | "alac" => {
-            if app.cfg.max_bitrate > 0
-                && !app
-                    .cfg
-                    .stream_quality
-                    .trim()
-                    .eq_ignore_ascii_case("lossless")
-            {
+            let (_, bitrate) = normalize_stream_quality(&app.cfg.stream_quality);
+            if bitrate > 0 {
                 format!(
                     "MP3 {} kbps (Transcoded from {})",
-                    app.cfg.max_bitrate, upper
+                    bitrate, upper
                 )
             } else {
                 format!("{} (Original)", upper)
@@ -4411,6 +4406,193 @@ pub fn draw_tuner_overlay(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
         if matches!(app.ui.menu, Some(MenuTarget::Tuner)) {
             app.ui.menu = None;
         }
+    }
+}
+
+// ===========================================================================
+// Self-updater modal
+// ===========================================================================
+
+pub fn draw_update_modal(app: &mut App, ui: &mut egui::Ui, rect: Rect) {
+    if !app.ui.update_modal_open {
+        return;
+    }
+    let Some(rel) = app.update_release.clone() else {
+        app.ui.update_modal_open = false;
+        return;
+    };
+    let ctx = ui.ctx().clone();
+    ensure_overlay_fonts(&ctx);
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && !app.update_downloading {
+        app.close_update_modal();
+        return;
+    }
+    let theme = app.theme();
+    let screen = rect;
+    let panel = centered_rect(screen, 500.0, 278.0);
+    let mut outside_clicked = false;
+    egui::Area::new(Id::new("aura_update_modal"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(screen.min)
+        .movable(false)
+        .show(&ctx, |ui| {
+            ui.painter()
+                .rect_filled(screen, 0.0, Color32::from_black_alpha(140));
+            let pointer_in_panel = ctx
+                .pointer_interact_pos()
+                .map(|p| panel.contains(p))
+                .unwrap_or(false);
+            let bd = ui.allocate_rect(screen, Sense::click());
+            if (bd.clicked() || bd.secondary_clicked()) && !pointer_in_panel {
+                outside_clicked = true;
+            }
+            let _panel_resp = ui.allocate_rect(panel, Sense::click());
+            theme::glass_panel(ui.painter(), panel, 16.0, &theme);
+
+            let pad = 24.0_f32;
+            let btn_h = 36.0_f32;
+            let by = panel.max.y - pad - btn_h;
+            let downloading = app.update_downloading;
+            let err = app.update_error.clone();
+            let progress = app.update_progress.clamp(0, 100);
+
+            widgets::paint_text(
+                ui,
+                Rect::from_min_size(
+                    Pos2::new(panel.min.x + pad, panel.min.y + pad),
+                    Vec2::new((panel.width() - 2.0 * pad).max(40.0), 42.0),
+                ),
+                "Update Available",
+                widgets::heading_font(34.0),
+                theme.text,
+                Align2::LEFT_CENTER,
+                true,
+            );
+
+            let body_top = panel.min.y + pad + 52.0;
+            let body_bottom = if downloading {
+                by - 34.0
+            } else {
+                by - 18.0
+            };
+            let (body, body_col) = if !err.is_empty() {
+                (format!("Update failed: {}", err), theme.text)
+            } else if downloading {
+                (format!("Downloading update... {}%", progress), theme.text_dim)
+            } else {
+                (
+                    format!(
+                        "A new version of Aurora is available: v{} (current: v{}). Download it now? Aurora will restart after installing.",
+                        rel.version,
+                        crate::model::APP_VERSION
+                    ),
+                    theme.text_dim,
+                )
+            };
+            if body_bottom > body_top {
+                widgets::paint_text_wrapped(
+                    ui,
+                    Rect::from_min_max(
+                        Pos2::new(panel.min.x + pad, body_top),
+                        Pos2::new(panel.max.x - pad, body_bottom),
+                    ),
+                    &body,
+                    widgets::font(14.0),
+                    body_col,
+                    Align2::LEFT_TOP,
+                );
+            }
+
+            if downloading {
+                let bar = Rect::from_min_max(
+                    Pos2::new(panel.min.x + pad, by - 18.0),
+                    Pos2::new(panel.max.x - pad, by - 10.0),
+                );
+                theme::fill_rrect(
+                    ui.painter(),
+                    bar,
+                    bar.height() / 2.0,
+                    theme::surface_alpha(&theme, 0x1E),
+                );
+                let fill_w = bar.width() * (progress as f32 / 100.0).clamp(0.0, 1.0);
+                if fill_w > 0.5 {
+                    let fill = Rect::from_min_size(bar.min, Vec2::new(fill_w, bar.height()));
+                    theme::fill_rrect(ui.painter(), fill, bar.height() / 2.0, theme.accent);
+                }
+                let bw = 190.0_f32.min((panel.width() - 2.0 * pad).max(40.0));
+                let r = Rect::from_min_size(
+                    Pos2::new(panel.max.x - pad - bw, by),
+                    Vec2::new(bw, btn_h),
+                );
+                let label = format!("Downloading... {}%", progress);
+                let _ = modal_button(
+                    ui,
+                    Id::new("aura_update_downloading"),
+                    r,
+                    &label,
+                    BtnStyle::Accent,
+                    false,
+                    13.0,
+                    &theme,
+                );
+                return;
+            }
+
+            let mut action_label = "Download";
+            let mut action_key = "aura_update_download";
+            let mut action_w = 120.0_f32;
+            let mut open_release = false;
+            if !err.is_empty() {
+                action_label = "Retry";
+                action_key = "aura_update_retry";
+            } else if rel.asset.is_none() {
+                action_label = "Open Release Page";
+                action_key = "aura_update_open";
+                action_w = 170.0_f32;
+                open_release = true;
+            }
+            let later_w = 92.0_f32;
+            let gap = 10.0_f32;
+            let action_x = panel.max.x - pad - action_w;
+            let later_x = action_x - gap - later_w;
+            if modal_button(
+                ui,
+                Id::new("aura_update_later"),
+                Rect::from_min_size(Pos2::new(later_x, by), Vec2::new(later_w, btn_h)),
+                "Later",
+                BtnStyle::Flat,
+                true,
+                13.0,
+                &theme,
+            ) {
+                app.close_update_modal();
+            }
+            let action_rect = Rect::from_min_size(
+                Pos2::new(action_x, by),
+                Vec2::new(action_w, btn_h),
+            );
+            if modal_button(
+                ui,
+                Id::new(action_key),
+                action_rect,
+                action_label,
+                BtnStyle::Accent,
+                true,
+                13.0,
+                &theme,
+            ) {
+                if open_release {
+                    if !rel.page_url.trim().is_empty() {
+                        crate::platform::open_external(&rel.page_url);
+                    }
+                    app.close_update_modal();
+                } else {
+                    app.start_update_download();
+                }
+            }
+        });
+    if outside_clicked && !app.update_downloading {
+        app.close_update_modal();
     }
 }
 

@@ -755,14 +755,14 @@ fn stream_cache_path(url: &str) -> PathBuf {
         }
     }
 
-    std::env::temp_dir().join(format!("aura-egui-stream-{hash}.{ext}"))
+    std::env::temp_dir().join(format!("aurora-egui-stream-{hash}.{ext}"))
 }
 
 fn part_path_for(dest: &Path) -> PathBuf {
     let mut name = dest
         .file_name()
         .map(|n| n.to_os_string())
-        .unwrap_or_else(|| std::ffi::OsString::from("aura-egui-stream"));
+        .unwrap_or_else(|| std::ffi::OsString::from("aurora-egui-stream"));
     name.push(".part");
     dest.with_file_name(name)
 }

@@ -20,7 +20,12 @@ pub fn load_config(paths: &Paths) -> Config {
             obj.insert("servers".into(), serde_json::Value::Array(Vec::new()));
         }
     }
-    serde_json::from_value::<Config>(value).unwrap_or_default()
+    let mut cfg = serde_json::from_value::<Config>(value).unwrap_or_default();
+    let (stream_q, stream_br) = normalize_stream_quality(&cfg.stream_quality);
+    cfg.stream_quality = stream_q.to_string();
+    cfg.max_bitrate = stream_br;
+    cfg.download_quality = normalize_download_quality(&cfg.download_quality).to_string();
+    cfg
 }
 
 pub fn save_config(paths: &Paths, cfg: &Config) -> Result<(), String> {
@@ -60,7 +65,7 @@ fn temp_path_for(path: &Path) -> PathBuf {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    parent.join(format!(".tmp-aura-{}-{}-{}.json", pid, n, nanos))
+    parent.join(format!(".tmp-aurora-{}-{}-{}.json", pid, n, nanos))
 }
 
 fn atomic_write(path: &Path, data: &[u8]) -> Result<(), String> {

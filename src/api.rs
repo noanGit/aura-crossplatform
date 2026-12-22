@@ -480,6 +480,28 @@ impl SubsonicClient {
         self.stream_url_for_suffix(song_id, "", quality, max_bitrate)
     }
 
+    /// Original-file download endpoint (used for lossless downloads).
+    pub fn download_url(&self, song_id: &str) -> Result<String, String> {
+        self.build_url("download", &[("id", song_id.to_string())])
+    }
+
+    /// Resolve the media URL for the requested download quality. Lossy qualities
+    /// use server-side MP3 transcode with the quality's exact bitrate; lossless
+    /// native codecs use the original-file endpoint.
+    pub fn download_url_for_quality(
+        &self,
+        song_id: &str,
+        suffix: &str,
+        quality: &str,
+    ) -> Result<String, String> {
+        let q = normalize_download_quality(quality);
+        if q == "lossless" && Self::codec_native_playable(suffix) {
+            return self.download_url(song_id);
+        }
+        let bitrate = if q == "lossless" { 320 } else { download_quality_bitrate(q) };
+        self.stream_url_for_suffix(song_id, suffix, q, bitrate)
+    }
+
     /// True when rodio/symphonia can decode the original file (FLAC, MP3, WAV).
     /// Ogg/Opus/AAC files must be transcoded by the server; Symphonia 0.5
     /// cannot decode Opus and the bundled rodio features do not include it.
@@ -596,7 +618,8 @@ impl SubsonicClient {
         F: FnMut(u64, u64),
     {
         use std::io::{Read, Write as IoWrite};
-        let url = self.stream_url_for_suffix(song_id, suffix, quality, max_bitrate)?;
+        let _ = max_bitrate;
+        let url = self.download_url_for_quality(song_id, suffix, quality)?;
         let mut req = self.http.get(&url);
         for (k, v) in &self.server.headers {
             req = req.header(k.as_str(), v.as_str());
@@ -669,7 +692,8 @@ impl SubsonicClient {
         F: FnMut(u64, u64),
     {
         use std::io::{Read, Write as IoWrite};
-        let url = self.stream_url_for_suffix(song_id, suffix, quality, max_bitrate)?;
+        let _ = max_bitrate;
+        let url = self.download_url_for_quality(song_id, suffix, quality)?;
         let existing = fs::metadata(partial).map(|m| m.len()).unwrap_or(0);
         let mut req = self.http.get(&url);
         for (k, v) in &self.server.headers {
@@ -885,7 +909,7 @@ fn temp_path_for(dest: &Path) -> PathBuf {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    parent.join(format!(".aura-tmp-{}-{}-{}.part", pid, n, nanos))
+    parent.join(format!(".aurora-tmp-{}-{}-{}.part", pid, n, nanos))
 }
 
 fn rename_replace(tmp: &Path, dest: &Path) -> std::io::Result<()> {

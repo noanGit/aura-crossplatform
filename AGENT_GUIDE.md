@@ -20,7 +20,7 @@ official Aura project: https://github.com/adrbn/aura
 - `src/overlays.rs` — Now Playing, menus, modals, tuner.
 - `src/platform.rs` — platform integration helpers (external links/folders).
 
-UI conventions: dark `#121212` canvas, aurora glow background, 16dp grid, sidebar 258dp, player bar 108dp, Vavin Condensed headings, PNG icons, rounded glass panels, accent `#FF2E54` by default. On Linux config/cache paths remain `~/.config/aura`, `~/.local/share/aura`, `~/.cache/aura` for compatibility with existing Aura setups; on Windows they use `%AppData%\aura` and `%LocalAppData%\aura` (XDG overrides are still honored).
+UI conventions: dark `#121212` canvas, aurora glow background, 16dp grid, sidebar 258dp, player bar 108dp, Vavin Condensed headings, PNG icons, rounded glass panels, accent `#FF2E54` by default. On Linux config/cache paths remain `~/.config/aurora`, `~/.local/share/aurora`, `~/.cache/aurora` for compatibility with existing Aura setups; on Windows they use `%AppData%\aurora` and `%LocalAppData%\aurora` (XDG overrides are still honored).
 
 Platform integration: Linux uses MPRIS2 via zbus (Linux-only dependency); other platforms use a no-op MPRIS stub. Discord RPC uses Unix sockets on Unix and `\\.\pipe\discord-ipc-N` named pipes on Windows. wgpu uses Vulkan on Linux and DX12 with Vulkan fallback on Windows.
 

@@ -20,6 +20,7 @@ mod pages_special;
 mod splash;
 mod state;
 mod theme;
+mod updater;
 mod widgets;
 
 use std::sync::Arc;

@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub const APP_NAME: &str = "Aurora";
 pub const APP_ID: &str = "dev.noan.Aurora";
@@ -155,6 +155,41 @@ fn default_accent() -> String { "#FF2E54".into() }
 fn dark() -> String { "dark".into() }
 fn standard() -> String { "standard".into() }
 fn high() -> String { "high".into() }
+
+/// Normalize a streaming quality label and return its bitrate (0 = lossless).
+pub fn normalize_stream_quality(quality: &str) -> (&'static str, i32) {
+    match quality.trim().to_ascii_lowercase().as_str() {
+        "low" => ("low", 128),
+        "medium" => ("medium", 192),
+        "lossless" => ("lossless", 0),
+        "high" => ("high", 320),
+        _ => ("high", 320),
+    }
+}
+
+pub fn stream_quality_bitrate(quality: &str) -> i32 {
+    normalize_stream_quality(quality).1
+}
+
+/// Normalize a download quality label (low/medium/high/lossless).
+pub fn normalize_download_quality(quality: &str) -> &'static str {
+    match quality.trim().to_ascii_lowercase().as_str() {
+        "low" => "low",
+        "medium" => "medium",
+        "high" => "high",
+        "lossless" => "lossless",
+        _ => "high",
+    }
+}
+
+pub fn download_quality_bitrate(quality: &str) -> i32 {
+    match normalize_download_quality(quality) {
+        "low" => 128,
+        "medium" => 256,
+        "lossless" => 0,
+        _ => 320,
+    }
+}
 fn bitrate() -> i32 { 320 }
 fn off() -> String { "off".into() }
 fn fade() -> i32 { 50 }
@@ -194,6 +229,9 @@ pub struct Paths {
 impl Default for Paths {
     fn default() -> Self { Self::default_paths() }
 }
+pub const APP_DIR_NAME: &str = "aurora";
+pub const LEGACY_APP_DIR_NAME: &str = "aura";
+
 #[cfg(target_os = "windows")]
 fn default_storage_roots() -> (PathBuf, PathBuf, PathBuf) {
     // Keep XDG overrides working for portable/test setups, but default to
@@ -232,9 +270,9 @@ fn default_storage_roots() -> (PathBuf, PathBuf, PathBuf) {
 impl Paths {
     pub fn default_paths() -> Self {
         let (config_root, data_root, cache_root) = default_storage_roots();
-        let config_dir = config_root.join("aura");
-        let data_dir = data_root.join("aura");
-        let cache_dir = cache_root.join("aura");
+        let config_dir = config_root.join(APP_DIR_NAME);
+        let data_dir = data_root.join(APP_DIR_NAME);
+        let cache_dir = cache_root.join(APP_DIR_NAME);
         Self {
             downloads_dir: data_dir.join("downloads"),
             lyrics_dir: data_dir.join("lyrics-overrides"),
@@ -245,8 +283,119 @@ impl Paths {
         }
     }
     pub fn ensure(&self) {
+        self.migrate_legacy();
         for d in [&self.config_dir, &self.data_dir, &self.cache_dir, &self.downloads_dir, &self.lyrics_dir, &self.cover_dir] {
             let _ = std::fs::create_dir_all(d);
+        }
+    }
+
+    fn migrate_legacy(&self) {
+        let Some(old_config) = legacy_sibling(&self.config_dir) else { return; };
+        let Some(old_data) = legacy_sibling(&self.data_dir) else { return; };
+        let Some(old_cache) = legacy_sibling(&self.cache_dir) else { return; };
+        migrate_dir(&old_config, &self.config_dir);
+        migrate_dir(&old_data, &self.data_dir);
+        migrate_dir(&old_cache, &self.cache_dir);
+        let old_log = self.cache_dir.join("aura.log");
+        let new_log = self.cache_dir.join("aurora.log");
+        if old_log.is_file() && !new_log.exists() {
+            let _ = std::fs::rename(&old_log, &new_log);
+        }
+        migrate_downloads_paths(&old_data, &self.data_dir);
+        migrate_legacy_temp_streams();
+    }
+}
+
+fn legacy_sibling(new_dir: &Path) -> Option<PathBuf> {
+    let parent = new_dir.parent()?;
+    Some(parent.join(LEGACY_APP_DIR_NAME))
+}
+
+fn migrate_dir(old: &Path, new: &Path) {
+    if !old.exists() {
+        return;
+    }
+    if !new.exists() {
+        if std::fs::rename(old, new).is_ok() {
+            return;
+        }
+        let _ = std::fs::create_dir_all(new);
+    }
+    merge_move_dir(old, new);
+    let _ = std::fs::remove_dir_all(old);
+}
+
+fn merge_move_dir(src: &Path, dst: &Path) {
+    let Ok(rd) = std::fs::read_dir(src) else { return; };
+    for ent in rd.flatten() {
+        let from = ent.path();
+        let to = dst.join(ent.file_name());
+        match ent.file_type() {
+            Ok(ft) if ft.is_dir() => {
+                let _ = std::fs::create_dir_all(&to);
+                merge_move_dir(&from, &to);
+                let _ = std::fs::remove_dir(&from);
+            }
+            _ => {
+                if to.exists() {
+                    let _ = std::fs::remove_file(&from);
+                } else if std::fs::rename(&from, &to).is_err() {
+                    if std::fs::copy(&from, &to).is_ok() {
+                        let _ = std::fs::remove_file(&from);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn rewrite_json_prefix(v: &mut serde_json::Value, old: &str, new: &str, changed: &mut bool) {
+    match v {
+        serde_json::Value::String(s) => {
+            if let Some(rest) = s.strip_prefix(old) {
+                *s = format!("{}{}", new, rest);
+                *changed = true;
+            }
+        }
+        serde_json::Value::Array(a) => {
+            for item in a { rewrite_json_prefix(item, old, new, changed); }
+        }
+        serde_json::Value::Object(o) => {
+            for item in o.values_mut() { rewrite_json_prefix(item, old, new, changed); }
+        }
+        _ => {}
+    }
+}
+
+fn migrate_downloads_paths(old_data: &Path, new_data: &Path) {
+    let path = new_data.join("downloads").join("downloads.json");
+    let Ok(raw) = std::fs::read(&path) else { return; };
+    let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(&raw) else { return; };
+    let old = old_data.to_string_lossy();
+    let new = new_data.to_string_lossy();
+    let mut changed = false;
+    rewrite_json_prefix(&mut value, &old, &new, &mut changed);
+    if changed {
+        if let Ok(bytes) = serde_json::to_vec_pretty(&value) {
+            let tmp = path.with_extension("json.tmp");
+            if std::fs::write(&tmp, bytes).is_ok() {
+                let _ = std::fs::rename(&tmp, &path);
+            }
+        }
+    }
+}
+
+fn migrate_legacy_temp_streams() {
+    let dir = std::env::temp_dir();
+    let Ok(rd) = std::fs::read_dir(&dir) else { return; };
+    for ent in rd.flatten() {
+        let name = ent.file_name();
+        let Some(name) = name.to_str() else { continue; };
+        let Some(rest) = name.strip_prefix("aura-egui-stream-") else { continue; };
+        let new_name = format!("aurora-egui-stream-{}", rest);
+        let dst = dir.join(new_name);
+        if !dst.exists() {
+            let _ = std::fs::rename(ent.path(), dst);
         }
     }
 }

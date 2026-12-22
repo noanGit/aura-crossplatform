@@ -298,7 +298,8 @@ impl App {
             position_ms: 0, duration_ms: 0, pitch_semitones: 0, lyrics: LyricsState::default(), lyrics_loading_seq: 0, downloads, download_raw, download_cancel: HashMap::new(), mixes: vec![], mixes_ready: false, mixes_nonce: 0,
             wrapped: WrappedState::default(), radar_releases: vec![], radar_loaded: false, radar_loading: false, radar_error: String::new(), radar_in_library: HashSet::new(), radar_hidden: HashSet::new(), radar_unfollowed: Vec::new(), lyrics_server_testing: false, lyrics_server_check_ok: false, lyrics_server_check_error: String::new(), radar_track_lists: HashMap::new(), radar_track_loading: HashSet::new(), radar_track_errors: HashMap::new(), history_records, play_history_path: paths.data_dir.join("play-history.json"),
             images, audio, ui, tx, rx, connect_started: false, initial_connect_done: false, startup_time: Instant::now(), last_save: Instant::now(), config_dirty: false,
-            cover_ready_seq: 0, pending_cover_size: CoverSize::Large, is_light: false, update_url: None, tick_last: Instant::now(),
+            cover_ready_seq: 0, pending_cover_size: CoverSize::Large, is_light: false,
+            update_release: None, update_downloading: false, update_progress: 0, update_error: String::new(), update_quit_requested: false, tick_last: Instant::now(),
             listen_elapsed: 0.0, listen_last_tick: None, listen_song_id: String::new(), listen_recorded_index: None, listen_recorded_secs: 0, last_eq: [0.0; 5], last_audio_vol: 1.0, bg_tint_cache: HashMap::new(), mpris: None, discord: None, last_discord_enabled: false, discord_art_key: String::new(), discord_art_url: String::new(), crossfade_next: false, splash: crate::splash::SplashState::default(),
         };
         app.last_audio_vol = app.cfg.volume as f32;
@@ -326,7 +327,51 @@ impl App {
         app.recompute_wrapped();
         app.load_radar_store();
         app.mpris = crate::mpris::MprisServer::start();
+        if crate::updater::supported() {
+            let tx = app.tx.clone();
+            std::thread::spawn(move || {
+                if let Ok(Some(rel)) = crate::updater::check_latest(env!("CARGO_PKG_VERSION")) {
+                    let _ = tx.send(BackendMsg::UpdateAvailable(rel));
+                }
+            });
+        }
         app
+    }
+
+    pub fn start_update_download(&mut self) {
+        if self.update_downloading {
+            return;
+        }
+        let Some(rel) = self.update_release.clone() else { return; };
+        self.update_downloading = true;
+        self.update_progress = 0;
+        self.update_error.clear();
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let mut last_pct = -1;
+            let res = crate::updater::install(&rel, |done, total| {
+                let pct = if total > 0 {
+                    let mut p = ((done as i64 * 100) / total) as i32;
+                    if done as i64 >= total { p = 100; } else if p > 99 { p = 99; }
+                    p
+                } else { 0 };
+                if pct != last_pct {
+                    last_pct = pct;
+                    let _ = tx.send(BackendMsg::UpdateProgress { percent: pct });
+                }
+            });
+            match res {
+                Ok(()) => { let _ = tx.send(BackendMsg::UpdateInstalled); }
+                Err(e) => { let _ = tx.send(BackendMsg::UpdateFailed(e)); }
+            }
+        });
+    }
+
+    pub fn close_update_modal(&mut self) {
+        if !self.update_downloading {
+            self.ui.update_modal_open = false;
+            self.update_error.clear();
+        }
     }
 
     fn make_client(&self, server: &Server) -> SubsonicClient {
@@ -673,7 +718,8 @@ impl App {
             self.playing = false;
             self.audio.stop();
         } else if let Some(client) = &self.client {
-            match client.stream_url_for_suffix(&song.id, &song.suffix, &self.cfg.stream_quality, self.cfg.max_bitrate) {
+            let stream_bitrate = stream_quality_bitrate(&self.cfg.stream_quality);
+            match client.stream_url_for_suffix(&song.id, &song.suffix, &self.cfg.stream_quality, stream_bitrate) {
                 Ok(url) => {
                     let headers: Vec<(String, String)> = client.server().headers.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
                     self.audio.play_url_with_fade(url, headers, None, self.duration_ms, fade_in_ms, keep_old);
@@ -1111,8 +1157,8 @@ impl App {
                 j.status = "downloading".into();
             }
         }
-        let quality = self.cfg.download_quality.clone();
-        let bitrate = self.cfg.max_bitrate;
+        let quality = normalize_download_quality(&self.cfg.download_quality).to_string();
+        let bitrate = download_quality_bitrate(&quality);
         let tx = self.tx.clone();
         let suffix_for_download = suffix.clone();
         let song_id = if job.song_id.is_empty() { id.to_string() } else { job.song_id.clone() };
@@ -1159,8 +1205,9 @@ impl App {
             progress: 0.0,
             error: String::new(),
         };
+        let quality = normalize_download_quality(&self.cfg.download_quality);
         let mut suffix = if song.suffix.trim().is_empty() { "mp3".to_string() } else { song.suffix.clone() };
-        if !SubsonicClient::codec_native_playable(&suffix) {
+        if quality != "lossless" || !SubsonicClient::codec_native_playable(&suffix) {
             suffix = "mp3".to_string();
         }
         let dest = self.allocate_download_path(&job, &suffix);
@@ -1968,6 +2015,30 @@ impl App {
                     for s in songs { self.download_song(&s); }
                 }
                 BackendMsg::UpdateChecked => {}
+                BackendMsg::UpdateAvailable(rel) => {
+                    if self.update_release.is_none() {
+                        self.update_release = Some(rel);
+                        self.ui.update_modal_open = true;
+                        self.update_downloading = false;
+                        self.update_progress = 0;
+                        self.update_error.clear();
+                    }
+                }
+                BackendMsg::UpdateProgress { percent } => {
+                    if self.update_downloading {
+                        self.update_progress = percent;
+                    }
+                }
+                BackendMsg::UpdateInstalled => {
+                    self.update_downloading = false;
+                    self.ui.update_modal_open = false;
+                    self.update_quit_requested = true;
+                }
+                BackendMsg::UpdateFailed(err) => {
+                    self.update_downloading = false;
+                    self.update_progress = 0;
+                    self.update_error = err;
+                }
                 BackendMsg::RadarTracksLoaded { id, result } => {
                     self.radar_track_loading.remove(&id);
                     match result {
@@ -2326,7 +2397,12 @@ impl App {
             let bar_rect = Rect::from_min_size(Pos2::new(screen.min.x, screen.min.y + content_h), Vec2::new(w, bar_h));
             widgets::in_rect(ui, bar_rect, |ui| chrome::draw_player_bar(self, ui, bar_rect));
             if self.ui.tuner_open { overlays::draw_tuner_overlay(self, ui, screen); }
-            widgets::in_rect(ui, screen, |ui| overlays::draw_menus_and_modals(self, ui, screen));
+            widgets::in_rect(ui, screen, |ui| {
+                overlays::draw_menus_and_modals(self, ui, screen);
+            });
+        }
+        if self.ui.update_modal_open {
+            widgets::in_rect(ui, screen, |ui| overlays::draw_update_modal(self, ui, screen));
         }
         if !self.splash.is_done() {
             self.splash.draw(ui, splash_now, splash_reduced, splash_alpha);
@@ -2409,6 +2485,9 @@ impl eframe::App for App {
     fn on_exit(&mut self) { self.flush_config(); }
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.handle_backend(ctx);
+        if self.update_quit_requested {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
         self.images.poll(ctx);
         self.update_misc(ctx);
         // Keep window geometry/mode in sync with config.json (debounced via config_dirty).
