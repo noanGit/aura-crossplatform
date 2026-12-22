@@ -20,6 +20,7 @@ mod pages_special;
 mod splash;
 mod state;
 mod theme;
+mod titlebar;
 mod updater;
 mod widgets;
 
@@ -47,6 +48,10 @@ fn main() -> eframe::Result {
         .with_fullscreen(mode == "fullscreen")
         .with_app_id(model::APP_ID)
         .with_title(model::APP_NAME);
+    #[cfg(target_os = "linux")]
+    {
+        viewport = viewport.with_decorations(false);
+    }
     if let Some(icon) = window_icon() { viewport = viewport.with_icon(icon); }
 
     let mut wgpu_cfg = eframe::egui_wgpu::WgpuConfiguration::default();

@@ -349,6 +349,7 @@ pub struct App {
     pub cover_ready_seq: u64,
     pub pending_cover_size: CoverSize,
     pub is_light: bool,
+    pub theme_synced: bool,
     pub update_release: Option<crate::updater::Release>,
     pub update_downloading: bool,
     pub update_progress: i32,

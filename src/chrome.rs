@@ -1039,19 +1039,28 @@ fn draw_sidebar_inner(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
 // ---------------------------------------------------------------------------
 
 pub fn draw_topbar(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
-    let theme = app.theme().dark_theme();
+    let theme = app.theme();
     if ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::F)) {
         app.ui.sidebar_open = true;
         app.ui.search_edit_requested = true;
     }
     stable_scope(ui, rect, "aura_topbar", |ui| {
         let painter = ui.painter().with_clip_rect(rect);
-        vertical_gradient(
-            &painter,
-            rect,
-            Color32::from_rgba_unmultiplied(0x18, 0x17, 0x1D, 0xCC),
-            Color32::from_rgba_unmultiplied(0x12, 0x11, 0x17, 0xCC),
-        );
+        if theme.dark {
+            vertical_gradient(
+                &painter,
+                rect,
+                Color32::from_rgba_unmultiplied(0x18, 0x17, 0x1D, 0xCC),
+                Color32::from_rgba_unmultiplied(0x12, 0x11, 0x17, 0xCC),
+            );
+        } else {
+            vertical_gradient(
+                &painter,
+                rect,
+                Color32::from_rgba_unmultiplied(0xF7, 0xF7, 0xFA, 0xE8),
+                Color32::from_rgba_unmultiplied(0xEC, 0xEC, 0xF0, 0xE8),
+            );
+        }
         painter.rect_filled(
             Rect::from_min_max(
                 Pos2::new(rect.left(), rect.bottom() - 1.0),

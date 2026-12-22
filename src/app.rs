@@ -361,7 +361,7 @@ impl App {
             position_ms: 0, duration_ms: 0, pitch_semitones: 0, lyrics: LyricsState::default(), lyrics_loading_seq: 0, downloads, download_raw, download_cancel: HashMap::new(), mixes: vec![], mixes_ready: false, mixes_nonce: 0,
             wrapped: WrappedState::default(), radar_releases: vec![], radar_loaded: false, radar_loading: false, radar_error: String::new(), radar_in_library: HashSet::new(), radar_hidden: HashSet::new(), radar_unfollowed: Vec::new(), lyrics_server_testing: false, lyrics_server_check_ok: false, lyrics_server_check_error: String::new(), radar_track_lists: HashMap::new(), radar_track_loading: HashSet::new(), radar_track_errors: HashMap::new(), history_records, play_history_path: paths.data_dir.join("play-history.json"),
             images, audio, ui, tx, rx, connect_started: false, initial_connect_done: false, startup_time: Instant::now(), last_save: Instant::now(), config_dirty: false,
-            cover_ready_seq: 0, pending_cover_size: CoverSize::Large, is_light: false,
+            cover_ready_seq: 0, pending_cover_size: CoverSize::Large, is_light: false, theme_synced: false,
             update_release: None, update_downloading: false, update_progress: 0, update_error: String::new(), update_quit_requested: false, tick_last: Instant::now(),
             listen_elapsed: 0.0, listen_last_tick: None, listen_song_id: String::new(), listen_recorded_index: None, listen_recorded_secs: 0, last_eq: [0.0; 5], last_audio_vol: 1.0, bg_tint_cache: HashMap::new(), mpris: None, discord: None, last_discord_enabled: false, discord_art_key: String::new(), discord_art_url: String::new(), crossfade_next: false, splash: crate::splash::SplashState::default(),
         };
@@ -2419,6 +2419,7 @@ impl App {
 
     fn ui_update(&mut self, ui: &mut egui::Ui) {
         let theme = self.theme();
+        let full_screen = ui.max_rect();
         theme::apply_style(ui.ctx(), &theme);
         let splash_now = Instant::now();
         let splash_reduced = crate::splash::motion_reduced(&self.cfg.motion);
@@ -2427,12 +2428,17 @@ impl App {
         let splash_alpha = self.splash.opacity(splash_now, splash_reduced);
         if self.splash.opaque() || (splash_alpha >= 0.999 && !self.splash.is_done()) {
             self.splash.draw(ui, splash_now, splash_reduced, splash_alpha);
+            crate::titlebar::draw(self, ui, full_screen);
             ui.ctx().request_repaint_after(Duration::from_millis(16));
             return;
         }
         let bg_tint = self.current_bg_tint();
         theme::draw_background_with_tint(ui, &theme, &self.cfg, bg_tint);
-        let screen = ui.max_rect();
+        let topbar_h = crate::titlebar::height(ui.ctx());
+        let screen = Rect::from_min_max(
+            Pos2::new(full_screen.min.x, full_screen.min.y + topbar_h),
+            full_screen.max,
+        );
         let bar_h = if screen.height() < 620.0 { 94.0 } else { theme::PLAYER_H }.min(screen.height() * 0.25);
         let content_h = (screen.height() - bar_h).max(1.0);
         let w = screen.width();
@@ -2497,6 +2503,7 @@ impl App {
             self.splash.draw(ui, splash_now, splash_reduced, splash_alpha);
             ui.ctx().request_repaint_after(Duration::from_millis(16));
         }
+        crate::titlebar::draw(self, ui, full_screen);
     }
 
     fn draw_welcome(&mut self, ui: &mut egui::Ui, rect: Rect, theme: &theme::Theme) {
@@ -2578,6 +2585,17 @@ impl eframe::App for App {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
         self.images.poll(ctx);
+        let app_light = !self.theme().dark;
+        if !self.theme_synced || self.is_light != app_light {
+            self.is_light = app_light;
+            self.theme_synced = true;
+            #[cfg(target_os = "windows")]
+            ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(if app_light {
+                egui::SystemTheme::Light
+            } else {
+                egui::SystemTheme::Dark
+            }));
+        }
         self.update_misc(ctx);
         // Keep window geometry/mode in sync with config.json (debounced via config_dirty).
         let (inner, max_opt, full_opt) = ctx.input(|i| {

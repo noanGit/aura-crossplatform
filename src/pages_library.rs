@@ -503,7 +503,13 @@ fn circle_play(
     if alpha <= 0.01 { return false; }
     let size = size.max(18.0);
     let rect = Rect::from_center_size(center, Vec2::splat(size));
-    let resp = ui.allocate_rect(rect, Sense::click());
+    let play_id = egui::Id::new((
+        "aura_circle_play",
+        center.x.to_bits(),
+        center.y.to_bits(),
+        size.to_bits(),
+    ));
+    let resp = ui.interact(rect, play_id, Sense::click());
     let hovered = pointer_in(ui, rect) || resp.hovered();
     if hovered {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -2479,7 +2485,7 @@ fn draw_song_row_at(
         0.0
     };
     let trailing = if with_row_play {
-        play_btn_size + 12.0
+        play_btn_size + 22.0
     } else {
         0.0
     };
@@ -2737,7 +2743,7 @@ fn song_table_block(
     let area = Rect::from_min_size(origin, vec2(w, total_h.max(38.0)));
     abs_ui(ui, area, |ui| {
         let trailing = if with_row_play {
-            track_play_button_size(row_h) + 12.0
+            track_play_button_size(row_h) + 22.0
         } else {
             0.0
         };
