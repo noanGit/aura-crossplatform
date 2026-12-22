@@ -242,6 +242,36 @@ impl SubsonicClient {
         parse_items(inner)
     }
 
+    /// Public album image URL from the OpenSubsonic getAlbumInfo2 endpoint.
+    /// Navidrome returns a signed share URL that Discord can fetch directly.
+    pub fn get_album_info_image(&self, album_id: &str) -> Result<String, String> {
+        if album_id.trim().is_empty() {
+            return Ok(String::new());
+        }
+        let resp = self.get_json("getAlbumInfo2", &[("id", album_id.to_string())])?;
+        let Some(info) = resp.get("albumInfo") else {
+            return Ok(String::new());
+        };
+        for key in ["largeImageUrl", "mediumImageUrl", "smallImageUrl"] {
+            if let Some(raw) = info.get(key).and_then(|v| v.as_str()) {
+                let s = raw.trim();
+                if s.is_empty() {
+                    continue;
+                }
+                if s.starts_with("http://") || s.starts_with("https://") {
+                    return Ok(s.to_string());
+                }
+                if let Some(rest) = s.strip_prefix("//") {
+                    return Ok(format!("https://{}", rest));
+                }
+                if s.starts_with('/') {
+                    return Ok(format!("{}{}", self.server.base_url(), s));
+                }
+            }
+        }
+        Ok(String::new())
+    }
+
     pub fn get_album(&self, id: &str) -> Result<AlbumWithSongs, String> {
         let params = vec![("id", id.to_string())];
         let resp = self.get_json("getAlbum", &params)?;

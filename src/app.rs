@@ -69,6 +69,69 @@ fn sanitize_component(s: &str) -> String {
     out
 }
 
+fn fetch_lastfm_album_image(api_key: &str, song: &Song) -> String {
+    let api_key = api_key.trim();
+    let album = song.album.trim();
+    if api_key.is_empty() || album.is_empty() {
+        return String::new();
+    }
+    let artist = song
+        .artists
+        .iter()
+        .find_map(|a| {
+            let n = a.name.trim();
+            if n.is_empty() { None } else { Some(n.to_string()) }
+        })
+        .or_else(|| {
+            song.artist
+                .split(';')
+                .map(|s| s.trim())
+                .find(|s| !s.is_empty())
+                .map(|s| s.to_string())
+        })
+        .unwrap_or_default();
+    if artist.is_empty() {
+        return String::new();
+    }
+    let Ok(client) = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(8))
+        .build()
+    else {
+        return String::new();
+    };
+    let Ok(resp) = client
+        .get("https://ws.audioscrobbler.com/2.0/")
+        .query(&[
+            ("method", "album.getinfo"),
+            ("api_key", api_key),
+            ("artist", artist.as_str()),
+            ("album", album),
+            ("format", "json"),
+        ])
+        .send()
+    else {
+        return String::new();
+    };
+    if !resp.status().is_success() {
+        return String::new();
+    }
+    let Ok(value) = resp.json::<serde_json::Value>() else {
+        return String::new();
+    };
+    let Some(images) = value.pointer("/album/image").and_then(|v| v.as_array()) else {
+        return String::new();
+    };
+    for img in images.iter().rev() {
+        if let Some(url) = img.get("#text").and_then(|v| v.as_str()) {
+            let url = url.trim();
+            if !url.is_empty() {
+                return url.to_string();
+            }
+        }
+    }
+    String::new()
+}
+
 fn go_download_filename(job: &DownloadJob, suffix: &str) -> String {
     let title0 = sanitize_component(&job.title);
     let title = if title0.is_empty() {
@@ -2039,6 +2102,11 @@ impl App {
                     self.update_progress = 0;
                     self.update_error = err;
                 }
+                BackendMsg::DiscordArtResolved { key, url } => {
+                    if self.discord_art_key == key {
+                        self.discord_art_url = url;
+                    }
+                }
                 BackendMsg::RadarTracksLoaded { id, result } => {
                     self.radar_track_loading.remove(&id);
                     match result {
@@ -2125,7 +2193,28 @@ impl App {
                 let cover_id = song.cover_id();
                 if self.discord_art_key != cover_id {
                     self.discord_art_key = cover_id.clone();
-                    self.discord_art_url = self.client.as_ref().and_then(|c| c.cover_url(&cover_id, 320).ok()).unwrap_or_default();
+                    self.discord_art_url.clear();
+                    let key = cover_id.clone();
+                    let client = self.client.clone();
+                    let art_song = song.clone();
+                    let lastfm_key = self
+                        .secrets
+                        .get("_app")
+                        .map(|s| s.lastfm_api_key.trim().to_string())
+                        .unwrap_or_default();
+                    let tx = self.tx.clone();
+                    std::thread::spawn(move || {
+                        let mut url = String::new();
+                        if let Some(c) = &client {
+                            if let Ok(u) = c.get_album_info_image(&art_song.album_id) {
+                                url = u;
+                            }
+                        }
+                        if url.is_empty() && !lastfm_key.is_empty() {
+                            url = fetch_lastfm_album_image(&lastfm_key, &art_song);
+                        }
+                        let _ = tx.send(BackendMsg::DiscordArtResolved { key, url });
+                    });
                 }
                 let title = if song.title.trim().is_empty() { "Unknown title".to_string() } else { song.title.clone() };
                 let artist = if song.artist.trim().is_empty() { "Unknown artist".to_string() } else { song.artist.clone() };

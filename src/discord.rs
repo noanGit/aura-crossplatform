@@ -56,10 +56,41 @@ impl Drop for DiscordRpc {
     }
 }
 
-#[cfg(windows)]
-type IpcStream = std::fs::File;
 #[cfg(unix)]
 type IpcStream = std::os::unix::net::UnixStream;
+
+#[cfg(windows)]
+struct PipeState {
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    closed: AtomicBool,
+}
+
+#[cfg(windows)]
+unsafe impl Send for PipeState {}
+#[cfg(windows)]
+unsafe impl Sync for PipeState {}
+
+#[cfg(windows)]
+impl Drop for PipeState {
+    fn drop(&mut self) {
+        unsafe {
+            windows_sys::Win32::Foundation::CloseHandle(self.handle);
+        }
+    }
+}
+
+#[cfg(windows)]
+struct IpcStream {
+    state: Arc<PipeState>,
+    read_buf: Vec<u8>,
+}
+
+#[cfg(windows)]
+impl Drop for IpcStream {
+    fn drop(&mut self) {
+        self.state.closed.store(true, Ordering::Relaxed);
+    }
+}
 
 #[cfg(windows)]
 fn ipc_paths() -> Vec<String> {
@@ -68,9 +99,12 @@ fn ipc_paths() -> Vec<String> {
             return vec![p];
         }
     }
-    (0..10)
-        .map(|i| format!(r"\\.\pipe\discord-ipc-{}", i))
-        .collect()
+    let mut out = Vec::with_capacity(20);
+    for i in 0..10 {
+        out.push(format!(r"\\?\pipe\discord-ipc-{}", i));
+        out.push(format!(r"\\.\pipe\discord-ipc-{}", i));
+    }
+    out
 }
 
 #[cfg(unix)]
@@ -128,11 +162,168 @@ fn connect_stream(path: &str) -> Option<IpcStream> {
 
 #[cfg(windows)]
 fn connect_stream(path: &str) -> Option<IpcStream> {
-    std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(path)
-        .ok()
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+    use windows_sys::Win32::System::Pipes::{SetNamedPipeHandleState, PIPE_READMODE_BYTE};
+
+    let wide: Vec<u16> = std::ffi::OsStr::new(path)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut handle = INVALID_HANDLE_VALUE;
+    for attempt in 0..5 {
+        handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                GENERIC_READ | GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                std::ptr::null_mut(),
+            )
+        };
+        if handle != INVALID_HANDLE_VALUE {
+            break;
+        }
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() != Some(231) || attempt == 4 {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    if handle == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    let mode = PIPE_READMODE_BYTE;
+    unsafe {
+        let _ = SetNamedPipeHandleState(handle, &mode, std::ptr::null(), std::ptr::null());
+    }
+    Some(IpcStream {
+        state: Arc::new(PipeState { handle, closed: AtomicBool::new(false) }),
+        read_buf: Vec::new(),
+    })
+}
+
+#[cfg(windows)]
+impl Read for IpcStream {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        use windows_sys::Win32::Storage::FileSystem::ReadFile;
+        use windows_sys::Win32::System::Pipes::PeekNamedPipe;
+
+        if out.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            if !self.read_buf.is_empty() {
+                break;
+            }
+            if self.state.closed.load(Ordering::Relaxed) {
+                return Ok(0);
+            }
+            let mut avail: u32 = 0;
+            let ok = unsafe {
+                PeekNamedPipe(
+                    self.state.handle,
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null_mut(),
+                    &mut avail,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok == 0 {
+                let err = std::io::Error::last_os_error();
+                if matches!(err.raw_os_error(), Some(109) | Some(232) | Some(233)) {
+                    return Ok(0);
+                }
+                return Err(err);
+            }
+            if avail == 0 {
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            }
+            let cap = (avail as usize).clamp(8192, 8 << 20);
+            let mut buf = vec![0u8; cap];
+            let mut n: u32 = 0;
+            let ok = unsafe {
+                ReadFile(
+                    self.state.handle,
+                    buf.as_mut_ptr(),
+                    cap as u32,
+                    &mut n,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok == 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() == Some(234) && n > 0 {
+                    buf.truncate(n as usize);
+                    self.read_buf.extend_from_slice(&buf);
+                    break;
+                }
+                if matches!(err.raw_os_error(), Some(109) | Some(232) | Some(233)) {
+                    return Ok(0);
+                }
+                return Err(err);
+            }
+            if n > 0 {
+                buf.truncate(n as usize);
+                self.read_buf.extend_from_slice(&buf);
+                break;
+            }
+        }
+        let n = out.len().min(self.read_buf.len());
+        out[..n].copy_from_slice(&self.read_buf[..n]);
+        self.read_buf.drain(..n);
+        Ok(n)
+    }
+}
+
+#[cfg(windows)]
+impl Write for IpcStream {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        use windows_sys::Win32::Storage::FileSystem::WriteFile;
+        if data.is_empty() {
+            return Ok(0);
+        }
+        let len = data.len().min(u32::MAX as usize) as u32;
+        let mut written: u32 = 0;
+        let ok = unsafe {
+            WriteFile(
+                self.state.handle,
+                data.as_ptr(),
+                len,
+                &mut written,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(written as usize)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn try_clone_stream(stream: &IpcStream) -> std::io::Result<IpcStream> {
+    #[cfg(unix)]
+    {
+        stream.try_clone()
+    }
+    #[cfg(windows)]
+    {
+        Ok(IpcStream {
+            state: stream.state.clone(),
+            read_buf: Vec::new(),
+        })
+    }
 }
 
 fn write_frame(stream: &mut IpcStream, op: u32, payload: &[u8]) -> std::io::Result<()> {
@@ -148,7 +339,7 @@ fn connect(id: &str) -> Option<(IpcStream, Arc<AtomicBool>, Arc<AtomicBool>)> {
         if let Some(mut s) = connect_stream(&path) {
             let payload = serde_json::json!({"v": 1, "client_id": id}).to_string();
             if write_frame(&mut s, 0, payload.as_bytes()).is_err() { continue; }
-            let mut rd = s.try_clone().ok()?;
+            let mut rd = try_clone_stream(&s).ok()?;
             let ready = Arc::new(AtomicBool::new(false));
             let alive = Arc::new(AtomicBool::new(true));
             let ready2 = ready.clone();
@@ -195,24 +386,13 @@ fn activity_payload(pid: u32, act: Option<&DiscordActivity>, nonce: &str) -> Str
         if !a.state.is_empty() { obj.insert("state".into(), serde_json::json!(truncate(&a.state, 127))); }
         let mut assets = serde_json::Map::new();
         if !a.large_image.is_empty() {
-            // Feishin / newer Discord RPC accepts external cover URLs in
-            // `large_url`; legacy clients only understand asset keys in
-            // `large_image` (and drop a raw URL).
-            let k = if a.large_image.starts_with("http://") || a.large_image.starts_with("https://") {
-                "large_url"
-            } else {
-                "large_image"
-            };
-            assets.insert(k.into(), serde_json::json!(a.large_image));
+            // Discord accepts public image URLs directly in large_image (this
+            // is what Feishin / @xhayper/discord-rpc sends).
+            assets.insert("large_image".into(), serde_json::json!(a.large_image));
         }
         if !a.large_image_text.is_empty() { assets.insert("large_text".into(), serde_json::json!(truncate(&a.large_image_text, 127))); }
         if !a.small_image.is_empty() {
-            let k = if a.small_image.starts_with("http://") || a.small_image.starts_with("https://") {
-                "small_url"
-            } else {
-                "small_image"
-            };
-            assets.insert(k.into(), serde_json::json!(a.small_image));
+            assets.insert("small_image".into(), serde_json::json!(a.small_image));
         }
         if !a.small_image_text.is_empty() { assets.insert("small_text".into(), serde_json::json!(truncate(&a.small_image_text, 127))); }
         if !assets.is_empty() { obj.insert("assets".into(), serde_json::Value::Object(assets)); }

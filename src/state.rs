@@ -260,6 +260,7 @@ pub enum BackendMsg {
     UpdateProgress { percent: i32 },
     UpdateInstalled,
     UpdateFailed(String),
+    DiscordArtResolved { key: String, url: String },
     RadarTracksLoaded { id: String, result: Result<Vec<RadarTrack>, String> },
     RadarRefreshDone { result: Result<(Vec<RadarRelease>, HashSet<String>), String> },
     LyricsServerTested { result: Result<(), String> },
