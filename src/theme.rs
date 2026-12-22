@@ -29,6 +29,7 @@ pub struct Theme {
 }
 
 pub fn heading_family() -> FontFamily { FontFamily::Name(Arc::from("heading")) }
+pub fn bold_family() -> FontFamily { FontFamily::Name(Arc::from("bold")) }
 
 pub fn install_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
@@ -42,6 +43,7 @@ pub fn install_fonts(ctx: &egui::Context) {
         fonts.font_data.insert("go_bold".into(), Arc::new(FontData::from_static(go_bold)));
     }
     fonts.families.insert(heading_family(), vec!["vavin_reg".into(), "go_reg".into()]);
+    fonts.families.insert(bold_family(), vec!["go_bold".into(), "go_reg".into()]);
     if let Some(list) = fonts.families.get_mut(&FontFamily::Proportional) {
         list.clear();
         list.push("go_reg".into());
@@ -54,6 +56,12 @@ pub fn install_fonts(ctx: &egui::Context) {
         fonts.font_data.insert("cjk".into(), Arc::new(FontData::from_static(cjk)));
         if let Some(list) = fonts.families.get_mut(&FontFamily::Proportional) { list.push("cjk".into()); }
         if let Some(list) = fonts.families.get_mut(&heading_family()) { list.push("cjk".into()); }
+    }
+    if let Some(cjk_bold) = crate::assets::asset_bytes("fonts/SourceHanSansJP-Bold.otf") {
+        fonts.font_data.insert("cjk_bold".into(), Arc::new(FontData::from_static(cjk_bold)));
+        if let Some(list) = fonts.families.get_mut(&bold_family()) { list.push("cjk_bold".into()); }
+    } else if let Some(list) = fonts.families.get_mut(&bold_family()) {
+        list.push("cjk".into());
     }
     ctx.set_fonts(fonts);
 }
@@ -166,9 +174,13 @@ pub fn apply_style(ctx: &egui::Context, theme: &Theme) {
     visuals.widgets.active.bg_fill = with_alpha(theme.text, 0x28);
     visuals.selection.bg_fill = with_alpha(theme.accent, 0x66);
     visuals.selection.stroke = Stroke::new(1.0, theme.accent);
-    // Linear coverage gives softer anti-aliased glyph edges than egui's dark
-    // mode sharpening curve, which looks slightly pixelated at 1x scale.
-    visuals.text_alpha_from_coverage = egui::epaint::AlphaFromCoverage::Linear;
+    // Match egui's mode-specific coverage curves: dark mode uses the sharper
+    // 2c-c^2 curve so white-on-dark glyph edges do not look mushy.
+    visuals.text_alpha_from_coverage = if theme.dark {
+        egui::epaint::AlphaFromCoverage::TwoCoverageMinusCoverageSq
+    } else {
+        egui::epaint::AlphaFromCoverage::Linear
+    };
     visuals.window_corner_radius = CornerRadius::same(12);
     visuals.window_stroke = Stroke::new(1.0, theme.glass_edge);
     ctx.set_visuals(visuals);
@@ -181,7 +193,9 @@ pub fn apply_style(ctx: &egui::Context, theme: &Theme) {
     ctx.set_style(style);
     // Double the default mouse-wheel scroll step (egui default is 40 px/line).
     ctx.options_mut(|o| o.input_options.line_scroll_speed = 80.0);
-    ctx.tessellation_options_mut(|o| o.round_text_to_pixels = false);
+    // Snap text origins to physical pixels; unsnapped fractional origins are
+    // resampled by the font atlas and make small glyphs look blurry.
+    ctx.tessellation_options_mut(|o| o.round_text_to_pixels = true);
 }
 
 pub fn fill_rect(painter: &Painter, r: Rect, color: Color32) {

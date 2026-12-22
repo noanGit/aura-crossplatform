@@ -235,7 +235,7 @@ fn draw_row_text(
     if rect.width() <= 1.0 || rect.height() <= 1.0 || text.is_empty() {
         return;
     }
-    let font = widgets::font(size);
+    let font = if bold { widgets::bold_font(size) } else { widgets::font(size) };
     let shown = if truncate {
         widgets::truncate_to_width(ui, text, font.clone(), rect.width())
     } else {
@@ -260,11 +260,7 @@ fn draw_row_text(
     }
     let painter = ui.painter().with_clip_rect(clip);
     let pos = pos2(x, y);
-    painter.text(pos, align, &shown, font.clone(), color);
-    if bold {
-        let dx = if ax == Align::Max { -0.4 } else { 0.4 };
-        painter.text(pos + vec2(dx, 0.0), align, &shown, font, color);
-    }
+    painter.text(pos, align, &shown, font, color);
 }
 
 /// Top-aligned single-line text (used where Gio uses `drawTextCentered`).
@@ -281,7 +277,7 @@ fn draw_top_text(
     if rect.width() <= 1.0 || text.is_empty() {
         return;
     }
-    let font = widgets::font(size);
+    let font = if bold { widgets::bold_font(size) } else { widgets::font(size) };
     let shown = if truncate {
         widgets::truncate_to_width(ui, text, font.clone(), rect.width())
     } else {
@@ -305,11 +301,7 @@ fn draw_top_text(
     }
     let painter = ui.painter().with_clip_rect(clip);
     let pos = pos2(x, rect.top());
-    painter.text(pos, align, &shown, font.clone(), color);
-    if bold {
-        let dx = if ax == Align::Max { -0.4 } else { 0.4 };
-        painter.text(pos + vec2(dx, 0.0), align, &shown, font, color);
-    }
+    painter.text(pos, align, &shown, font, color);
 }
 
 fn draw_top_heading(ui: &Ui, rect: Rect, text: &str, size: f32, color: Color32, ax: Align) {
@@ -1008,7 +1000,7 @@ fn page_scroll(
 ) {
     let left = rect.left() + 34.0;
     let right = (rect.right() - 34.0).max(left + 80.0);
-    let w = (right - left - 14.0).max(80.0);
+    let w = (right - left - 24.0).max(80.0);
     let content_rect = Rect::from_min_max(pos2(left, rect.top()), pos2(right, rect.bottom()));
     let jump = app.ui.scroll_to_top;
     let mut sa = egui::ScrollArea::vertical()
@@ -1042,7 +1034,7 @@ fn page_scroll_core(
 ) {
     let left = rect.left() + 34.0;
     let right = (rect.right() - 34.0).max(left + 80.0);
-    let w = (right - left - 14.0).max(80.0);
+    let w = (right - left - 24.0).max(80.0);
     let scroll_rect = Rect::from_min_max(pos2(left, rect.top()), pos2(right, rect.bottom()));
     let jump = app.ui.scroll_to_top;
     let mut sa = egui::ScrollArea::vertical()
@@ -1054,6 +1046,7 @@ fn page_scroll_core(
     abs_ui_clip_bleed(ui, scroll_rect, |ui| {
         sa.show(ui, |ui| {
             ui.spacing_mut().item_spacing = Vec2::ZERO;
+            ui.set_width(w.max(80.0));
             ui.add_space(top);
             let origin = pos2(left, ui.cursor().min.y);
             let h = add(app, ui, origin, w.max(80.0));
@@ -1075,7 +1068,7 @@ fn paged_scroll(
 ) {
     let left = rect.left() + 34.0;
     let right = (rect.right() - 34.0).max(left + 80.0);
-    let w = (right - left - 14.0).max(80.0);
+    let w = (right - left - 24.0).max(80.0);
     let content_bottom = (rect.bottom() - 40.0).max(content_top + 1.0);
     let scroll_rect = Rect::from_min_max(pos2(left, content_top), pos2(right, content_bottom));
     let jump = app.ui.scroll_to_top;
@@ -1088,6 +1081,7 @@ fn paged_scroll(
     abs_ui_clip_bleed(ui, scroll_rect, |ui| {
         sa.show(ui, |ui| {
             ui.spacing_mut().item_spacing = Vec2::ZERO;
+            ui.set_width(w.max(80.0));
             let origin = pos2(left, ui.cursor().min.y);
             let h = add(app, ui, origin, w.max(80.0));
             ui.add_space(h.max(0.0));

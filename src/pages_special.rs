@@ -1341,7 +1341,7 @@ fn draw_settings(app: &mut App, ui: &mut egui::Ui, rect: Rect) {
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing = Vec2::ZERO;
                 // Go scrollArea reserves an 8px bar + 6px gutter on the right.
-                ui.set_max_width((ui.available_width() - 14.0).max(40.0));
+                ui.set_max_width((ui.available_width() - 24.0).max(40.0));
                 let cw = ui.available_width().max(40.0);
                 let row_h = 34.0_f32;
                 let gap = 2.0_f32;
@@ -1441,7 +1441,7 @@ fn draw_settings(app: &mut App, ui: &mut egui::Ui, rect: Rect) {
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing = Vec2::ZERO;
                 // Go scrollArea reserves an 8px bar + 6px gutter on the right.
-                ui.set_max_width((ui.available_width() - 14.0).max(60.0));
+                ui.set_max_width((ui.available_width() - 24.0).max(60.0));
                 let _ = ui.available_width();
                 match pane.as_str() {
                     "playback" => pane_playback(app, ui, &theme),
@@ -3518,6 +3518,7 @@ fn pane_made(app: &mut App, ui: &mut egui::Ui, theme: &Theme) -> bool {
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         ui.spacing_mut().item_spacing = Vec2::ZERO;
+                        ui.set_max_width((ui.available_width() - 20.0).max(40.0));
                         let cw = ui.available_width().max(40.0);
                         if available.is_empty() {
                             let (_, r) = ui.allocate_space(Vec2::new(cw, 30.0));
@@ -4238,6 +4239,7 @@ fn pane_developer(app: &mut App, ui: &mut egui::Ui, theme: &Theme) -> bool {
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
                             ui.spacing_mut().item_spacing = Vec2::ZERO;
+                            ui.set_max_width((ui.available_width() - 20.0).max(40.0));
                             let cw = ui.available_width().max(40.0);
                             for line in log_lines.iter().rev() {
                                 let (_, r) = ui.allocate_space(Vec2::new(cw, 18.0));
@@ -5191,7 +5193,7 @@ fn draw_downloads(app: &mut App, ui: &mut egui::Ui, rect: Rect) {
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing = Vec2::ZERO;
                 // Go scrollArea reserves an 8px bar + 6px gutter on the right.
-                ui.set_max_width((ui.available_width() - 14.0).max(160.0));
+                ui.set_max_width((ui.available_width() - 24.0).max(160.0));
                 let w = ui.available_width().max(160.0);
 
                 // Data: app.downloads is authoritative; fall back to Go's

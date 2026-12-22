@@ -2,10 +2,11 @@ use eframe::egui::{self, Align2, Color32, CornerRadius, FontFamily, FontId, Pos2
 
 use crate::images::{IconColor, ImageCache};
 use crate::model::default_cover_colors;
-use crate::theme::{self, heading_family, Theme};
+use crate::theme::{self, bold_family, heading_family, Theme};
 
 pub fn font(size: f32) -> FontId { FontId::new(size, FontFamily::Proportional) }
 pub fn heading_font(size: f32) -> FontId { FontId::new(size, heading_family()) }
+pub fn bold_font(size: f32) -> FontId { FontId::new(size, bold_family()) }
 
 pub fn text_size(ui: &Ui, text: &str, font_id: FontId) -> Vec2 {
     ui.fonts(|f| f.layout_no_wrap(text.to_string(), font_id, Color32::WHITE).size())
