@@ -141,6 +141,11 @@ impl SubsonicClient {
         }
     }
 
+    /// Drop all cached API responses so the next requests hit the server.
+    pub fn clear_api_cache(&self) {
+        self.invalidate_cache();
+    }
+
     fn get_json(&self, endpoint: &str, params: &[(&str, String)]) -> Result<Value, String> {
         let cache_path = if is_cacheable(endpoint) {
             self.cache_path(endpoint, params)

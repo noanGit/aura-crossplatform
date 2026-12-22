@@ -2106,7 +2106,7 @@ fn draw_shelf(
     let action = shelf_header(app, ui, th, head_rect, title, key, page, total_pages);
     match action {
         ShelfAction::Refresh => {
-            app.load_home();
+            app.refresh_home();
         }
         ShelfAction::Prev => {
             page = page.saturating_sub(1);

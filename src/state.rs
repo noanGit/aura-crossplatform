@@ -314,6 +314,7 @@ pub struct App {
     pub download_cancel: HashMap<String, Arc<std::sync::atomic::AtomicBool>>,
     pub mixes: Vec<Mix>,
     pub mixes_ready: bool,
+    pub mixes_nonce: u64,
     pub wrapped: WrappedState,
     pub radar_releases: Vec<RadarRelease>,
     pub radar_loaded: bool,

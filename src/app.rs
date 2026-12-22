@@ -295,7 +295,7 @@ impl App {
             search: SearchState::default(), search_seq: 0,
             fav_overrides: HashMap::new(), album_fav_overrides: HashMap::new(), artist_fav_overrides: HashMap::new(), ratings: HashMap::new(),
             queue: vec![], queue_pos: 0, shuffle: false, repeat: "off".into(), current_song: None, playing: false, track_loaded: false,
-            position_ms: 0, duration_ms: 0, pitch_semitones: 0, lyrics: LyricsState::default(), lyrics_loading_seq: 0, downloads, download_raw, download_cancel: HashMap::new(), mixes: vec![], mixes_ready: false,
+            position_ms: 0, duration_ms: 0, pitch_semitones: 0, lyrics: LyricsState::default(), lyrics_loading_seq: 0, downloads, download_raw, download_cancel: HashMap::new(), mixes: vec![], mixes_ready: false, mixes_nonce: 0,
             wrapped: WrappedState::default(), radar_releases: vec![], radar_loaded: false, radar_loading: false, radar_error: String::new(), radar_in_library: HashSet::new(), radar_hidden: HashSet::new(), radar_unfollowed: Vec::new(), lyrics_server_testing: false, lyrics_server_check_ok: false, lyrics_server_check_error: String::new(), radar_track_lists: HashMap::new(), radar_track_loading: HashSet::new(), radar_track_errors: HashMap::new(), history_records, play_history_path: paths.data_dir.join("play-history.json"),
             images, audio, ui, tx, rx, connect_started: false, initial_connect_done: false, startup_time: Instant::now(), last_save: Instant::now(), config_dirty: false,
             cover_ready_seq: 0, pending_cover_size: CoverSize::Large, is_light: false, update_url: None, tick_last: Instant::now(),
@@ -362,6 +362,16 @@ impl App {
             let res = client.ping();
             let _ = tx.send(BackendMsg::PingDone { server_id: sid, result: res });
         });
+    }
+
+    pub fn refresh_home(&mut self) {
+        if self.cfg.offline_mode { return; }
+        if let Some(client) = self.client.clone() {
+            client.clear_api_cache();
+        }
+        self.note = "Refreshing server...".into();
+        self.load_home();
+        self.start_prefetch();
     }
 
     pub fn load_home(&mut self) {
@@ -802,6 +812,7 @@ impl App {
     }
 
     pub fn refresh_server(&mut self) {
+        if let Some(client) = self.client.as_ref() { client.clear_api_cache(); }
         if let Some(server) = self.current_server() { self.start_connect(server); }
     }
     pub fn use_server(&mut self, id: &str) {
@@ -1616,10 +1627,18 @@ impl App {
         };
     }
 
-    pub fn regenerate_mixes(&mut self) { self.mixes_ready = false; self.mixes.clear(); self.generate_mixes(); }
+    pub fn regenerate_mixes(&mut self) {
+        self.mixes_nonce = self.mixes_nonce.wrapping_add(1);
+        self.mixes_ready = false;
+        self.mixes.clear();
+        self.generate_mixes();
+    }
     pub fn generate_mixes(&mut self) {
         if self.mixes_ready || self.library_songs.is_empty() { return; }
-        let seed = self.current_server().map(|s| if s.id.is_empty() { s.url.clone() } else { s.id.clone() }).unwrap_or_else(|| "aura".into());
+        let mut seed = self.current_server().map(|s| if s.id.is_empty() { s.url.clone() } else { s.id.clone() }).unwrap_or_else(|| "aura".into());
+        if self.mixes_nonce > 0 {
+            seed = format!("{}:{}", seed, self.mixes_nonce);
+        }
         self.mixes = discover::generate(
             &self.library_songs,
             &self.cfg.mix_preferences,
