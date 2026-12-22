@@ -2119,7 +2119,7 @@ impl App {
                 }
                 A::OpenUri(uri) => {
                     if uri.starts_with("http://") || uri.starts_with("https://") || uri.starts_with("file://") {
-                        let _ = std::process::Command::new("xdg-open").arg(uri).spawn();
+                        crate::platform::open_external(&uri);
                     }
                 }
             }

@@ -7,7 +7,7 @@ pub const APP_ID: &str = "dev.noan.Aurora";
 pub const APP_BRAND: &str = "Aurora";
 pub const APP_BASED_PREFIX: &str = "Based on ";
 pub const APP_BASED_ACCENT: &str = "Aura";
-pub const APP_VERSION: &str = "0.1.0-egui";
+pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Server {
@@ -194,12 +194,44 @@ pub struct Paths {
 impl Default for Paths {
     fn default() -> Self { Self::default_paths() }
 }
+#[cfg(target_os = "windows")]
+fn default_storage_roots() -> (PathBuf, PathBuf, PathBuf) {
+    // Keep XDG overrides working for portable/test setups, but default to
+    // native Windows locations (%AppData% / %LocalAppData%), matching Go's
+    // os.UserConfigDir / os.UserCacheDir behavior.
+    let config_root = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(dirs::config_dir)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let data_root = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .or_else(dirs::config_dir)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let cache_root = std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .or_else(dirs::cache_dir)
+        .unwrap_or_else(|| PathBuf::from("."));
+    (config_root, data_root, cache_root)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn default_storage_roots() -> (PathBuf, PathBuf, PathBuf) {
+    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+    let config_root = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".config"));
+    let data_root = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".local/share"));
+    let cache_root = std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".cache"));
+    (config_root, data_root, cache_root)
+}
+
 impl Paths {
     pub fn default_paths() -> Self {
-        let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
-        let config_root = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".config"));
-        let data_root = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".local/share"));
-        let cache_root = std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".cache"));
+        let (config_root, data_root, cache_root) = default_storage_roots();
         let config_dir = config_root.join("aura");
         let data_dir = data_root.join("aura");
         let cache_dir = cache_root.join("aura");

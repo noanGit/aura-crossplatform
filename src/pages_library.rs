@@ -7249,9 +7249,7 @@ fn radar_release_body(
     if let Some(idx) = clicked {
         if Some(idx) == deezer_idx {
             if has_link {
-                let _ = std::process::Command::new("xdg-open")
-                    .arg(release.link.trim())
-                    .spawn();
+                crate::platform::open_external(release.link.trim());
             }
         } else if idx == hide_idx {
             app.radar_hide_release(&release.id);

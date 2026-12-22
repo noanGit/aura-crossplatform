@@ -1961,12 +1961,9 @@ fn show_in_folder(app: &mut App, path: &str) {
     let p = std::path::Path::new(path);
     if p.exists() {
         if let Some(parent) = p.parent() {
-            let _ = std::process::Command::new("xdg-open")
-                .arg(parent)
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn();
+            if let Some(parent) = parent.to_str() {
+                crate::platform::open_external(parent);
+            }
         }
     }
 }

@@ -4399,7 +4399,7 @@ fn pane_about(app: &mut App, ui: &mut egui::Ui, theme: &Theme) -> bool {
             ui,
             "about:source",
             "Source & updates",
-            "https://github.com/noanGit/aura-crossplatform/tree/aurora",
+            "https://github.com/noanGit/aura-crossplatform",
             &mut app.images,
             theme,
         );
@@ -4407,7 +4407,7 @@ fn pane_about(app: &mut App, ui: &mut egui::Ui, theme: &Theme) -> bool {
             ui,
             "about:privacy",
             "Privacy Policy",
-            "https://github.com/noanGit/aura-crossplatform/blob/main/PRIVACY.md",
+            "https://github.com/noanGit/aura-crossplatform/blob/aurora/PRIVACY.md",
             &mut app.images,
             theme,
         );

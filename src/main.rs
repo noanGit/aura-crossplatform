@@ -1,3 +1,5 @@
+#![cfg_attr(all(target_os = "windows", not(debug_assertions)), windows_subsystem = "windows")]
+
 mod api;
 mod app;
 mod assets {
@@ -13,6 +15,7 @@ mod model;
 mod mpris;
 mod overlays;
 mod pages_library;
+mod platform;
 mod pages_special;
 mod splash;
 mod state;
@@ -48,7 +51,15 @@ fn main() -> eframe::Result {
     let mut wgpu_cfg = eframe::egui_wgpu::WgpuConfiguration::default();
     wgpu_cfg.present_mode = eframe::wgpu::PresentMode::AutoVsync;
     if let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &mut wgpu_cfg.wgpu_setup {
-        setup.instance_descriptor.backends = eframe::wgpu::Backends::VULKAN;
+        #[cfg(target_os = "windows")]
+        {
+            setup.instance_descriptor.backends =
+                eframe::wgpu::Backends::DX12 | eframe::wgpu::Backends::VULKAN;
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            setup.instance_descriptor.backends = eframe::wgpu::Backends::VULKAN;
+        }
         setup.power_preference = eframe::wgpu::PowerPreference::HighPerformance;
     }
     let options = eframe::NativeOptions {

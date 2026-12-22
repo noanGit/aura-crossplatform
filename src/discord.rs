@@ -1,6 +1,6 @@
-//! Minimal Discord Rich Presence IPC client (Unix socket), matching Go's discordrpc.
+//! Minimal Discord Rich Presence IPC client (Unix socket / Windows named pipe),
+//! matching Go's discordrpc.
 use std::io::{Read, Write};
-use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
@@ -56,6 +56,24 @@ impl Drop for DiscordRpc {
     }
 }
 
+#[cfg(windows)]
+type IpcStream = std::fs::File;
+#[cfg(unix)]
+type IpcStream = std::os::unix::net::UnixStream;
+
+#[cfg(windows)]
+fn ipc_paths() -> Vec<String> {
+    if let Ok(p) = std::env::var("AURA_DISCORD_IPC") {
+        if !p.trim().is_empty() {
+            return vec![p];
+        }
+    }
+    (0..10)
+        .map(|i| format!(r"\\.\pipe\discord-ipc-{}", i))
+        .collect()
+}
+
+#[cfg(unix)]
 fn ipc_paths() -> Vec<String> {
     if let Ok(p) = std::env::var("AURA_DISCORD_IPC") {
         if !p.trim().is_empty() { return vec![p]; }
@@ -86,6 +104,7 @@ fn ipc_paths() -> Vec<String> {
     out
 }
 
+#[cfg(unix)]
 fn libc_getuid() -> u32 {
     // Avoid adding a libc dependency; /proc/self/status is portable enough, with fallback 1000.
     if let Ok(txt) = std::fs::read_to_string("/proc/self/status") {
@@ -100,7 +119,23 @@ fn libc_getuid() -> u32 {
     1000
 }
 
-fn write_frame(stream: &mut UnixStream, op: u32, payload: &[u8]) -> std::io::Result<()> {
+#[cfg(unix)]
+fn connect_stream(path: &str) -> Option<IpcStream> {
+    let s = std::os::unix::net::UnixStream::connect(path).ok()?;
+    let _ = s.set_write_timeout(Some(Duration::from_millis(800)));
+    Some(s)
+}
+
+#[cfg(windows)]
+fn connect_stream(path: &str) -> Option<IpcStream> {
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .ok()
+}
+
+fn write_frame(stream: &mut IpcStream, op: u32, payload: &[u8]) -> std::io::Result<()> {
     let mut buf = Vec::with_capacity(8 + payload.len());
     buf.extend_from_slice(&op.to_le_bytes());
     buf.extend_from_slice(&(payload.len() as u32).to_le_bytes());
@@ -108,10 +143,9 @@ fn write_frame(stream: &mut UnixStream, op: u32, payload: &[u8]) -> std::io::Res
     stream.write_all(&buf)
 }
 
-fn connect(id: &str) -> Option<(UnixStream, Arc<AtomicBool>, Arc<AtomicBool>)> {
+fn connect(id: &str) -> Option<(IpcStream, Arc<AtomicBool>, Arc<AtomicBool>)> {
     for path in ipc_paths() {
-        if let Ok(mut s) = UnixStream::connect(&path) {
-            let _ = s.set_write_timeout(Some(Duration::from_millis(800)));
+        if let Some(mut s) = connect_stream(&path) {
             let payload = serde_json::json!({"v": 1, "client_id": id}).to_string();
             if write_frame(&mut s, 0, payload.as_bytes()).is_err() { continue; }
             let mut rd = s.try_clone().ok()?;
@@ -137,7 +171,6 @@ fn connect(id: &str) -> Option<(UnixStream, Arc<AtomicBool>, Arc<AtomicBool>)> {
                 }
                 alive2.store(false, Ordering::Relaxed);
             });
-            let _ = s.set_write_timeout(Some(Duration::from_millis(800)));
             return Some((s, alive, ready));
         }
     }
@@ -201,7 +234,7 @@ fn activity_payload(pid: u32, act: Option<&DiscordActivity>, nonce: &str) -> Str
 
 fn rpc_worker(rx: Receiver<Msg>, id: String) {
     let pid = std::process::id();
-    let mut stream: Option<UnixStream> = None;
+    let mut stream: Option<IpcStream> = None;
     let mut alive: Option<Arc<AtomicBool>> = None;
     let mut ready_flag: Option<Arc<AtomicBool>> = None;
     let mut latest: Option<Option<DiscordActivity>> = None; // Some(None) means clear
