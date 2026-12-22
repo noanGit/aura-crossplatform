@@ -314,6 +314,7 @@ impl ThreadState {
             .unwrap_or(duration_hint_ms.max(0));
 
         let player = Player::connect_new(mixer);
+        player.set_speed(self.rate);
         let old_base = if self.pending_switch {
             self.cross_base_volume
         } else {
@@ -369,6 +370,9 @@ impl ThreadState {
                     return;
                 }
                 self.current_generation = generation;
+                // Every new track starts at normal speed. During a crossfade
+                // the outgoing player keeps its own rate in its Player controls.
+                self.rate = 1.0;
                 if !keep_old {
                     self.stop_current();
                     self.pos.store(0, Ordering::Relaxed);
@@ -547,8 +551,13 @@ impl ThreadState {
             Cmd::SetRate(rate) => {
                 let rate = rate.clamp(0.25, 4.0);
                 self.rate = rate;
-                if let Some(player) = &self.player {
-                    player.set_speed(rate);
+                // While a crossfade is still loading, the current player is
+                // the outgoing track and must keep its pitch. The incoming
+                // player picks up `self.rate` when it is created.
+                if !self.pending_switch {
+                    if let Some(player) = &self.player {
+                        player.set_speed(rate);
+                    }
                 }
             }
         }

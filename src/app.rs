@@ -641,7 +641,9 @@ impl App {
         self.current_song = Some(song.clone());
         self.pitch_semitones = 0;
         self.ui.tune_pitch_semitones = 0;
-        self.audio.set_rate(1.0);
+        // The audio engine resets the incoming player to 1.0; don't send a
+        // global rate change here because during a crossfade the outgoing
+        // player must keep its current pitch until it has faded out.
         self.begin_listen_session(&song);
         self.playing = true; self.track_loaded = false; self.position_ms = 0;
         self.duration_ms = song.duration as i64 * 1000;
