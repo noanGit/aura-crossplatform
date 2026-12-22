@@ -179,6 +179,8 @@ pub fn apply_style(ctx: &egui::Context, theme: &Theme) {
     style.spacing.scroll.floating = true;
     style.animation_time = 0.18;
     ctx.set_style(style);
+    // Double the default mouse-wheel scroll step (egui default is 40 px/line).
+    ctx.options_mut(|o| o.input_options.line_scroll_speed = 80.0);
     ctx.tessellation_options_mut(|o| o.round_text_to_pixels = false);
 }
 
