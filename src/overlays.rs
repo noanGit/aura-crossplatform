@@ -1543,7 +1543,8 @@ fn popup_menu(
                     .scroll_bar_visibility(vis)
                     .show(ui, |ui| {
                         ui.spacing_mut().item_spacing = Vec2::ZERO;
-                        let row_w = inner_rect.width().max(80.0);
+                        let gutter = if scrollable { 20.0 } else { 0.0 };
+                        let row_w = (inner_rect.width() - gutter).max(80.0);
                         for (idx, row) in rows.iter_mut().enumerate() {
                             match row {
                                 MenuRow::Divider => {
@@ -3127,6 +3128,7 @@ fn track_info_modal(app: &mut App, ctx: &egui::Context, theme: &Theme, screen: R
                         .id_salt("aura_trackinfo_scroll")
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
+                            ui.set_max_width((ui.available_width() - 20.0).max(120.0));
                             let cw = ui.available_width().max(120.0);
                             let group_gap = 12.0_f32;
                             let row_h = 30.0_f32;
@@ -3678,6 +3680,7 @@ fn share_modal(
                         .id_salt(scroll_id)
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
+                            ui.set_max_width((ui.available_width() - 20.0).max(160.0));
                             let cw = ui.available_width().max(160.0);
                             let mut pad_x = 16.0_f32;
                             let mut row_w = cw - 2.0 * pad_x;
@@ -3825,6 +3828,7 @@ fn add_to_playlist_modal(
                     .id_salt("aura_add_playlist_scroll")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
+                        ui.set_max_width((ui.available_width() - 20.0).max(120.0));
                         let cw = ui.available_width().max(120.0);
                         if playlists.is_empty() {
                             let (r, _) =
