@@ -425,6 +425,9 @@ impl App {
     pub fn audio_position_ms(&self) -> i64 {
         if self.playing { self.audio.position_ms() } else { self.position_ms }
     }
+    pub fn lyrics_time_sec(&self) -> f64 {
+        self.audio_position_ms() as f64 / 1000.0 + self.cfg.lyrics_offset
+    }
     pub fn fraction(&self) -> f32 {
         let dur = if self.duration_ms > 0 { self.duration_ms } else { self.current_song.as_ref().map(|s| s.duration as i64 * 1000).unwrap_or(0) };
         if dur <= 0 { 0.0 } else { (self.audio_position_ms() as f64 / dur as f64).clamp(0.0, 1.0) as f32 }

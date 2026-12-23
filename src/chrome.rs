@@ -2177,15 +2177,6 @@ struct LyricsScrollState {
     scroll_start: f64,
 }
 
-fn lyric_text(doc: &LyricsDocument, idx: usize) -> String {
-    let line = &doc.lines[idx];
-    if doc.instrumental && line.text == "Instrumental" {
-        "Instrumental".to_string()
-    } else {
-        line.text.clone()
-    }
-}
-
 fn lyric_opacity_at(target: usize, idx: usize) -> f32 {
     let d = target.abs_diff(idx);
     match d {
@@ -2198,17 +2189,6 @@ fn lyric_opacity_at(target: usize, idx: usize) -> f32 {
 
 fn lyric_scale_at(target: usize, idx: usize) -> f32 {
     if target == idx { 1.0 } else { 0.66 }
-}
-
-/// Faux bold paints the glyph twice; when the text is translucent, halve the
-/// per-pass alpha so the overlapping copies composite to the requested opacity.
-fn two_pass_alpha(a: u8) -> u8 {
-    if a >= 250 {
-        return a;
-    }
-    let t = a as f32 / 255.0;
-    let single = 1.0 - (1.0 - t).sqrt();
-    (single * 255.0).round().clamp(0.0, 255.0) as u8
 }
 
 /// Extract the visual rows of an already-wrapped galley as strings + row
@@ -2236,6 +2216,9 @@ pub fn draw_lyrics_view(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect, key:
         return;
     }
     let theme = app.theme();
+    let karaoke = app.cfg.beta_karaoke_lyrics;
+    let lyrics_sec = app.lyrics_time_sec();
+    let playing = app.playing;
 
     if app.lyrics.doc.lines.is_empty()
         && !app.lyrics.loading
@@ -2251,7 +2234,6 @@ pub fn draw_lyrics_view(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect, key:
     stable_scope(ui, rect, "aura_lyrics_view", |ui| {
         let doc = app.lyrics.doc.clone();
         let loading = app.lyrics.loading;
-        let active_idx = app.lyrics.active;
         let track_key = app.lyrics.track_key.clone();
 
         if doc.lines.is_empty() {
@@ -2300,18 +2282,21 @@ pub fn draw_lyrics_view(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect, key:
         let top_spacer = h * 0.30;
         let bottom_spacer = h * 0.35;
         let timed = doc.timed;
-        let n = doc.lines.len();
+        let rows = crate::lyrics::display_rows(&doc);
+        let n = rows.len();
 
         // Measure all lines at the base (active) font size so the layout does
-        // not reflow when the active line changes.
-        let base_font = widgets::font(active_size);
+        // not reflow when the active line changes. Use the same real Go Bold
+        // face as the fullscreen lyrics instead of faux-bolding the regular
+        // face by painting it twice.
+        let base_font = widgets::bold_font(active_size);
         let mut heights: Vec<f32> = Vec::with_capacity(n);
         let mut row_groups: Vec<Vec<(String, f32)>> = Vec::with_capacity(n);
         let mut offsets: Vec<f32> = Vec::with_capacity(n + 1);
         offsets.push(0.0);
         let mut running = 0.0_f32;
         for i in 0..n {
-            let txt = lyric_text(&doc, i);
+            let txt = rows[i].text.clone();
             if txt.trim().is_empty() {
                 heights.push(active_size);
                 row_groups.push(Vec::new());
@@ -2328,7 +2313,7 @@ pub fn draw_lyrics_view(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect, key:
         let content_h = top_spacer + offsets[n] + bottom_spacer;
 
         let active: Option<usize> = if timed {
-            Some(active_idx.min(n.saturating_sub(1)))
+            Some(crate::lyrics::active_row_index(&rows, lyrics_sec).min(n.saturating_sub(1)))
         } else {
             None
         };
@@ -2390,11 +2375,11 @@ pub fn draw_lyrics_view(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect, key:
                 st.scroll_target = off;
                 st.scroll_start = now;
             }
-            let dur = 0.5_f32;
+            let dur = crate::lyrics::SCROLL_ANIM_SECS;
             let elapsed = (now - st.scroll_start).max(0.0) as f32;
             if elapsed < dur && (st.scroll_target - st.scroll_from).abs() > 0.5 {
                 let t = (elapsed / dur).clamp(0.0, 1.0);
-                let e = t * t * (3.0 - 2.0 * t);
+                let e = crate::lyrics::smoothstep01(t);
                 st.offset = st.scroll_from + (st.scroll_target - st.scroll_from) * e;
                 ui.ctx().request_repaint_after(Duration::from_millis(16));
             } else {
@@ -2403,13 +2388,13 @@ pub fn draw_lyrics_view(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect, key:
         }
         st.was_browsing = browsing;
 
-        // Go eases opacity/scale over 0.42s with a smoothstep curve.
+        // Ease opacity/scale over the same crisp curve as the fullscreen view.
         let anim_elapsed = (now - st.anim_start).max(0.0);
-        if timed && anim_elapsed < 0.42 && st.last_active.is_some() && st.prev_active.is_some() {
+        let anim_dur = crate::lyrics::LINE_ANIM_SECS as f64;
+        if timed && anim_elapsed < anim_dur && st.last_active.is_some() && st.prev_active.is_some() {
             ui.ctx().request_repaint_after(Duration::from_millis(16));
         }
-        let mut anim_t = (anim_elapsed / 0.42).clamp(0.0, 1.0) as f32;
-        anim_t = anim_t * anim_t * (3.0 - 2.0 * anim_t);
+        let anim_t = crate::lyrics::smoothstep01((anim_elapsed / anim_dur).clamp(0.0, 1.0) as f32);
         let active_for_anim = active.unwrap_or(0);
         let prev_active = st.prev_active.unwrap_or(active_for_anim).min(n - 1);
 
@@ -2438,7 +2423,8 @@ pub fn draw_lyrics_view(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect, key:
 
             let content_left = rect.left() + pad_x;
             for i in start..end {
-                let txt = lyric_text(&doc, i);
+                let row = &rows[i];
+                let txt = row.text.clone();
                 if txt.trim().is_empty() {
                     continue;
                 }
@@ -2474,45 +2460,99 @@ pub fn draw_lyrics_view(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect, key:
                         .allocate_rect(line_rect, Sense::click())
                         .on_hover_cursor(CursorIcon::PointingHand);
                     if resp.clicked() {
-                        clicked_time = Some(doc.lines[i].time + 0.01);
+                        clicked_time = Some(match row.kind {
+                            crate::lyrics::RowKind::Lyric { time, .. } => time + 0.01,
+                            crate::lyrics::RowKind::Gap { end, .. } => end + 0.01,
+                        });
                     }
                 }
 
-                // Go's textAlphaA returns pure white at the requested opacity
-                // on the dark canvas (and primary ink on the light one).
-                let base = if theme.dark {
+                // Use the real Go Bold face (matching the fullscreen overlay)
+                // instead of faux-bolding the regular face by painting twice.
+                let ink = if theme.dark {
                     Color32::from_rgb(255, 255, 255)
                 } else {
                     theme.text
                 };
-                let target_a = if timed {
-                    (op.clamp(0.0, 1.0) * 255.0).round() as u8
+                let effective_op = if timed {
+                    op.clamp(0.0, 1.0)
                 } else {
-                    0xCC
+                    0xCC as f32 / 255.0
                 };
-                let color = theme::with_alpha(base, two_pass_alpha(target_a));
+                let full_col = theme::with_alpha(ink, (effective_op * 255.0).round().clamp(0.0, 255.0) as u8);
+                let word_progress = if timed && Some(i) == active && !browsing {
+                    match row.kind {
+                        crate::lyrics::RowKind::Gap { start, end } => {
+                            let p = crate::lyrics::gap_highlights(start, end, lyrics_sec);
+                            if crate::lyrics::cascade_in_progress(&p) { Some(p) } else { None }
+                        }
+                        crate::lyrics::RowKind::Lyric { line_idx, .. }
+                            if karaoke && !doc.instrumental =>
+                        {
+                            let p = crate::lyrics::word_highlights(&txt, &doc.lines, line_idx, lyrics_sec);
+                            if crate::lyrics::cascade_in_progress(&p) { Some(p) } else { None }
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
                 let painter = ui.painter().with_clip_rect(rect);
-                if (scale - 1.0).abs() < 0.0005 {
-                    let galley = ui.fonts(|f| f.layout(txt.clone(), base_font.clone(), color, inner_w));
+                if let Some(prog) = word_progress.as_ref() {
+                    let dim_col = theme::with_alpha(
+                        ink,
+                        (effective_op * crate::lyrics::UNSUNG_WORD_OPACITY * 255.0)
+                            .round()
+                            .clamp(0.0, 255.0) as u8,
+                    );
+                    let visual_rows = &row_groups[i];
+                    let total_h: f32 = visual_rows.iter().map(|(_, rh)| rh * scale).sum::<f32>().max(active_size * scale);
+                    let gy = y + (lh - total_h) * 0.5;
+                    let mut ry = gy;
+                    let mut cursor = 0usize;
+                    for (row_text, row_h) in visual_rows {
+                        if !row_text.is_empty() {
+                            let galley = crate::lyrics::layout_colored_row(
+                                ui.ctx(),
+                                row_text,
+                                &base_font,
+                                dim_col,
+                                full_col,
+                                prog,
+                                &mut cursor,
+                            );
+                            crate::lyrics::paint_scaled_text(
+                                &painter,
+                                Pos2::new(content_left, ry),
+                                galley,
+                                full_col,
+                                scale,
+                            );
+                        }
+                        ry += row_h * scale;
+                    }
+                } else if (scale - 1.0).abs() < 0.0005 {
+                    let galley = ui.fonts(|f| f.layout(txt.clone(), base_font.clone(), full_col, inner_w));
                     let gh = galley.size().y;
                     let gy = y + (lh - gh) * 0.5;
-                    let pos = Pos2::new(content_left, gy);
-                    painter.galley(pos, galley.clone(), color);
-                    painter.galley(pos + Vec2::new(0.5, 0.0), galley, color);
+                    painter.galley(Pos2::new(content_left, gy), galley, full_col);
                 } else {
-                    let rows = &row_groups[i];
-                    let total_h: f32 = rows.iter().map(|(_, rh)| rh * scale).sum::<f32>().max(active_size * scale);
+                    let visual_rows = &row_groups[i];
+                    let total_h: f32 = visual_rows.iter().map(|(_, rh)| rh * scale).sum::<f32>().max(active_size * scale);
                     let gy = y + (lh - total_h) * 0.5;
-                    let font = widgets::font(active_size * scale);
                     let mut ry = gy;
-                    for (row_text, row_h) in rows {
+                    for (row_text, row_h) in visual_rows {
                         if !row_text.is_empty() {
                             let galley = ui.fonts(|f| {
-                                f.layout_no_wrap(row_text.clone(), font.clone(), color)
+                                f.layout_no_wrap(row_text.clone(), base_font.clone(), full_col)
                             });
-                            let pos = Pos2::new(content_left, ry);
-                            painter.galley(pos, galley.clone(), color);
-                            painter.galley(pos + Vec2::new(0.5 * scale, 0.0), galley, color);
+                            crate::lyrics::paint_scaled_text(
+                                &painter,
+                                Pos2::new(content_left, ry),
+                                galley,
+                                full_col,
+                                scale,
+                            );
                         }
                         ry += row_h * scale;
                     }
@@ -2522,6 +2562,9 @@ pub fn draw_lyrics_view(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect, key:
         if browsing {
             st.offset = lyrics_out.state.offset.y;
             st.scroll_target = st.offset;
+        }
+        if timed && playing {
+            ui.ctx().request_repaint_after(Duration::from_millis(16));
         }
 
         ui.data_mut(|d| d.insert_temp(sid, st));

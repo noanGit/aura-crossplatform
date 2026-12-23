@@ -11,6 +11,7 @@ mod config;
 mod discord;
 mod discover;
 mod images;
+mod lyrics;
 mod model;
 mod mpris;
 mod overlays;

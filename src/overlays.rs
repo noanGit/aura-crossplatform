@@ -964,9 +964,11 @@ fn np_lyrics(
     let track_key = app.lyrics.track_key.clone();
     let doc_title = app.lyrics.doc.title.clone();
     let doc_artist = app.lyrics.doc.artist.clone();
-    let n = lines.len();
+    let lyrics_sec = app.lyrics_time_sec();
+    let rows = crate::lyrics::display_rows(&app.lyrics.doc);
+    let n = rows.len();
     let active = if timed {
-        app.lyrics.active.min(n.saturating_sub(1))
+        crate::lyrics::active_row_index(&rows, lyrics_sec).min(n.saturating_sub(1))
     } else {
         0
     };
@@ -979,23 +981,15 @@ fn np_lyrics(
     let sheet_x = right.min.x + (right.width() - sheet_w) / 2.0;
     let sheet_rect = Rect::from_min_size(Pos2::new(sheet_x, right.min.y), Vec2::new(sheet_w, h));
     let inner_w = (sheet_w - 2.0 * pad_x).max(60.0);
-    let focus = if timed { active.min(n - 1) } else { 0 };
-
-    let display_text = |ln: &LyricLine| -> String {
-        if instrumental && ln.text == "Instrumental" {
-            "Instrumental".to_string()
-        } else {
-            ln.text.clone()
-        }
-    };
+    let focus = if timed { active.min(n.saturating_sub(1)) } else { 0 };
 
     // Measure every line at the full active size with real Go Bold metrics.
     // Keep the row breaks so scaling the active line never reflows mid-animation.
     let body_font = overlay_bold(ctx, line_size);
     let mut heights = Vec::with_capacity(n);
     let mut row_groups: Vec<Vec<(String, f32)>> = Vec::with_capacity(n);
-    for ln in lines.iter() {
-        let txt = display_text(ln);
+    for row in rows.iter() {
+        let txt = row.text.clone();
         let job = egui::text::LayoutJob::simple(
             txt.clone(),
             body_font.clone(),
@@ -1112,7 +1106,7 @@ fn np_lyrics(
         let remain = ((st.browsing_until - time) * 1000.0).clamp(10.0, 200.0) as u64;
         ctx.request_repaint_after(Duration::from_millis(remain));
     } else {
-        let dur = 0.55_f32;
+        let dur = crate::lyrics::SCROLL_ANIM_SECS;
         let elapsed = (time - st.scroll_start).max(0.0) as f32;
         if elapsed < dur && (st.scroll_target - st.scroll_from).abs() > 0.5 {
             let t = (elapsed / dur).clamp(0.0, 1.0);
@@ -1124,12 +1118,13 @@ fn np_lyrics(
         }
     }
 
+    let anim_dur = crate::lyrics::LINE_ANIM_SECS;
     let anim_t = if st.anim_start > 0.0 && time >= st.anim_start {
         let elapsed = (time - st.anim_start) as f32;
-        if elapsed < 0.42 {
-            ctx.request_repaint();
+        if elapsed < anim_dur {
+            ctx.request_repaint_after(Duration::from_millis(16));
         }
-        smoothstep01(elapsed / 0.42)
+        smoothstep01(elapsed / anim_dur)
     } else {
         1.0
     };
@@ -1143,6 +1138,9 @@ fn np_lyrics(
 
     let fade_h = 110.0_f32;
     let sheet_painter = ui.painter().with_clip_rect(sheet_rect);
+    let karaoke = app.cfg.beta_karaoke_lyrics;
+    let playing = app.playing;
+    let mut cascade_repaint = false;
 
     for i in 0..n {
         let line_top = top_spacer + offsets[i] - offset_used;
@@ -1150,7 +1148,8 @@ fn np_lyrics(
         if line_top + lh < -spacing * 2.0 || line_top > h + spacing * 2.0 {
             continue;
         }
-        let text = display_text(&lines[i]);
+        let row = &rows[i];
+        let text = row.text.clone();
         let cy = line_top + lh / 2.0;
         let edge = edge_fade_mask(cy, h, fade_h);
 
@@ -1178,10 +1177,62 @@ fn np_lyrics(
             if drawable {
                 let alpha = (op.clamp(0.0, 1.0) * 255.0).round() as u8;
                 let col = Color32::from_rgba_unmultiplied(255, 255, 255, alpha);
-                let fs = (line_size * scale).max(1.0);
                 let gx = sheet_rect.min.x + pad_x;
                 let gy = screen_top + lh * (1.0 - scale) / 2.0;
-                if (scale - 1.0).abs() < 0.0005 {
+                let word_progress = if i == focus && !browsing {
+                    match row.kind {
+                        crate::lyrics::RowKind::Gap { start, end } => {
+                            let p = crate::lyrics::gap_highlights(start, end, lyrics_sec);
+                            if crate::lyrics::cascade_in_progress(&p) { Some(p) } else { None }
+                        }
+                        crate::lyrics::RowKind::Lyric { line_idx, .. }
+                            if karaoke && !instrumental =>
+                        {
+                            let p = crate::lyrics::word_highlights(&text, &lines, line_idx, lyrics_sec);
+                            if crate::lyrics::cascade_in_progress(&p) { Some(p) } else { None }
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                if let Some(prog) = word_progress.as_ref() {
+                    let dim_col = Color32::from_rgba_unmultiplied(
+                        255,
+                        255,
+                        255,
+                        (op.clamp(0.0, 1.0) * crate::lyrics::UNSUNG_WORD_OPACITY * 255.0)
+                            .round()
+                            .clamp(0.0, 255.0) as u8,
+                    );
+                    let rows = &row_groups[i];
+                    let mut ry = gy;
+                    let mut cursor = 0usize;
+                    for (row_text, row_h) in rows {
+                        if !row_text.is_empty() {
+                            let galley = crate::lyrics::layout_colored_row(
+                                ctx,
+                                row_text,
+                                &body_font,
+                                dim_col,
+                                col,
+                                prog,
+                                &mut cursor,
+                            );
+                            crate::lyrics::paint_scaled_text(
+                                &sheet_painter,
+                                Pos2::new(gx, ry),
+                                galley,
+                                col,
+                                scale,
+                            );
+                        }
+                        ry += row_h * scale;
+                    }
+                    if playing {
+                        cascade_repaint = true;
+                    }
+                } else if (scale - 1.0).abs() < 0.0005 {
                     let galley = sheet_painter.layout(
                         text.clone(),
                         body_font.clone(),
@@ -1191,22 +1242,31 @@ fn np_lyrics(
                     sheet_painter.galley(Pos2::new(gx, gy), galley, col);
                 } else {
                     let rows = &row_groups[i];
-                    let font = overlay_bold(ctx, fs);
                     let mut ry = gy;
                     for (row_text, row_h) in rows {
                         if !row_text.is_empty() {
                             let galley = sheet_painter.layout_no_wrap(
                                 row_text.clone(),
-                                font.clone(),
+                                body_font.clone(),
                                 col,
                             );
-                            sheet_painter.galley(Pos2::new(gx, ry), galley, col);
+                            crate::lyrics::paint_scaled_text(
+                                &sheet_painter,
+                                Pos2::new(gx, ry),
+                                galley,
+                                col,
+                                scale,
+                            );
                         }
                         ry += row_h * scale;
                     }
                 }
             }
-            // Click-to-seek on the line box.
+            // Click-to-seek on the line box (a pause marker seeks to the next line).
+            let seek_time = match row.kind {
+                crate::lyrics::RowKind::Lyric { time, .. } => time + 0.01,
+                crate::lyrics::RowKind::Gap { end, .. } => end + 0.01,
+            };
             let row_rect = Rect::from_min_size(
                 Pos2::new(sheet_rect.min.x + pad_x, screen_top),
                 Vec2::new(inner_w, lh),
@@ -1221,7 +1281,7 @@ fn np_lyrics(
                     ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
                 }
                 if resp.clicked() {
-                    app.seek_ms(((lines[i].time + 0.01) * 1000.0).round() as i64);
+                    app.seek_ms((seek_time * 1000.0).round() as i64);
                 }
             }
         } else {
@@ -1234,6 +1294,9 @@ fn np_lyrics(
                 sheet_painter.galley(pos, galley, col);
             }
         }
+    }
+    if cascade_repaint {
+        ctx.request_repaint_after(Duration::from_millis(16));
     }
 
     // Reload pill at the bottom-right of the lyrics column.

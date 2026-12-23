@@ -914,7 +914,7 @@ impl App {
     pub fn update_lyrics_active(&mut self) {
         let doc = &self.lyrics.doc;
         if !doc.timed || doc.lines.is_empty() { self.lyrics.active = 0; return; }
-        let sec = self.audio_position_ms() as f64 / 1000.0 + self.cfg.lyrics_offset;
+        let sec = self.lyrics_time_sec();
         let mut active = 0;
         for (i, line) in doc.lines.iter().enumerate() {
             if line.time <= sec + 0.05 { active = i; } else { break; }
@@ -2334,7 +2334,7 @@ impl App {
                     }
                 }
             }
-            ctx.request_repaint_after(Duration::from_millis(50));
+            ctx.request_repaint_after(Duration::from_millis(if self.ui.now_playing_open || self.ui.lyrics_open { 16 } else { 50 }));
         } else {
             self.listen_last_tick = Some(Instant::now());
         }

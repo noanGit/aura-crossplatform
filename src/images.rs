@@ -1,5 +1,5 @@
 use eframe::egui::{self, Color32, ColorImage, TextureHandle, TextureId, TextureOptions};
-use image::GenericImageView;
+use image::imageops::FilterType;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -8,6 +8,44 @@ use std::time::{Duration, Instant};
 
 use crate::api::SubsonicClient;
 use crate::model::{cover_file_name, Paths};
+
+/// Keep the on-disk cache in a few canonical sizes, while uploading textures
+/// resampled to their exact physical display size.
+fn canonical_cover_size(display_px: i32) -> i32 {
+    let disk = display_px.clamp(48, 1024);
+    match disk {
+        60..=90 => 72,
+        300..=360 => 340,
+        600..=680 => 640,
+        other => other,
+    }
+}
+
+/// High-quality CPU downscale before uploading the texture. Letting the GPU
+/// sample a 48px cover directly into a 27px thumbnail produces aliasing and a
+/// harsh, brittle look; resampling to the exact physical pixel size first
+/// gives small covers smooth, area-averaged edges.
+fn prepare_cover_texture(img: image::DynamicImage, target_px: i32) -> image::RgbaImage {
+    let rgba = img.to_rgba8();
+    let target = target_px.clamp(16, 2048) as u32;
+    let (w, h) = rgba.dimensions();
+    if w == target && h == target {
+        return rgba;
+    }
+    let resized = image::imageops::resize(
+        &rgba,
+        target,
+        target,
+        if w > target || h > target { FilterType::CatmullRom } else { FilterType::Triangle },
+    );
+    // A whisper of softening on tiny list thumbnails keeps their detail from
+    // reading as harsh pixel noise while leaving larger covers untouched.
+    if target <= 52 && (w > target || h > target) {
+        image::imageops::blur(&resized, 0.28)
+    } else {
+        resized
+    }
+}
 
 enum ImgMsg {
     Loaded { key: (String, i32), image: ColorImage },
@@ -62,14 +100,13 @@ impl ImageCache {
         if cover_id.is_empty() { return None; }
         self.poll(ctx);
         let ppp = ctx.pixels_per_point().max(1.0);
-        let size_px = ((size * ppp).round() as i32).clamp(48, 1024);
-        // Reuse common cached sizes when close enough to avoid huge disk cache churn.
-        let size_px = match size_px { 60..=90 => 72, 300..=360 => 340, 600..=680 => 640, _ => size_px };
-        let key = (cover_id.to_string(), size_px);
+        let display_px = ((size * ppp).round() as i32).clamp(16, 1024);
+        let disk_size = canonical_cover_size(display_px);
+        let key = (cover_id.to_string(), display_px);
         if let Some(tex) = self.covers.get(&key) { return Some(tex.id()); }
         if let Some(t) = self.failed.get(&key) { if t.elapsed() < Duration::from_secs(5) { return None; } }
         if self.pending.contains(&key) { return None; }
-        let path = self.cover_path(cover_id, size_px);
+        let path = self.cover_path(cover_id, disk_size);
         let client = self.client.clone();
         let tx = self.tx.clone();
         let ctx2 = ctx.clone();
@@ -81,12 +118,12 @@ impl ImageCache {
             let exists = std::fs::metadata(&path2).map(|m| m.len() > 0).unwrap_or(false);
             if !exists {
                 if let Some(c) = client {
-                    let _ = c.download_cover_file(&cid, size_px, &path2);
+                    let _ = c.download_cover_file(&cid, disk_size, &path2);
                 }
             }
             match std::fs::read(&path2).ok().and_then(|b| image::load_from_memory(&b).ok()) {
                 Some(img) => {
-                    let rgba = img.to_rgba8();
+                    let rgba = prepare_cover_texture(img, display_px);
                     let (w, h) = rgba.dimensions();
                     let image = ColorImage::from_rgba_unmultiplied([w as usize, h as usize], rgba.as_raw());
                     let _ = tx.send(ImgMsg::Loaded { key: key2, image });
@@ -104,8 +141,8 @@ impl ImageCache {
         if url.is_empty() { return None; }
         self.poll(ctx);
         let ppp = ctx.pixels_per_point().max(1.0);
-        let size_px = ((size * ppp).round() as i32).clamp(32, 1024);
-        let key = (format!("url:{}", url), size_px);
+        let display_px = ((size * ppp).round() as i32).clamp(24, 1024);
+        let key = (format!("url:{}", url), display_px);
         if let Some(tex) = self.covers.get(&key) { return Some(tex.id()); }
         if let Some(t) = self.failed.get(&key) { if t.elapsed() < Duration::from_secs(8) { return None; } }
         if self.pending.contains(&key) { return None; }
@@ -133,7 +170,7 @@ impl ImageCache {
             }
             match std::fs::read(&path).ok().and_then(|b| image::load_from_memory(&b).ok()) {
                 Some(img) => {
-                    let rgba = img.to_rgba8();
+                    let rgba = prepare_cover_texture(img, display_px);
                     let (w, h) = rgba.dimensions();
                     let image = ColorImage::from_rgba_unmultiplied([w as usize, h as usize], rgba.as_raw());
                     let _ = tx.send(ImgMsg::Loaded { key: key2, image });
