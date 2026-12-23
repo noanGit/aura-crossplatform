@@ -1264,35 +1264,31 @@ pub fn draw_player_bar(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
             theme::surface_alpha(&theme, 0x18),
         );
 
+        let compact = w < 940.0;
         let pad = 22.0_f32;
-        let mut show_text = w >= 900.0;
-        let show_volume = w >= 1080.0;
-        let mut flank = if w >= 1180.0 {
-            336.0_f32
-        } else if w >= 940.0 {
-            220.0
-        } else if w >= 800.0 {
-            104.0
+        let center_pad = 16.0_f32;
+        let volume_w = 122.0_f32;
+        // At the minimum window size the player bar switches to a compact
+        // layout: hide the cover and the right-hand utility buttons instead of
+        // hiding the track info and volume control. Keep title/artist/favorite,
+        // transport + scrubber and the volume slider.
+        let (left_w, right_w) = if compact {
+            ((w * 0.26).clamp(190.0, 230.0), volume_w)
         } else {
-            84.0
+            let flank = if w >= 1180.0 { 336.0_f32 } else { 220.0_f32 };
+            (flank, flank)
         };
-        if w < 940.0 {
-            show_text = false;
-        }
-        if 2.0 * flank + 2.0 * pad + 320.0 > w {
-            flank = 84.0_f32.max((w - 360.0) / 2.0);
-        }
+        let show_cover = !compact;
+        let show_text = true;
+        let show_right_icons = !compact;
+        let show_volume = compact || w >= 1080.0;
 
         // --- Left: artwork, title / artist, favourite ---
         let mut cover_size = 72.0_f32;
         if cover_size > h - 16.0 {
             cover_size = 44.0_f32.max(h - 16.0);
         }
-        let info_w = if show_text {
-            flank
-        } else {
-            flank.min(cover_size + 8.0)
-        };
+        let info_w = left_w;
         let info_left = rect.left() + pad;
         let song = app.current_song.clone();
 
@@ -1346,51 +1342,58 @@ pub fn draw_player_bar(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
         let cover_x = info_left;
         let cy = rect.top() + (h - cover_size) / 2.0;
         let cover_rect = Rect::from_min_size(Pos2::new(cover_x, cy), Vec2::splat(cover_size));
-        theme::fill_rrect(
-            ui.painter(),
-            Rect::from_min_size(
-                Pos2::new(cover_rect.left() + 2.0, cover_rect.top() + 3.0),
-                Vec2::splat(cover_size),
-            ),
-            10.0,
-            Color32::from_black_alpha(0x50),
-        );
+        if show_cover {
+            theme::fill_rrect(
+                ui.painter(),
+                Rect::from_min_size(
+                    Pos2::new(cover_rect.left() + 2.0, cover_rect.top() + 3.0),
+                    Vec2::splat(cover_size),
+                ),
+                10.0,
+                Color32::from_black_alpha(0x50),
+            );
 
-        // Interaction for the cover is registered before painting the cover.
-        let mut cover_clicked = false;
-        let mut cover_menu: Option<(Song, Pos2)> = None;
-        if let Some(s) = &song {
-            let resp = ui
-                .allocate_rect(cover_rect, Sense::click())
-                .on_hover_cursor(CursorIcon::PointingHand);
-            if resp.secondary_clicked() {
-                cover_menu = Some((s.clone(), pointer_pos_or(ui, cover_rect.center())));
-            } else if resp.clicked() {
-                cover_clicked = true;
+            // Interaction for the cover is registered before painting the cover.
+            let mut cover_clicked = false;
+            let mut cover_menu: Option<(Song, Pos2)> = None;
+            if let Some(s) = &song {
+                let resp = ui
+                    .allocate_rect(cover_rect, Sense::click())
+                    .on_hover_cursor(CursorIcon::PointingHand);
+                if resp.secondary_clicked() {
+                    cover_menu = Some((s.clone(), pointer_pos_or(ui, cover_rect.center())));
+                } else if resp.clicked() {
+                    cover_clicked = true;
+                }
+            }
+            let cover_hover = if ui.rect_contains_pointer(cover_rect) { 1.0 } else { 0.0 };
+            widgets::paint_cover(
+                ui,
+                &mut app.images,
+                cover_rect,
+                &cover_title,
+                &cover_key,
+                &cover_id,
+                9.0,
+                cover_hover,
+            );
+            if cover_clicked {
+                app.toggle_now_playing();
+            }
+            if let Some((s, pos)) = cover_menu {
+                open_track_menu(app, s, pos);
             }
         }
-        let cover_hover = if ui.rect_contains_pointer(cover_rect) { 1.0 } else { 0.0 };
-        widgets::paint_cover(
-            ui,
-            &mut app.images,
-            cover_rect,
-            &cover_title,
-            &cover_key,
-            &cover_id,
-            9.0,
-            cover_hover,
-        );
-        if cover_clicked {
-            app.toggle_now_playing();
-        }
-        if let Some((s, pos)) = cover_menu {
-            open_track_menu(app, s, pos);
-        }
+        let content_x = if show_cover {
+            cover_rect.right() + 14.0
+        } else {
+            info_left
+        };
 
         if let Some(s) = &song {
             // Title / artist block.
             if show_text {
-                let tx = cover_rect.right() + 14.0;
+                let tx = content_x;
                 let heart_size = 26.0_f32;
                 let heart_gap = 10.0_f32;
                 let mut max_text_w = info_w - (tx - info_left) - heart_gap - heart_size - 2.0;
@@ -1496,7 +1499,7 @@ pub fn draw_player_bar(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
                 }
             }
         } else if show_text {
-            let tx = cover_rect.right() + 14.0;
+            let tx = content_x;
             let mut max_w = info_w - (tx - info_left) - 10.0 - 26.0 - 2.0;
             if max_w > 200.0 {
                 max_w = 200.0;
@@ -1533,9 +1536,8 @@ pub fn draw_player_bar(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
         }
 
         // --- Centre: transport + scrubber ---
-        let center_pad = 16.0_f32;
-        let mut center_x = rect.left() + pad + flank + center_pad;
-        let mut center_w = w - 2.0 * (pad + flank + center_pad);
+        let mut center_x = rect.left() + pad + left_w + center_pad;
+        let mut center_w = w - 2.0 * pad - left_w - right_w - 2.0 * center_pad;
         if center_w < 260.0 {
             center_w = 260.0;
             center_x = rect.left() + (w - center_w) / 2.0;
@@ -1728,9 +1730,8 @@ pub fn draw_player_bar(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
         );
 
         // --- Right: lyrics, tuner, queue, fullscreen, volume ---
-        let right_x = rect.left() + w - pad - flank;
-        let volume_w = 122.0_f32;
-        let volume_shown = show_volume && flank > volume_w + 130.0;
+        let right_x = rect.left() + w - pad - right_w;
+        let volume_shown = show_volume && (compact || right_w > volume_w + 130.0);
         let right_btn = 34.0_f32;
         let right_gap = 8.0_f32;
         let icons: [(&str, &str, bool); 4] = [
@@ -1743,50 +1744,60 @@ pub fn draw_player_bar(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
             ("queue", "queue", app.ui.queue_open),
             ("fullscreen", "fullscreen", app.ui.now_playing_open),
         ];
-        let mut group_w = icons.len() as f32 * right_btn
-            + (icons.len() as f32 - 1.0) * right_gap;
-        if volume_shown {
-            group_w += volume_w + 12.0;
+        let mut group_w = 0.0_f32;
+        if show_right_icons {
+            group_w += icons.len() as f32 * right_btn
+                + (icons.len() as f32 - 1.0) * right_gap;
         }
-        let mut gx = right_x + flank - group_w;
+        if volume_shown {
+            if show_right_icons {
+                group_w += 12.0;
+            }
+            group_w += volume_w;
+        }
+        let mut gx = right_x + right_w - group_w;
         let gy = rect.top() + (h - right_btn) / 2.0;
-        for (i, (name, icon, active)) in icons.iter().enumerate() {
-            let tint = if *active { theme.accent } else { theme.text_dim };
-            let btn_rect = Rect::from_min_size(Pos2::new(gx, gy), Vec2::splat(right_btn));
-            let r = icon_button_custom(
-                ui,
-                &mut app.images,
-                btn_rect,
-                icon,
-                19.0,
-                tint,
-                hover_bg,
-                8.0,
-            );
-            if r.clicked() {
-                match *name {
-                    "lyrics" => app.toggle_lyrics(),
-                    "tuner" => {
-                        if app.current_song.is_some() {
-                            app.toggle_tuner();
+        if show_right_icons {
+            for (i, (name, icon, active)) in icons.iter().enumerate() {
+                let tint = if *active { theme.accent } else { theme.text_dim };
+                let btn_rect = Rect::from_min_size(Pos2::new(gx, gy), Vec2::splat(right_btn));
+                let r = icon_button_custom(
+                    ui,
+                    &mut app.images,
+                    btn_rect,
+                    icon,
+                    19.0,
+                    tint,
+                    hover_bg,
+                    8.0,
+                );
+                if r.clicked() {
+                    match *name {
+                        "lyrics" => app.toggle_lyrics(),
+                        "tuner" => {
+                            if app.current_song.is_some() {
+                                app.toggle_tuner();
+                            }
                         }
-                    }
-                    "queue" => app.toggle_queue(),
-                    "fullscreen" => {
-                        if app.ui.now_playing_open || app.current_song.is_some() {
-                            app.toggle_now_playing();
+                        "queue" => app.toggle_queue(),
+                        "fullscreen" => {
+                            if app.ui.now_playing_open || app.current_song.is_some() {
+                                app.toggle_now_playing();
+                            }
                         }
+                        _ => {}
                     }
-                    _ => {}
+                }
+                gx += right_btn;
+                if i != icons.len() - 1 {
+                    gx += right_gap;
                 }
             }
-            gx += right_btn;
-            if i != icons.len() - 1 {
-                gx += right_gap;
-            }
         }
         if volume_shown {
-            gx += 12.0;
+            if show_right_icons {
+                gx += 12.0;
+            }
             let vol_rect = Rect::from_min_max(
                 Pos2::new(gx, rect.top()),
                 Pos2::new(gx + volume_w, rect.bottom()),

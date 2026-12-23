@@ -15,6 +15,52 @@ use crate::theme;
 use crate::{chrome, discover, overlays, pages_library, pages_special, widgets};
 pub use crate::state::App;
 
+// FullHD is the layout's reference resolution. On larger windows/screens the
+// whole egui UI is zoomed proportionally instead of stretching content into
+// tiny fixed-size controls.
+const LAYOUT_REF_W: f32 = 1920.0;
+const LAYOUT_REF_H: f32 = 1080.0;
+const MAX_ADAPTIVE_ZOOM: f32 = 4.0;
+
+fn adaptive_ui_scale(native_viewport: Vec2) -> f32 {
+    if native_viewport.x < 1.0 || native_viewport.y < 1.0 {
+        return 1.0;
+    }
+    (native_viewport.x / LAYOUT_REF_W)
+        .min(native_viewport.y / LAYOUT_REF_H)
+        .clamp(1.0, MAX_ADAPTIVE_ZOOM)
+}
+
+fn update_adaptive_ui_scale(ctx: &egui::Context) {
+    let zoom = ctx.zoom_factor().max(0.01);
+    let screen = ctx.screen_rect().size();
+    if screen.x < 1.0 || screen.y < 1.0 {
+        return;
+    }
+    // `screen` is in egui points after zoom. Multiplying by zoom gives the
+    // native logical viewport size (physical pixels / OS scale factor), which
+    // stays constant across zoom changes and avoids a feedback loop. When the
+    // window is maximized/fullscreen, base the scale on the whole monitor so
+    // taskbars and window borders do not shave a few percent off the factor.
+    let (maximized, fullscreen, monitor) = ctx.input(|i| {
+        let vp = i.viewport();
+        (
+            vp.maximized.unwrap_or(false),
+            vp.fullscreen.unwrap_or(false),
+            vp.monitor_size,
+        )
+    });
+    let native = if (maximized || fullscreen) && monitor.is_some_and(|m| m.x >= 1.0 && m.y >= 1.0) {
+        monitor.unwrap() * zoom
+    } else {
+        screen * zoom
+    };
+    let target = adaptive_ui_scale(native);
+    if (target - zoom).abs() > 0.005 {
+        ctx.set_zoom_factor(target);
+    }
+}
+
 fn now_secs() -> f64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs_f64()
 }
@@ -2452,6 +2498,35 @@ impl App {
         } else {
             let sidebar_inline = !self.ui.narrow && self.ui.sidebar_open;
             let sidebar_overlay = self.ui.narrow && self.ui.sidebar_open;
+            let sidebar_overlay_rect = if sidebar_overlay {
+                Some(Rect::from_min_size(
+                    screen.min,
+                    Vec2::new(theme::SIDEBAR_W.min(w * 0.75), content_h),
+                ))
+            } else {
+                None
+            };
+            // The background page is laid out across the full narrow window
+            // even while the sidebar drawer covers it. ScrollAreas consume raw
+            // wheel input in paint order, so if we let the page see the wheel
+            // first the sidebar underneath never gets to scroll. Hold the
+            // scroll delta back from the page/pane and hand it only to the
+            // overlay sidebar this frame.
+            let sidebar_pointer = sidebar_overlay_rect.is_some_and(|r| {
+                ui.ctx()
+                    .pointer_hover_pos()
+                    .is_some_and(|p| r.contains(p))
+            });
+            let blocked_scroll = if sidebar_overlay {
+                Some(ui.ctx().input_mut(|i| {
+                    (
+                        std::mem::take(&mut i.smooth_scroll_delta),
+                        std::mem::take(&mut i.raw_scroll_delta),
+                    )
+                }))
+            } else {
+                None
+            };
             let mut main_x = 0.0; let mut main_w = w;
             if sidebar_inline { main_x = theme::SIDEBAR_W; main_w -= theme::SIDEBAR_W; }
             let pane_w = 388.0;
@@ -2480,9 +2555,25 @@ impl App {
                 let sb = Rect::from_min_size(screen.min, Vec2::new(theme::SIDEBAR_W, content_h));
                 widgets::in_rect(ui, sb, |ui| chrome::draw_sidebar(self, ui, sb));
             } else if sidebar_overlay {
-                let sb = Rect::from_min_size(screen.min, Vec2::new(theme::SIDEBAR_W.min(w * 0.75), content_h));
+                let sb = sidebar_overlay_rect.unwrap_or_else(|| {
+                    Rect::from_min_size(screen.min, Vec2::new(theme::SIDEBAR_W.min(w * 0.75), content_h))
+                });
                 ui.painter().rect_filled(content_rect, 0.0, Color32::from_black_alpha(128));
+                if let Some((smooth, raw)) = blocked_scroll {
+                    if sidebar_pointer {
+                        ui.ctx().input_mut(|i| {
+                            i.smooth_scroll_delta = smooth;
+                            i.raw_scroll_delta = raw;
+                        });
+                    }
+                }
                 widgets::in_rect(ui, sb, |ui| chrome::draw_sidebar(self, ui, sb));
+                if blocked_scroll.is_some() {
+                    ui.ctx().input_mut(|i| {
+                        i.smooth_scroll_delta = Vec2::ZERO;
+                        i.raw_scroll_delta = Vec2::ZERO;
+                    });
+                }
             }
             // Fullscreen Now Playing overlay over shell above player bar.
             if self.ui.np_alpha > 0.001 {
@@ -2580,6 +2671,7 @@ impl App {
 impl eframe::App for App {
     fn on_exit(&mut self) { self.flush_config(); }
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        update_adaptive_ui_scale(ctx);
         self.handle_backend(ctx);
         if self.update_quit_requested {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -2598,9 +2690,9 @@ impl eframe::App for App {
         }
         self.update_misc(ctx);
         // Keep window geometry/mode in sync with config.json (debounced via config_dirty).
-        let (inner, max_opt, full_opt) = ctx.input(|i| {
+        let (max_opt, full_opt) = ctx.input(|i| {
             let vp = i.viewport();
-            (vp.inner_rect, vp.maximized, vp.fullscreen)
+            (vp.maximized, vp.fullscreen)
         });
         let is_full = full_opt.unwrap_or(false);
         if full_opt.is_some() || max_opt.is_some() {
@@ -2610,14 +2702,16 @@ impl eframe::App for App {
                 self.config_dirty = true;
             }
             if mode == "windowed" {
-                if let Some(r) = inner {
-                    let w = r.width().round().max(800.0) as i32;
-                    let h = r.height().round().max(600.0) as i32;
-                    if w != self.cfg.window_width || h != self.cfg.window_height {
-                        self.cfg.window_width = w;
-                        self.cfg.window_height = h;
-                        self.config_dirty = true;
-                    }
+                // Store the window size in native logical pixels (undo the
+                // adaptive egui zoom), so a large window reopens at the same
+                // physical size and gets the same adaptive zoom next launch.
+                let native_size = ctx.screen_rect().size() * ctx.zoom_factor().max(0.01);
+                let w = native_size.x.round().max(800.0) as i32;
+                let h = native_size.y.round().max(600.0) as i32;
+                if w != self.cfg.window_width || h != self.cfg.window_height {
+                    self.cfg.window_width = w;
+                    self.cfg.window_height = h;
+                    self.config_dirty = true;
                 }
             }
         }
@@ -2627,5 +2721,20 @@ impl eframe::App for App {
         egui::CentralPanel::default().frame(egui::Frame::NONE.fill(Color32::from_rgb(0x12,0x12,0x12))).show(ctx, |ui| {
             self.ui_update(ui);
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adaptive_scale_grows_for_large_screens() {
+        assert_eq!(adaptive_ui_scale(Vec2::new(1920.0, 1080.0)), 1.0);
+        assert_eq!(adaptive_ui_scale(Vec2::new(1366.0, 768.0)), 1.0);
+        assert!((adaptive_ui_scale(Vec2::new(2560.0, 1440.0)) - 4.0 / 3.0).abs() < 1e-4);
+        assert!((adaptive_ui_scale(Vec2::new(3840.0, 2160.0)) - 2.0).abs() < 1e-4);
+        assert!((adaptive_ui_scale(Vec2::new(3440.0, 1440.0)) - 4.0 / 3.0).abs() < 1e-4);
+        assert!((adaptive_ui_scale(Vec2::new(7680.0, 4320.0)) - 4.0).abs() < 1e-4);
     }
 }
