@@ -1369,6 +1369,7 @@ pub fn draw_player_bar(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
                 cover_clicked = true;
             }
         }
+        let cover_hover = if ui.rect_contains_pointer(cover_rect) { 1.0 } else { 0.0 };
         widgets::paint_cover(
             ui,
             &mut app.images,
@@ -1377,7 +1378,7 @@ pub fn draw_player_bar(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
             &cover_key,
             &cover_id,
             9.0,
-            0.0,
+            cover_hover,
         );
         if cover_clicked {
             app.toggle_now_playing();
@@ -2088,7 +2089,7 @@ pub fn draw_queue_view(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
                         &song.id,
                         &song.cover_id(),
                         6.0,
-                        0.0,
+                        if resp.hovered() { 1.0 } else { 0.0 },
                     );
 
                     let tx = row_rect.left() + 4.0 + thumb + 11.0;

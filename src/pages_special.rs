@@ -4770,7 +4770,7 @@ fn draw_downloaded_table(app: &mut App, ui: &mut egui::Ui, theme: &Theme, songs:
                 cover_key,
                 &cover_id,
                 3.0,
-                0.0,
+                row_ht,
             );
         }
 

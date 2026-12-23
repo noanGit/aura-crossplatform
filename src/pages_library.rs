@@ -2548,7 +2548,7 @@ fn draw_song_row_at(
                 song.id.as_str()
             };
             let cid = song.cover_id();
-            widgets::paint_cover(ui, &mut app.images, cover_rect, title, ck, &cid, 3.0, 0.0);
+            widgets::paint_cover(ui, &mut app.images, cover_rect, title, ck, &cid, 3.0, row_hover_t);
         }
     } else {
         let num_rect = Rect::from_min_size(pos2(origin.x + 24.0, rect.top()), vec2(30.0, 40.0));
@@ -3356,7 +3356,7 @@ fn search_album_rows(
                 &al.id,
                 &cid,
                 8.0,
-                0.0,
+                if hovered { 1.0 } else { 0.0 },
             );
             let btn_size = 32.0f32.min((row_h - 14.0).max(22.0));
             let btn_rect = Rect::from_center_size(
@@ -4628,10 +4628,13 @@ fn paint_mix_cell(
     }
 }
 
-fn mix_art(app: &mut App, ui: &mut Ui, th: &Theme, rect: Rect, mix: &Mix, radius: f32) {
+fn mix_art(app: &mut App, ui: &mut Ui, th: &Theme, rect: Rect, mix: &Mix, radius: f32, hover: f32) {
     if rect.width() <= 0.0 || rect.height() <= 0.0 {
         return;
     }
+    let hovered = hover > 0.001;
+    let hover_id = egui::Id::new(("mix_art_hover", &mix.id, rect.min.x.to_bits(), rect.min.y.to_bits(), rect.width().to_bits(), rect.height().to_bits()));
+    let hover_anim = theme::animate_hover(ui.ctx(), hover_id, hovered);
     let (c0, c1, c2) = mix_palette(mix);
     let painter = ui.painter().clone();
     let top = theme::lerp_color(c0, th.base, 0.28);
@@ -4675,7 +4678,7 @@ fn mix_art(app: &mut App, ui: &mut Ui, th: &Theme, rect: Rect, mix: &Mix, radius
         }
     } else if arts.len() == 1 {
         let key = format!("{}:art", mix.id);
-        widgets::paint_cover(ui, &mut app.images, rect, title, &key, arts[0], radius, 0.0);
+        widgets::paint_cover(ui, &mut app.images, rect, title, &key, arts[0], radius, hover);
     } else {
         let category = mix_category_label(mix);
         let label = if category.trim().is_empty() {
@@ -4693,6 +4696,14 @@ fn mix_art(app: &mut App, ui: &mut Ui, th: &Theme, rect: Rect, mix: &Mix, radius
             Color32::from_white_alpha(0xD8),
             Align2::CENTER_CENTER,
             false,
+        );
+    }
+    if arts.len() != 1 && hover_anim > 0.001 {
+        let amount = hover_anim.clamp(0.0, 1.0);
+        painter.rect_filled(
+            rect,
+            egui::CornerRadius::same(radius.clamp(0.0, 255.0) as u8),
+            Color32::from_black_alpha((0x52 as f32 * amount) as u8),
         );
     }
     theme::stroke_rrect(
@@ -4739,7 +4750,7 @@ fn mix_card(
     let pad = 14.0;
     let art = 48.0;
     let art_rect = Rect::from_min_size(pos2(rect.left() + pad, rect.top() + pad), Vec2::splat(art));
-    mix_art(app, ui, th, art_rect, mix, 11.0);
+    mix_art(app, ui, th, art_rect, mix, 11.0, if hovered { 1.0 } else { 0.0 });
     let cat = mix_category_label(mix).to_uppercase();
     let cat_rect = Rect::from_min_max(
         pos2(art_rect.right() + 10.0, rect.top() + pad),
@@ -5113,7 +5124,7 @@ fn mix_detail_view(app: &mut App, ui: &mut Ui, th: &Theme, origin: Pos2, w: f32,
     let hero_rect = Rect::from_min_size(pos2(x, y), vec2(w, hero_h));
     mix_hero_background(ui.painter(), hero_rect, 18.0, mix, th);
     let art_rect = Rect::from_min_size(pos2(x + 24.0, y + 24.0), Vec2::splat(art_size));
-    mix_art(app, ui, th, art_rect, mix, 16.0);
+    mix_art(app, ui, th, art_rect, mix, 16.0, 0.0);
 
     let info_x = x + info_x_rel;
     let mut iy = y + info_top_rel;
@@ -5889,7 +5900,7 @@ fn wrapped_top_artists_panel(
             &cover_key,
             &cover_id,
             18.0,
-            0.0,
+            if hovered { 1.0 } else { 0.0 },
         );
         let time_w = 56.0;
         let plays_w = 88.0;
@@ -6031,7 +6042,7 @@ fn wrapped_top_albums_panel(
             &cover_key,
             &cover_id,
             5.0,
-            0.0,
+            if hovered { 1.0 } else { 0.0 },
         );
         let time_w = 56.0;
         let plays_w = 88.0;

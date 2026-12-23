@@ -114,8 +114,11 @@ pub fn brand_subline_size(ui: &Ui, prefix_size: f32, accent_size: f32) -> Vec2 {
 
 pub fn paint_cover(ui: &mut Ui, images: &mut ImageCache, rect: Rect, title: &str, key: &str, cover_id: &str, radius: f32, hover: f32) {
     let painter = ui.painter().clone();
+    // Hover shading is opt-in for interactive covers/cards/rows; decorative
+    // covers pass 0.0 and stay untouched under the pointer.
     let hovered = hover > 0.001;
-    let anim = theme::animate_hover(ui.ctx(), egui::Id::new(("cover_hover", key, cover_id)), hovered);
+    let hover_id = egui::Id::new(("cover_hover", key, cover_id, rect.min.x.to_bits(), rect.min.y.to_bits(), rect.width().to_bits(), rect.height().to_bits()));
+    let anim = theme::animate_hover(ui.ctx(), hover_id, hovered);
     if let Some(tex) = images.cover(ui.ctx(), cover_id, rect.width()) {
         let corner = CornerRadius::same(radius.clamp(0.0, 255.0) as u8);
         let shape = egui::epaint::RectShape::filled(rect, corner, Color32::WHITE)
@@ -134,8 +137,8 @@ pub fn paint_cover(ui: &mut Ui, images: &mut ImageCache, rect: Rect, title: &str
         painter.text(rect.center(), Align2::CENTER_CENTER, ini, heading_font(fsize), Color32::from_white_alpha(0xCC));
     }
     if anim > 0.001 {
-        let amount = 0.42_f32.max(hover) * anim;
-        painter.rect_filled(rect, CornerRadius::same(radius.clamp(0.0, 255.0) as u8), Color32::from_black_alpha((0x52 as f32 * amount.clamp(0.0, 1.0)) as u8));
+        let amount = anim.clamp(0.0, 1.0);
+        painter.rect_filled(rect, CornerRadius::same(radius.clamp(0.0, 255.0) as u8), Color32::from_black_alpha((0x52 as f32 * amount) as u8));
     }
     theme::stroke_rrect(&painter, rect.shrink(0.5), radius, 1.0, Color32::from_white_alpha(0x18));
 }
@@ -143,7 +146,8 @@ pub fn paint_cover(ui: &mut Ui, images: &mut ImageCache, rect: Rect, title: &str
 pub fn paint_cover_url(ui: &mut Ui, images: &mut ImageCache, rect: Rect, url: &str, title: &str, key: &str, radius: f32, hover: f32) {
     let painter = ui.painter().clone();
     let hovered = hover > 0.001;
-    let anim = theme::animate_hover(ui.ctx(), egui::Id::new(("cover_url_hover", key)), hovered);
+    let hover_id = egui::Id::new(("cover_url_hover", key, rect.min.x.to_bits(), rect.min.y.to_bits(), rect.width().to_bits(), rect.height().to_bits()));
+    let anim = theme::animate_hover(ui.ctx(), hover_id, hovered);
     if let Some(tex) = images.remote(ui.ctx(), url, rect.width()) {
         let corner = CornerRadius::same(radius.clamp(0.0, 255.0) as u8);
         let shape = egui::epaint::RectShape::filled(rect, corner, Color32::WHITE)
@@ -158,8 +162,8 @@ pub fn paint_cover_url(ui: &mut Ui, images: &mut ImageCache, rect: Rect, url: &s
         painter.text(rect.center(), Align2::CENTER_CENTER, ini, heading_font(fsize), Color32::from_white_alpha(0xCC));
     }
     if anim > 0.001 {
-        let amount = 0.42_f32.max(hover) * anim;
-        painter.rect_filled(rect, CornerRadius::same(radius.clamp(0.0, 255.0) as u8), Color32::from_black_alpha((0x52 as f32 * amount.clamp(0.0, 1.0)) as u8));
+        let amount = anim.clamp(0.0, 1.0);
+        painter.rect_filled(rect, CornerRadius::same(radius.clamp(0.0, 255.0) as u8), Color32::from_black_alpha((0x52 as f32 * amount) as u8));
     }
     theme::stroke_rrect(&painter, rect.shrink(0.5), radius, 1.0, Color32::from_white_alpha(0x18));
 }
