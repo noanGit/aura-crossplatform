@@ -2,7 +2,8 @@ use eframe::egui::{self, Color32, Pos2, Rect, Vec2};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::mpsc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::api::{fetch_lyrics_sync, load_play_history, save_play_history, SubsonicClient};
@@ -158,6 +159,99 @@ fn read_downloads_file(paths: &Paths) -> Vec<serde_json::Value> {
     value.get("jobs").and_then(|v| v.as_array()).cloned().unwrap_or_default()
 }
 
+fn load_downloads_state(paths: &Paths) -> (Vec<DownloadJob>, HashMap<String, serde_json::Value>) {
+    let mut download_raw: HashMap<String, serde_json::Value> = HashMap::new();
+    let mut downloads: Vec<DownloadJob> = Vec::new();
+    for job in read_downloads_file(paths) {
+        let id = job.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let song_id0 = job.get("song_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let id = if id.is_empty() { song_id0.clone() } else { id };
+        if id.is_empty() { continue; }
+        let mut status = go_status_to_ui(job.get("status").and_then(|v| v.as_str()).unwrap_or("waiting"));
+        if status == "downloading" { status = "waiting".into(); }
+        let progress = job.get("progress").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let dj = DownloadJob {
+            id: id.clone(),
+            song_id: if song_id0.is_empty() { id.clone() } else { song_id0 },
+            title: job.get("title").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            artist: job.get("artist").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            album: job.get("album").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            cover_art: job.get("cover_art").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            status,
+            progress,
+            error: job.get("error").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+        };
+        downloads.push(dj);
+        download_raw.insert(id, job);
+    }
+    (downloads, download_raw)
+}
+
+fn radar_store_path_for(paths: &Paths, cfg: &Config) -> PathBuf {
+    let server_id = cfg
+        .servers
+        .iter()
+        .find(|s| s.id == cfg.current_server)
+        .or_else(|| cfg.servers.first())
+        .map(|s| {
+            let id = s.id.trim();
+            if id.is_empty() { "default".to_string() } else { id.to_string() }
+        })
+        .unwrap_or_else(|| "default".into());
+    let mut h: u32 = 2166136261;
+    for b in server_id.as_bytes() { h ^= *b as u32; h = h.wrapping_mul(16777619); }
+    paths.data_dir.join(format!("radar-{:08x}.json", h))
+}
+
+fn load_radar_store_data(path: &std::path::Path) -> RadarStoreData {
+    let mut data = RadarStoreData::default();
+    let Ok(raw) = std::fs::read(path) else { return data; };
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&raw) else { return data; };
+    if let Some(arr) = value.get("hidden").and_then(|v| v.as_array()) {
+        for id in arr { if let Some(s) = id.as_str() { data.hidden.insert(s.to_string()); } }
+    }
+    if let Some(arr) = value.get("unfollowed").and_then(|v| v.as_array()) {
+        for a in arr {
+            let id = a.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let name = a.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            if !id.is_empty() || !name.is_empty() { data.unfollowed.push(ArtistRef { id, name }); }
+        }
+    }
+    if let Some(obj) = value.get("in_library").and_then(|v| v.as_object()) {
+        for (k, v) in obj {
+            if v.as_array().map(|a| !a.is_empty()).unwrap_or(false) || v.as_array().is_some() { data.in_library.insert(k.clone()); }
+        }
+    }
+    let mut lacking_map: HashMap<String, i32> = HashMap::new();
+    if let Some(obj) = value.get("lacking").and_then(|v| v.as_object()) {
+        for (k, v) in obj {
+            let n = v.as_i64().unwrap_or(0) as i32;
+            if n > 0 { lacking_map.insert(k.clone(), n); }
+        }
+    }
+    if let Some(arr) = value.get("releases").and_then(|v| v.as_array()) {
+        for item in arr {
+            let id = item.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let title = item.get("title").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let artist_name = item.pointer("/artist/name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let artist_id = item.pointer("/artist/id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let released = item.get("released").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let kind = item.get("type").and_then(|v| v.as_str()).unwrap_or("album").to_string();
+            let cover = item.get("cover").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let link = item.get("link").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            if id.is_empty() { continue; }
+            if data.hidden.contains(&id) { continue; }
+            let key = artist_name.trim().to_lowercase();
+            if data.unfollowed.iter().any(|a| (!a.id.is_empty() && a.id == artist_id) || (!a.name.is_empty() && a.name.trim().to_lowercase() == key)) { continue; }
+            let in_library = data.in_library.contains(&id);
+            let lacking = lacking_map.get(&id).copied().unwrap_or(0);
+            data.releases.push(RadarRelease { id, title, artist_name, artist_id, released, kind, cover, link, in_library, lacking });
+        }
+    }
+    data.loaded = true;
+    data
+}
+
 pub fn eq_gains_for(preset: &str, custom: &[f64]) -> [f64; 5] {
     let name = preset.trim().to_lowercase();
     let table: [(&str, [f64; 5]); 15] = [
@@ -194,6 +288,86 @@ fn radar_fold_name(s: &str) -> String {
     s.trim().to_lowercase().split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+const RADAR_MAX_WORKERS: usize = 8;
+const RADAR_REQUEST_INTERVAL: Duration = Duration::from_millis(60);
+
+#[derive(Clone)]
+struct RadarRateLimiter {
+    next: Arc<Mutex<Instant>>,
+    gap: Duration,
+}
+
+impl RadarRateLimiter {
+    fn new(gap: Duration) -> Self {
+        Self { next: Arc::new(Mutex::new(Instant::now())), gap }
+    }
+
+    fn wait(&self) {
+        let mut next = match self.next.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let now = Instant::now();
+        if *next > now {
+            std::thread::sleep(*next - now);
+        }
+        *next = Instant::now() + self.gap;
+    }
+}
+
+fn fetch_radar_artist(
+    client: &reqwest::blocking::Client,
+    limiter: &RadarRateLimiter,
+    key: &str,
+    name: &str,
+    hidden: &HashSet<String>,
+    unf_ids: &HashSet<String>,
+    cutoff: chrono::NaiveDate,
+    today: chrono::NaiveDate,
+) -> Option<(String, Vec<RadarRelease>)> {
+    // Search artist id on Deezer.
+    limiter.wait();
+    let search_url = format!("https://api.deezer.com/search/artist?q={}&limit=5", urlencode_query(name));
+    let search_json: serde_json::Value = client.get(&search_url).send().and_then(|r| r.json()).ok()?;
+    let mut artist_id: Option<String> = None;
+    if let Some(data) = search_json.get("data").and_then(|v| v.as_array()) {
+        for hit in data {
+            let hit_name = hit.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            if radar_fold_name(hit_name) == key {
+                artist_id = hit.get("id").and_then(|v| v.as_i64()).map(|v| v.to_string());
+                break;
+            }
+        }
+    }
+    let aid = artist_id?;
+    if unf_ids.contains(&aid) { return None; }
+    limiter.wait();
+    let albums_url = format!("https://api.deezer.com/artist/{}/albums?limit=300", aid);
+    let albums_json: serde_json::Value = client.get(&albums_url).send().and_then(|r| r.json()).ok()?;
+    let mut found: Vec<(String, RadarRelease)> = Vec::new();
+    if let Some(data) = albums_json.get("data").and_then(|v| v.as_array()) {
+        for al in data {
+            let rel = al.get("release_date").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            if rel.len() < 10 { continue; }
+            let Ok(date) = chrono::NaiveDate::parse_from_str(&rel[..10], "%Y-%m-%d") else { continue; };
+            if date < cutoff || date > today + chrono::Duration::days(1) { continue; }
+            let id = al.get("id").and_then(|v| v.as_i64()).map(|v| v.to_string()).unwrap_or_default();
+            if id.is_empty() || hidden.contains(&id) { continue; }
+            let title = al.get("title").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+            let kind = match al.get("record_type").and_then(|v| v.as_str()).unwrap_or("album").to_lowercase().as_str() {
+                "single" => "single", "ep" => "ep", "compile" => "compile", _ => "album",
+            }.to_string();
+            let cover = al.get("cover_medium").or_else(|| al.get("cover_big")).and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let link = al.get("link").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            found.push((rel.clone(), RadarRelease {
+                id, title, artist_name: name.to_string(), artist_id: aid.clone(), released: rel, kind, cover, link, in_library: false, lacking: 0,
+            }));
+        }
+    }
+    found.sort_by(|a, b| b.0.cmp(&a.0));
+    Some((aid, found.into_iter().map(|(_, rel)| rel).collect()))
+}
+
 fn fetch_radar_releases(
     songs: &[Song],
     albums: &[Album],
@@ -228,57 +402,70 @@ fn fetch_radar_releases(
     let mut ordered: Vec<(String, i32)> = weights.into_iter().filter(|(k, _)| !unf_names.contains(k)).collect();
     ordered.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
     ordered.truncate(60);
+    let artists: Vec<(String, String)> = ordered
+        .into_iter()
+        .filter_map(|(key, _)| names.get(&key).cloned().map(|name| (key, name)))
+        .collect();
     let today = chrono::Local::now().date_naive();
     let cutoff = today - chrono::Duration::days(30);
     let mut releases: Vec<RadarRelease> = Vec::new();
     let mut per_artist: HashMap<String, usize> = HashMap::new();
 
-    for (key, _) in ordered {
-        let Some(name) = names.get(&key).cloned() else { continue; };
-        // Search artist id on Deezer.
-        let search_url = format!("https://api.deezer.com/search/artist?q={}&limit=5", urlencode_query(&name));
-        let search_json: serde_json::Value = match client.get(&search_url).send().and_then(|r| r.json()).ok() { Some(v) => v, None => { let _ = std::thread::sleep(Duration::from_millis(120)); continue; } };
-        let mut artist_id: Option<String> = None;
-        if let Some(data) = search_json.get("data").and_then(|v| v.as_array()) {
-            for hit in data {
-                let hit_name = hit.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                if radar_fold_name(hit_name) == key {
-                    artist_id = hit.get("id").and_then(|v| v.as_i64()).map(|v| v.to_string());
-                    break;
-                }
+    if !artists.is_empty() {
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(2, RADAR_MAX_WORKERS)
+            .min(artists.len());
+        let limiter = RadarRateLimiter::new(RADAR_REQUEST_INTERVAL);
+        let next_idx = AtomicUsize::new(0);
+        let (result_tx, result_rx) = mpsc::channel::<(usize, Option<(String, Vec<RadarRelease>)>)>();
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                let client = client.clone();
+                let limiter = limiter.clone();
+                let result_tx = result_tx.clone();
+                let artists_ref = &artists;
+                let next_idx = &next_idx;
+                let hidden_ref = hidden;
+                let unf_ids_ref = &unf_ids;
+                scope.spawn(move || {
+                    loop {
+                        let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                        let Some((key, name)) = artists_ref.get(idx) else { break; };
+                        let fetched = fetch_radar_artist(
+                            &client,
+                            &limiter,
+                            key,
+                            name,
+                            hidden_ref,
+                            unf_ids_ref,
+                            cutoff,
+                            today,
+                        );
+                        if result_tx.send((idx, fetched)).is_err() { break; }
+                    }
+                });
+            }
+        });
+        drop(result_tx);
+        let mut fetched: Vec<Option<(String, Vec<RadarRelease>)>> =
+            (0..artists.len()).map(|_| None).collect();
+        for (idx, res) in result_rx {
+            if let Some(slot) = fetched.get_mut(idx) {
+                *slot = res;
             }
         }
-        let Some(aid) = artist_id else { let _ = std::thread::sleep(Duration::from_millis(120)); continue; };
-        if unf_ids.contains(&aid) { let _ = std::thread::sleep(Duration::from_millis(120)); continue; }
-        let albums_url = format!("https://api.deezer.com/artist/{}/albums?limit=300", aid);
-        let albums_json: serde_json::Value = match client.get(&albums_url).send().and_then(|r| r.json()).ok() { Some(v) => v, None => { let _ = std::thread::sleep(Duration::from_millis(120)); continue; } };
-        let mut found: Vec<(String, RadarRelease)> = Vec::new();
-        if let Some(data) = albums_json.get("data").and_then(|v| v.as_array()) {
-            for al in data {
-                let rel = al.get("release_date").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                if rel.len() < 10 { continue; }
-                let Ok(date) = chrono::NaiveDate::parse_from_str(&rel[..10], "%Y-%m-%d") else { continue; };
-                if date < cutoff || date > today + chrono::Duration::days(1) { continue; }
-                let id = al.get("id").and_then(|v| v.as_i64()).map(|v| v.to_string()).unwrap_or_default();
-                if id.is_empty() || hidden.contains(&id) { continue; }
-                let title = al.get("title").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
-                let kind = match al.get("record_type").and_then(|v| v.as_str()).unwrap_or("album").to_lowercase().as_str() {
-                    "single" => "single", "ep" => "ep", "compile" => "compile", _ => "album",
-                }.to_string();
-                let cover = al.get("cover_medium").or_else(|| al.get("cover_big")).and_then(|v| v.as_str()).unwrap_or("").to_string();
-                let link = al.get("link").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                found.push((rel.clone(), RadarRelease {
-                    id, title, artist_name: name.clone(), artist_id: aid.clone(), released: rel, kind, cover, link, in_library: false, lacking: 0,
-                }));
+        // Apply per-artist caps in the original deterministic artist order.
+        for (aid, found) in fetched.into_iter().flatten() {
+            let used = *per_artist.get(&aid).unwrap_or(&0);
+            if used >= 3 { continue; }
+            let cap = 3 - used;
+            for rel in found.into_iter().take(cap) {
+                *per_artist.entry(aid.clone()).or_insert(0) += 1;
+                releases.push(rel);
             }
         }
-        found.sort_by(|a, b| b.0.cmp(&a.0));
-        let cap = if *per_artist.get(&aid).unwrap_or(&0) >= 3 { 0 } else { 3 - *per_artist.get(&aid).unwrap_or(&0) };
-        for (_, rel) in found.into_iter().take(cap) {
-            *per_artist.entry(aid.clone()).or_insert(0) += 1;
-            releases.push(rel);
-        }
-        let _ = std::thread::sleep(Duration::from_millis(120));
     }
     releases.sort_by(|a, b| b.released.cmp(&a.released).then(a.artist_name.to_lowercase().cmp(&b.artist_name.to_lowercase())).then(a.title.cmp(&b.title)));
     // Match known album titles in the local library.
@@ -309,37 +496,10 @@ fn urlencode_query(s: &str) -> String {
 
 impl App {
     pub fn new(paths: Paths, cfg: Config) -> Self {
-        paths.ensure();
-        let secrets = load_secrets(&paths);
         let (tx, rx) = mpsc::channel();
         let images = ImageCache::new(paths.clone());
         let mut audio = AudioEngine::new();
         audio.set_volume(cfg.volume as f32);
-        let history_records = load_play_history(&paths.data_dir.join("play-history.json"));
-        let mut download_raw: HashMap<String, serde_json::Value> = HashMap::new();
-        let mut downloads: Vec<DownloadJob> = Vec::new();
-        for job in read_downloads_file(&paths) {
-            let id = job.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
-            let song_id0 = job.get("song_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
-            let id = if id.is_empty() { song_id0.clone() } else { id };
-            if id.is_empty() { continue; }
-            let mut status = go_status_to_ui(job.get("status").and_then(|v| v.as_str()).unwrap_or("waiting"));
-            if status == "downloading" { status = "waiting".into(); }
-            let progress = job.get("progress").and_then(|v| v.as_f64()).unwrap_or(0.0);
-            let dj = DownloadJob {
-                id: id.clone(),
-                song_id: if song_id0.is_empty() { id.clone() } else { song_id0 },
-                title: job.get("title").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                artist: job.get("artist").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                album: job.get("album").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                cover_art: job.get("cover_art").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                status,
-                progress,
-                error: job.get("error").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-            };
-            downloads.push(dj);
-            download_raw.insert(id, job);
-        }
         let narrow = cfg.window_width < 1000;
         let mut ui = UiState::new(!narrow);
         {
@@ -349,7 +509,7 @@ impl App {
             ui.wrapped_ref_month = now.month();
         }
         let mut app = Self {
-            paths: paths.clone(), cfg, secrets, client: None, connected: false, connecting: false, connect_error: String::new(), note: String::new(),
+            paths: paths.clone(), cfg, secrets: HashMap::new(), client: None, connected: false, connecting: false, connect_error: String::new(), note: String::new(),
             route: Route::Home, section_route: "home".into(), history: vec![Route::Home], history_idx: 0,
             detail: DetailState::default(), home: HomeState::default(), home_seq: 0,
             library_albums: vec![], library_artists: vec![], library_songs: vec![], library_rev: 0, ratings_rev: 0, sorted_library_cache: None, song_view_cache: HashMap::new(), starred: Starred2::default(),
@@ -358,8 +518,8 @@ impl App {
             search: SearchState::default(), search_seq: 0,
             fav_overrides: HashMap::new(), album_fav_overrides: HashMap::new(), artist_fav_overrides: HashMap::new(), ratings: HashMap::new(),
             queue: vec![], queue_pos: 0, shuffle: false, repeat: "off".into(), current_song: None, playing: false, track_loaded: false,
-            position_ms: 0, duration_ms: 0, pitch_semitones: 0, lyrics: LyricsState::default(), lyrics_loading_seq: 0, downloads, download_raw, download_cancel: HashMap::new(), mixes: vec![], mixes_ready: false, mixes_nonce: 0,
-            wrapped: WrappedState::default(), radar_releases: vec![], radar_loaded: false, radar_loading: false, radar_error: String::new(), radar_in_library: HashSet::new(), radar_hidden: HashSet::new(), radar_unfollowed: Vec::new(), lyrics_server_testing: false, lyrics_server_check_ok: false, lyrics_server_check_error: String::new(), radar_track_lists: HashMap::new(), radar_track_loading: HashSet::new(), radar_track_errors: HashMap::new(), history_records, play_history_path: paths.data_dir.join("play-history.json"),
+            position_ms: 0, duration_ms: 0, pitch_semitones: 0, lyrics: LyricsState::default(), lyrics_loading_seq: 0, downloads: vec![], download_raw: HashMap::new(), download_cancel: HashMap::new(), mixes: vec![], mixes_ready: false, mixes_nonce: 0,
+            wrapped: WrappedState::default(), radar_releases: vec![], radar_loaded: false, radar_loading: false, radar_auto_requested: false, radar_error: String::new(), radar_in_library: HashSet::new(), radar_hidden: HashSet::new(), radar_unfollowed: Vec::new(), lyrics_server_testing: false, lyrics_server_check_ok: false, lyrics_server_check_error: String::new(), radar_track_lists: HashMap::new(), radar_track_loading: HashSet::new(), radar_track_errors: HashMap::new(), radar_store_seq: 0, startup_loaded: false, history_records: vec![], play_history_path: paths.data_dir.join("play-history.json"),
             images, audio, ui, tx, rx, connect_started: false, initial_connect_done: false, startup_time: Instant::now(), last_save: Instant::now(), config_dirty: false,
             cover_ready_seq: 0, pending_cover_size: CoverSize::Large, is_light: false, theme_synced: false,
             update_release: None, update_downloading: false, update_progress: 0, update_error: String::new(), update_quit_requested: false, tick_last: Instant::now(),
@@ -387,9 +547,43 @@ impl App {
         let eq0 = eq_gains_for(&app.cfg.eq_preset, &app.cfg.eq_custom_bands);
         app.audio.set_eq(eq0);
         app.last_eq = eq0;
-        app.recompute_wrapped();
-        app.load_radar_store();
-        app.mpris = crate::mpris::MprisServer::start();
+
+        // Local state (secrets, listening history, downloads, radar, Wrapped)
+        // is read and parsed on a worker so the first splash frames are never
+        // blocked by disk I/O or aggregation work.
+        let history_path = app.play_history_path.clone();
+        let radar_path = app.radar_store_path();
+        let wrapped_kind = app.ui.wrapped_kind.clone();
+        let wrapped_year = app.ui.wrapped_ref_year;
+        let wrapped_month = app.ui.wrapped_ref_month;
+        let startup_paths = app.paths.clone();
+        let startup_tx = app.tx.clone();
+        let _ = std::thread::Builder::new()
+            .name("aurora-startup".into())
+            .spawn(move || {
+                let secrets = load_secrets(&startup_paths);
+                let history_records = load_play_history(&history_path);
+                let (downloads, download_raw) = load_downloads_state(&startup_paths);
+                let radar = load_radar_store_data(&radar_path);
+                let wrapped = App::compute_wrapped(&history_records, &wrapped_kind, wrapped_year, wrapped_month);
+                let _ = startup_tx.send(BackendMsg::StartupData {
+                    secrets,
+                    history_records,
+                    downloads,
+                    download_raw,
+                    wrapped,
+                    radar,
+                });
+            });
+        // Registering with the session D-Bus can block when the bus is slow;
+        // do it off the UI thread and adopt the server once it is ready.
+        let mpris_tx = app.tx.clone();
+        let _ = std::thread::Builder::new()
+            .name("aurora-mpris".into())
+            .spawn(move || {
+                let server = crate::mpris::MprisServer::start();
+                let _ = mpris_tx.send(BackendMsg::MprisStarted(server));
+            });
         if crate::updater::supported() {
             let tx = app.tx.clone();
             std::thread::spawn(move || {
@@ -595,12 +789,6 @@ impl App {
             .join(format!("library-{:x}.json", hash))
     }
 
-    fn load_library_cache(&self, server: &Server) -> Option<LibraryCache> {
-        let path = self.library_cache_path(server);
-        let bytes = std::fs::read(path).ok()?;
-        serde_json::from_slice::<LibraryCache>(&bytes).ok()
-    }
-
     fn save_library_cache(&self) {
         let Some(server) = self.current_server() else { return; };
         let cache = LibraryCache {
@@ -608,14 +796,18 @@ impl App {
             albums: self.library_albums.clone(),
         };
         let path = self.library_cache_path(&server);
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let Ok(bytes) = serde_json::to_vec(&cache) else { return; };
-        let tmp = path.with_extension("json.tmp");
-        if std::fs::write(&tmp, &bytes).is_ok() {
-            let _ = std::fs::rename(&tmp, &path);
-        }
+        let _ = std::thread::Builder::new()
+            .name("aurora-library-cache".into())
+            .spawn(move || {
+                if let Some(parent) = path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let Ok(bytes) = serde_json::to_vec(&cache) else { return; };
+                let tmp = path.with_extension("json.tmp");
+                if std::fs::write(&tmp, &bytes).is_ok() {
+                    let _ = std::fs::rename(&tmp, &path);
+                }
+            });
     }
 
     pub fn start_prefetch(&mut self) {
@@ -627,38 +819,42 @@ impl App {
         self.albums_loaded = false; self.songs_loaded = false; self.artists_loaded = false; self.favorites_loaded = false;
         self.library_albums.clear(); self.library_artists.clear(); self.library_songs.clear(); self.starred = Starred2::default();
         self.mixes_ready = false; self.mixes.clear();
-
-        // Reuse the persisted library snapshot across restarts: the cached
-        // songs/albums are available immediately and the background sync only
-        // checks recently added albums for genuinely new tracks.
-        let mut incremental = false;
-        let mut known_album_counts: HashMap<String, i32> = HashMap::new();
-        let mut known_song_ids: HashSet<String> = HashSet::new();
-        if let Some(cache) = self.load_library_cache(&server) {
-            if !cache.songs.is_empty() {
-                incremental = true;
-                known_album_counts = cache
-                    .albums
-                    .iter()
-                    .filter(|a| !a.id.is_empty())
-                    .map(|a| (a.id.clone(), a.song_count))
-                    .collect();
-                known_song_ids = cache
-                    .songs
-                    .iter()
-                    .filter(|s| !s.id.is_empty())
-                    .map(|s| s.id.clone())
-                    .collect();
-                self.library_songs = cache.songs;
-                self.library_albums = cache.albums;
-                self.songs_loaded = true;
-                self.albums_loaded = !self.library_albums.is_empty();
-            }
-        }
         self.library_rev = self.library_rev.wrapping_add(1);
 
+        let cache_path = self.library_cache_path(&server);
         let tx = self.tx.clone();
         std::thread::spawn(move || {
+            // Reuse the persisted library snapshot across restarts: the cached
+            // songs/albums are read and parsed off the UI thread, then sent to
+            // the UI immediately while the background sync only checks newly
+            // added albums for genuinely new tracks.
+            let mut incremental = false;
+            let mut known_album_counts: HashMap<String, i32> = HashMap::new();
+            let mut known_song_ids: HashSet<String> = HashSet::new();
+            if let Ok(bytes) = std::fs::read(&cache_path) {
+                if let Ok(cache) = serde_json::from_slice::<LibraryCache>(&bytes) {
+                    if !cache.songs.is_empty() {
+                        incremental = true;
+                        known_album_counts = cache
+                            .albums
+                            .iter()
+                            .filter(|a| !a.id.is_empty())
+                            .map(|a| (a.id.clone(), a.song_count))
+                            .collect();
+                        known_song_ids = cache
+                            .songs
+                            .iter()
+                            .filter(|s| !s.id.is_empty())
+                            .map(|s| s.id.clone())
+                            .collect();
+                        let _ = tx.send(BackendMsg::LibraryCacheLoaded {
+                            seq,
+                            songs: cache.songs,
+                            albums: cache.albums,
+                        });
+                    }
+                }
+            }
             if let Ok(starred) = client.get_starred2() { let _ = tx.send(BackendMsg::StarredLoaded(starred)); } else { let _ = tx.send(BackendMsg::StarredLoaded(Starred2::default())); }
             if let Ok(artists) = client.get_artists() { let _ = tx.send(BackendMsg::ArtistsLoaded(artists)); }
             if let Ok(playlists) = client.get_playlists() { let _ = tx.send(BackendMsg::PlaylistsLoaded(Ok(playlists))); }
@@ -740,7 +936,6 @@ impl App {
                     complete: albums_complete && songs_complete,
                 });
             }
-            let _ = seq;
         });
     }
 
@@ -821,6 +1016,7 @@ impl App {
         self.ui.page_route = self.route.clone();
         match &self.route {
             Route::Home => { if !self.home.loaded || self.home.error.len() > 0 { self.load_home(); } }
+            Route::Radar => { self.maybe_auto_refresh_radar(); }
             Route::Wrapped => { self.recompute_wrapped(); }
             Route::Settings => { /* persisted values already in cfg */ }
             _ => {}
@@ -837,6 +1033,7 @@ impl App {
         self.ui.page_route = self.route.clone();
         match &self.route {
             Route::Home => { if !self.home.loaded || !self.home.error.is_empty() { self.load_home(); } }
+            Route::Radar => { self.maybe_auto_refresh_radar(); }
             Route::Wrapped => { self.recompute_wrapped(); }
             Route::Detail(kind, id) => {
                 let kind = kind.clone();
@@ -1817,11 +2014,22 @@ impl App {
     }
 
     pub fn recompute_wrapped(&mut self) {
+        self.wrapped = Self::compute_wrapped(
+            &self.history_records,
+            &self.ui.wrapped_kind,
+            self.ui.wrapped_ref_year,
+            self.ui.wrapped_ref_month,
+        );
+    }
+
+    /// Pure Wrapped aggregation over the listening history. Kept free of UI
+    /// state so startup can compute it on a worker thread.
+    pub fn compute_wrapped(records: &[PlayRecord], wrapped_kind: &str, ref_year: i32, ref_month: u32) -> WrappedState {
         use chrono::{Datelike, TimeZone};
         let now = chrono::Local::now();
-        let year = if self.ui.wrapped_ref_year == 0 { now.year() } else { self.ui.wrapped_ref_year };
-        let month = if self.ui.wrapped_ref_month == 0 { now.month() as i32 } else { self.ui.wrapped_ref_month as i32 };
-        let monthly = self.ui.wrapped_kind == "month";
+        let year = if ref_year == 0 { now.year() } else { ref_year };
+        let month = if ref_month == 0 { now.month() } else { ref_month } as i32;
+        let monthly = wrapped_kind == "month";
 
         #[derive(Default, Clone)]
         struct Agg { id: String, name: String, artist: String, artist_id: String, cover: String, plays: i32, seconds: i32 }
@@ -1832,7 +2040,7 @@ impl App {
         let mut total_plays = 0i32;
         let mut total_secs = 0i64;
 
-        for rec in &self.history_records {
+        for rec in records {
             let dt = chrono::Local.timestamp_opt(rec.played_at as i64, 0).single();
             let in_period = match dt {
                 Some(dt) => dt.year() == year && (!monthly || dt.month() as i32 == month),
@@ -1928,15 +2136,15 @@ impl App {
         let favorite_artist = top_artists_detail.first().map(|x| x.name.clone()).unwrap_or_default();
         let personality = personality_for_genre(&favorite_genre);
 
-        self.wrapped = WrappedState {
-            kind: self.ui.wrapped_kind.clone(), year, month,
+        WrappedState {
+            kind: wrapped_kind.to_string(), year, month,
             total_plays, total_minutes: (total_secs / 60) as i32, total_duration_seconds: total_secs as i32,
             has_data: total_plays > 0,
             unique_songs, unique_artists, unique_albums, unique_genres,
             favorite_genre, favorite_artist, personality,
             top_songs, top_artists, top_albums, top_genres,
             top_songs_detail, top_artists_detail, top_albums_detail, top_genres_detail,
-        };
+        }
     }
 
     pub fn regenerate_mixes(&mut self) {
@@ -1963,13 +2171,7 @@ impl App {
     }
 
     fn radar_store_path(&self) -> PathBuf {
-        let server_id = self.current_server().map(|s| {
-            let id = s.id.trim();
-            if id.is_empty() { "default".to_string() } else { id.to_string() }
-        }).unwrap_or_else(|| "default".into());
-        let mut h: u32 = 2166136261;
-        for b in server_id.as_bytes() { h ^= *b as u32; h = h.wrapping_mul(16777619); }
-        self.paths.data_dir.join(format!("radar-{:08x}.json", h))
+        radar_store_path_for(&self.paths, &self.cfg)
     }
 
     fn radar_save_store(&self, releases: &[RadarRelease], in_library: &HashSet<String>, fetched_at: &str) {
@@ -2022,56 +2224,32 @@ impl App {
         }
     }
 
+    fn apply_radar_store(&mut self, data: RadarStoreData) {
+        self.radar_releases = data.releases;
+        self.radar_in_library = data.in_library;
+        self.radar_hidden = data.hidden;
+        self.radar_unfollowed = data.unfollowed;
+        self.radar_loaded = data.loaded;
+        self.radar_loading = false;
+        self.radar_error.clear();
+        self.radar_track_lists.clear(); self.radar_track_loading.clear(); self.radar_track_errors.clear();
+    }
+
     pub fn load_radar_store(&mut self) {
-        let path = self.radar_store_path();
         self.radar_releases.clear(); self.radar_in_library.clear(); self.radar_error.clear();
         self.radar_hidden.clear(); self.radar_unfollowed.clear();
-        self.radar_loaded = false; self.radar_loading = false;
+        self.radar_loaded = false; self.radar_loading = false; self.radar_auto_requested = false;
         self.radar_track_lists.clear(); self.radar_track_loading.clear(); self.radar_track_errors.clear();
-        let Ok(raw) = std::fs::read(&path) else { return; };
-        let Ok(value) = serde_json::from_slice::<serde_json::Value>(&raw) else { return; };
-        if let Some(arr) = value.get("hidden").and_then(|v| v.as_array()) {
-            for id in arr { if let Some(s) = id.as_str() { self.radar_hidden.insert(s.to_string()); } }
-        }
-        if let Some(arr) = value.get("unfollowed").and_then(|v| v.as_array()) {
-            for a in arr {
-                let id = a.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                let name = a.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                if !id.is_empty() || !name.is_empty() { self.radar_unfollowed.push(ArtistRef { id, name }); }
-            }
-        }
-        if let Some(obj) = value.get("in_library").and_then(|v| v.as_object()) {
-            for (k, v) in obj {
-                if v.as_array().map(|a| !a.is_empty()).unwrap_or(false) || v.as_array().is_some() { self.radar_in_library.insert(k.clone()); }
-            }
-        }
-        let mut lacking_map: HashMap<String, i32> = HashMap::new();
-        if let Some(obj) = value.get("lacking").and_then(|v| v.as_object()) {
-            for (k, v) in obj {
-                let n = v.as_i64().unwrap_or(0) as i32;
-                if n > 0 { lacking_map.insert(k.clone(), n); }
-            }
-        }
-        if let Some(arr) = value.get("releases").and_then(|v| v.as_array()) {
-            for item in arr {
-                let id = item.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                let title = item.get("title").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                let artist_name = item.pointer("/artist/name").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                let artist_id = item.pointer("/artist/id").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                let released = item.get("released").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                let kind = item.get("type").and_then(|v| v.as_str()).unwrap_or("album").to_string();
-                let cover = item.get("cover").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                let link = item.get("link").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                if id.is_empty() { continue; }
-                if self.radar_hidden.contains(&id) { continue; }
-                let key = artist_name.trim().to_lowercase();
-                if self.radar_unfollowed.iter().any(|a| (!a.id.is_empty() && a.id == artist_id) || (!a.name.is_empty() && a.name.trim().to_lowercase() == key)) { continue; }
-                let in_library = self.radar_in_library.contains(&id);
-                let lacking = lacking_map.get(&id).copied().unwrap_or(0);
-                self.radar_releases.push(RadarRelease { id, title, artist_name, artist_id, released, kind, cover, link, in_library, lacking });
-            }
-        }
-        self.radar_loaded = true;
+        self.radar_store_seq += 1;
+        let seq = self.radar_store_seq;
+        let path = self.radar_store_path();
+        let tx = self.tx.clone();
+        let _ = std::thread::Builder::new()
+            .name("aurora-radar-store".into())
+            .spawn(move || {
+                let data = load_radar_store_data(&path);
+                let _ = tx.send(BackendMsg::RadarStoreLoaded { seq, data });
+            });
     }
 
     pub fn radar_hide_release(&mut self, id: &str) {
@@ -2093,9 +2271,21 @@ impl App {
         self.radar_save_overrides();
     }
 
+    pub fn maybe_auto_refresh_radar(&mut self) {
+        if !self.connected || !self.cfg.radar_enabled || self.radar_loading || self.radar_auto_requested {
+            return;
+        }
+        if self.radar_loaded && !self.radar_releases.is_empty() {
+            return;
+        }
+        self.radar_auto_requested = true;
+        self.refresh_radar();
+    }
+
     pub fn refresh_radar(&mut self) {
         if !self.cfg.radar_enabled { self.note = "Radar is disabled.".into(); return; }
         if self.radar_loading { return; }
+        self.radar_auto_requested = true;
         self.radar_loading = true;
         self.radar_error.clear();
         let tx = self.tx.clone();
@@ -2149,6 +2339,28 @@ impl App {
         let had_msgs = !msgs.is_empty();
         for msg in msgs {
             match msg {
+                BackendMsg::StartupData { secrets, history_records, downloads, download_raw, wrapped, radar } => {
+                    self.secrets = secrets;
+                    self.history_records = history_records;
+                    self.downloads = downloads;
+                    self.download_raw = download_raw;
+                    self.wrapped = wrapped;
+                    self.apply_radar_store(radar);
+                    self.startup_loaded = true;
+                }
+                BackendMsg::MprisStarted(server) => { self.mpris = server; }
+                BackendMsg::RadarStoreLoaded { seq, data } => {
+                    if seq == self.radar_store_seq { self.apply_radar_store(data); }
+                }
+                BackendMsg::LibraryCacheLoaded { seq, songs, albums } => {
+                    if seq == self.prefetch_seq {
+                        self.library_songs = songs;
+                        self.library_albums = albums;
+                        self.songs_loaded = !self.library_songs.is_empty();
+                        self.albums_loaded = !self.library_albums.is_empty();
+                        self.library_rev = self.library_rev.wrapping_add(1);
+                    }
+                }
                 BackendMsg::PingDone { server_id, result } => {
                     if self.cfg.current_server == server_id || self.cfg.current_server.is_empty() {
                         match result {
@@ -2157,6 +2369,7 @@ impl App {
                                 self.load_radar_store();
                                 self.resume_waiting_downloads();
                                 self.load_home(); self.load_playlists(); self.start_prefetch();
+                                self.maybe_auto_refresh_radar();
                             }
                             Err(e) => { self.connected = false; self.connecting = false; self.connect_error = e.clone(); self.note = e; }
                         }
@@ -2579,22 +2792,57 @@ impl App {
         if self.config_dirty && self.last_save.elapsed() > Duration::from_millis(250) {
             self.flush_config();
         }
-        // auto-connect once
-        if !self.initial_connect_done {
+        // auto-connect once, but wait for the background startup loader so
+        // secrets are available before the first ping.
+        if !self.initial_connect_done && self.startup_loaded {
             self.initial_connect_done = true;
             if let Some(server) = self.current_server() {
                 if !server.url.trim().is_empty() { self.start_connect(server); }
             }
         }
-        // Esc closes popups/now playing
+        // Esc closes popups/now playing, or returns to Home when nothing else
+        // wants the key. Ignore it for navigation while a text field is being
+        // edited, while overlays/modals handle it, or in fullscreen mode.
         let esc = ctx.input(|i| i.key_pressed(egui::Key::Escape));
         if esc {
             if self.ui.menu.is_some() { self.ui.menu = None; }
             else if self.ui.now_playing_open { self.ui.now_playing_open = false; }
+            else {
+                let fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+                let suggestions_open = !self.ui.suggestions.is_empty() && !self.ui.suggest_hidden;
+                if !fullscreen
+                    && !ctx.wants_keyboard_input()
+                    && !suggestions_open
+                    && !self.ui.tuner_open
+                    && !self.ui.update_modal_open
+                    && self.route != Route::Home
+                {
+                    self.select_route(Route::Home);
+                }
+            }
         }
         let space = ctx.input(|i| i.key_pressed(egui::Key::Space)) && !ctx.wants_keyboard_input();
         if space { self.toggle_play(); }
         if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Comma)) { self.open_settings(); }
+
+        // Mouse back/forward side buttons navigate app history like the
+        // sidebar arrows. egui-winit maps winit's Back/Forward buttons to
+        // PointerButton::Extra1/Extra2. Use the per-frame press edge so a held
+        // button only triggers once, and leave text fields/menus untouched.
+        if !ctx.wants_keyboard_input() && self.ui.menu.is_none() && !ctx.is_popup_open() {
+            let (back, forward) = ctx.input(|i| {
+                (
+                    i.pointer.button_pressed(egui::PointerButton::Extra1),
+                    i.pointer.button_pressed(egui::PointerButton::Extra2),
+                )
+            });
+            if back && self.can_go_back() {
+                self.go_history(-1);
+            }
+            if forward && self.can_go_forward() {
+                self.go_history(1);
+            }
+        }
     }
 
     fn detail_cover_id(&self) -> String {
@@ -2667,7 +2915,8 @@ impl App {
         let splash_now = Instant::now();
         let splash_reduced = crate::splash::motion_reduced(&self.cfg.motion);
         let has_server = self.current_server().is_some_and(|s| !s.url.trim().is_empty());
-        self.splash.update(splash_now, self.connecting, self.connected, has_server, splash_reduced);
+        let splash_connecting = self.connecting || (has_server && !self.startup_loaded);
+        self.splash.update(splash_now, splash_connecting, self.connected, has_server, splash_reduced);
         let splash_alpha = self.splash.opacity(splash_now, splash_reduced);
         if self.splash.opaque() || (splash_alpha >= 0.999 && !self.splash.is_done()) {
             self.splash.draw(ui, splash_now, splash_reduced, splash_alpha);

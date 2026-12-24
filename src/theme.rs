@@ -434,6 +434,7 @@ fn glow_frame_image(phase: f64, hue: f64) -> egui::ColorImage {
         glow_tone(3.5, 0.5, phase, hue),
     ];
     let zero = [0.0f64; 4];
+    let dst_lin = srgb_to_linear(0x12 as f64 / 255.0);
     let mut pixels = Vec::with_capacity(W * H);
     for y in 0..H {
         let ny = y as f64 / (H - 1) as f64;
@@ -448,7 +449,6 @@ fn glow_frame_image(phase: f64, hue: f64) -> egui::ColorImage {
             } else {
                 mix4(m_row, zero, (ny - 0.5) * 2.0)
             };
-            let dst_lin = srgb_to_linear(0x12 as f64 / 255.0);
             let a = c[3].clamp(0.0, 1.0);
             let conv = |v: f64| -> u8 {
                 let lin = srgb_to_linear(v.clamp(0.0, 1.0)) * a + dst_lin * (1.0 - a);
@@ -464,18 +464,26 @@ fn draw_glow(ui: &mut egui::Ui, rect: Rect) {
     let glow_h = 420.0_f32.min(rect.height());
     if glow_h <= 0.0 { return; }
     let t = ui.input(|i| i.time) as f64;
-    let phase = (t / 18.0) * std::f64::consts::TAU;
-    let hue = day_hue();
-    let image = glow_frame_image(phase, hue);
+    // The aurora drifts very slowly; regenerate the baked mesh at ~8 fps and
+    // reuse the cached texture for the intervening frames.
+    let step = (t / 0.12).floor() as i64;
     let id = egui::Id::new("aura_glow_texture");
-    let existing = ui.ctx().data(|d| d.get_temp::<egui::TextureHandle>(id));
-    let tex = if let Some(mut h) = existing {
-        h.set(image, egui::TextureOptions::LINEAR);
-        h
-    } else {
-        let h = ui.ctx().load_texture("aura_glow_texture", image, egui::TextureOptions::LINEAR);
-        ui.ctx().data_mut(|d| d.insert_temp(id, h.clone()));
-        h
+    let cached = ui.ctx().data(|d| d.get_temp::<(i64, egui::TextureHandle)>(id));
+    let tex = match cached {
+        Some((cached_step, handle)) if cached_step == step => handle,
+        other => {
+            let phase = ((step as f64 * 0.12) / 18.0) * std::f64::consts::TAU;
+            let hue = day_hue();
+            let image = glow_frame_image(phase, hue);
+            let handle = if let Some((_, mut h)) = other {
+                h.set(image, egui::TextureOptions::LINEAR);
+                h
+            } else {
+                ui.ctx().load_texture("aura_glow_texture", image, egui::TextureOptions::LINEAR)
+            };
+            ui.ctx().data_mut(|d| d.insert_temp(id, (step, handle.clone())));
+            handle
+        }
     };
     let clip = Rect::from_min_size(rect.min, Vec2::new(rect.width(), glow_h));
     let painter = ui.painter().with_clip_rect(clip);

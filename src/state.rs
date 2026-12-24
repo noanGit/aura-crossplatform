@@ -274,8 +274,27 @@ impl UiState {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
+pub struct RadarStoreData {
+    pub releases: Vec<RadarRelease>,
+    pub in_library: HashSet<String>,
+    pub hidden: HashSet<String>,
+    pub unfollowed: Vec<ArtistRef>,
+    pub loaded: bool,
+}
+
 pub enum BackendMsg {
+    StartupData {
+        secrets: HashMap<String, Secret>,
+        history_records: Vec<PlayRecord>,
+        downloads: Vec<DownloadJob>,
+        download_raw: HashMap<String, serde_json::Value>,
+        wrapped: WrappedState,
+        radar: RadarStoreData,
+    },
+    MprisStarted(Option<crate::mpris::MprisServer>),
+    RadarStoreLoaded { seq: u64, data: RadarStoreData },
+    LibraryCacheLoaded { seq: u64, songs: Vec<Song>, albums: Vec<Album> },
     HomeLoaded { seq: u64, newest: Vec<Album>, recent: Vec<Album>, frequent: Vec<Album>, random: Vec<Album>, error: Option<String> },
     StarredLoaded(Starred2),
     ArtistsLoaded(Vec<Artist>),
@@ -376,6 +395,7 @@ pub struct App {
     pub radar_releases: Vec<RadarRelease>,
     pub radar_loaded: bool,
     pub radar_loading: bool,
+    pub radar_auto_requested: bool,
     pub radar_error: String,
     pub radar_in_library: HashSet<String>,
     pub radar_hidden: HashSet<String>,
@@ -386,6 +406,8 @@ pub struct App {
     pub radar_track_lists: HashMap<String, Vec<RadarTrack>>,
     pub radar_track_loading: HashSet<String>,
     pub radar_track_errors: HashMap<String, String>,
+    pub radar_store_seq: u64,
+    pub startup_loaded: bool,
     pub history_records: Vec<PlayRecord>,
     pub play_history_path: PathBuf,
     pub images: ImageCache,

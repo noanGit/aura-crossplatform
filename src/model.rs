@@ -106,8 +106,8 @@ pub struct Config {
     #[serde(default = "dark")] pub appearance: String,
     #[serde(default = "standard")] pub motion: String,
     #[serde(default)] pub language: String,
-    #[serde(default = "high")] pub stream_quality: String,
-    #[serde(default = "bitrate")] pub max_bitrate: i32,
+    #[serde(default = "lossless")] pub stream_quality: String,
+    #[serde(default = "lossless_bitrate")] pub max_bitrate: i32,
     #[serde(default)] pub shuffle: bool,
     #[serde(default = "off")] pub repeat: String,
     #[serde(default = "fade")] pub fade_ms: i32,
@@ -150,13 +150,15 @@ pub struct Config {
     #[serde(default = "win_h")] pub window_height: i32,
     #[serde(default = "windowed")] pub window_mode: String,
     #[serde(default = "zoom_one")] pub zoom_factor: f32,
-    #[serde(default = "yes")] pub mac_titlebar: bool,
+    #[serde(default)] pub mac_titlebar: bool,
 }
 fn one() -> f64 { 1.0 }
 fn default_accent() -> String { "#FF2E54".into() }
 fn dark() -> String { "dark".into() }
 fn standard() -> String { "standard".into() }
 fn high() -> String { "high".into() }
+fn lossless() -> String { "lossless".into() }
+fn lossless_bitrate() -> i32 { 0 }
 
 /// Normalize a streaming quality label and return its bitrate (0 = lossless).
 pub fn normalize_stream_quality(quality: &str) -> (&'static str, i32) {
@@ -165,7 +167,7 @@ pub fn normalize_stream_quality(quality: &str) -> (&'static str, i32) {
         "medium" => ("medium", 192),
         "lossless" => ("lossless", 0),
         "high" => ("high", 320),
-        _ => ("high", 320),
+        _ => ("lossless", 0),
     }
 }
 
@@ -192,7 +194,6 @@ pub fn download_quality_bitrate(quality: &str) -> i32 {
         _ => 320,
     }
 }
-fn bitrate() -> i32 { 320 }
 fn off() -> String { "off".into() }
 fn fade() -> i32 { 50 }
 fn crossfade_sec() -> i32 { 3 }
@@ -213,7 +214,7 @@ fn zoom_one() -> f32 { 1.0 }
 impl Default for Config {
     fn default() -> Self {
         Self {
-            current_server: String::new(), servers: vec![], volume: 1.0, accent: default_accent(), appearance: dark(), motion: standard(), language: String::new(), stream_quality: high(), max_bitrate: 320, shuffle: false, repeat: off(), fade_ms: 50, crossfade: false, crossfade_sec: 3, last_queue: vec![], last_track: 0, replay_gain: false, scrobble_enabled: true, scrobble_threshold: 0.5, beta_karaoke_lyrics: true, lyrics_offset: 0.0, download_quality: high(), offline_mode: false, cache_enabled: true, cache_max_size_mb: 2048, beta_features_enabled: false, external_service_url: ext_url(), external_service_port: 5030, slskd_username: slskd(), lastfm_username: String::new(), listenbrainz_username: String::new(), wrapped_show_on_home: false, radar_enabled: true, home_title_style: server_style(), home_custom_title: String::new(), show_stats_on_home: true, home_section_order: home_order(), selected_music_folder_ids: vec![], cover_size: large(), mix_preferences: MixPreferences::default(), lyrics_server_enabled: false, lyrics_server_address: String::new(), lyrics_server_user: String::new(), discord_enabled: true, discord_client_id: String::new(), eq_preset: eq_default(), eq_custom_bands: eq_bands(), window_width: 1440, window_height: 900, window_mode: windowed(), zoom_factor: 1.0, mac_titlebar: true,
+            current_server: String::new(), servers: vec![], volume: 1.0, accent: default_accent(), appearance: dark(), motion: standard(), language: String::new(), stream_quality: lossless(), max_bitrate: normalize_stream_quality("lossless").1, shuffle: false, repeat: off(), fade_ms: 50, crossfade: false, crossfade_sec: 3, last_queue: vec![], last_track: 0, replay_gain: false, scrobble_enabled: true, scrobble_threshold: 0.5, beta_karaoke_lyrics: true, lyrics_offset: 0.0, download_quality: high(), offline_mode: false, cache_enabled: true, cache_max_size_mb: 2048, beta_features_enabled: false, external_service_url: ext_url(), external_service_port: 5030, slskd_username: slskd(), lastfm_username: String::new(), listenbrainz_username: String::new(), wrapped_show_on_home: false, radar_enabled: true, home_title_style: server_style(), home_custom_title: String::new(), show_stats_on_home: true, home_section_order: home_order(), selected_music_folder_ids: vec![], cover_size: large(), mix_preferences: MixPreferences::default(), lyrics_server_enabled: false, lyrics_server_address: String::new(), lyrics_server_user: String::new(), discord_enabled: true, discord_client_id: String::new(), eq_preset: eq_default(), eq_custom_bands: eq_bands(), window_width: 1440, window_height: 900, window_mode: windowed(), zoom_factor: 1.0, mac_titlebar: false,
         }
     }
 }

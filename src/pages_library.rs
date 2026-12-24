@@ -1020,7 +1020,12 @@ fn page_scroll(
     let left = rect.left() + 34.0;
     let right = (rect.right() - 34.0).max(left + 80.0);
     let w = (right - left - 24.0).max(80.0);
-    let content_rect = Rect::from_min_max(pos2(left, rect.top()), pos2(right, rect.bottom()));
+    // Extend the ScrollArea's outer rect to the viewport edge so egui's
+    // floating scroll bar sits flush right; content width stays `w`.
+    let outer_rect = Rect::from_min_max(
+        pos2(left, rect.top()),
+        pos2(rect.right().max(left), rect.bottom()),
+    );
     let jump = app.ui.scroll_to_top;
     let mut sa = egui::ScrollArea::vertical()
         .id_salt(("library-page", key.to_string()))
@@ -1028,7 +1033,7 @@ fn page_scroll(
     if jump {
         sa = sa.vertical_scroll_offset(0.0);
     }
-    abs_ui_clip_bleed(ui, content_rect, |ui| {
+    abs_ui_clip_bleed(ui, outer_rect, |ui| {
         sa.show(ui, |ui| {
             ui.spacing_mut().item_spacing = Vec2::ZERO;
             let w = w.max(80.0);
@@ -1054,7 +1059,12 @@ fn page_scroll_core(
     let left = rect.left() + 34.0;
     let right = (rect.right() - 34.0).max(left + 80.0);
     let w = (right - left - 24.0).max(80.0);
-    let scroll_rect = Rect::from_min_max(pos2(left, rect.top()), pos2(right, rect.bottom()));
+    // Extend the ScrollArea's outer rect to the viewport edge so egui's
+    // floating scroll bar sits flush right; content width stays `w`.
+    let scroll_rect = Rect::from_min_max(
+        pos2(left, rect.top()),
+        pos2(rect.right().max(left), rect.bottom()),
+    );
     let jump = app.ui.scroll_to_top;
     let mut sa = egui::ScrollArea::vertical()
         .id_salt(("library-page", key.to_string()))
@@ -1089,7 +1099,12 @@ fn paged_scroll(
     let right = (rect.right() - 34.0).max(left + 80.0);
     let w = (right - left - 24.0).max(80.0);
     let content_bottom = (rect.bottom() - 40.0).max(content_top + 1.0);
-    let scroll_rect = Rect::from_min_max(pos2(left, content_top), pos2(right, content_bottom));
+    // Extend the ScrollArea's outer rect to the viewport edge so egui's
+    // floating scroll bar sits flush right; content width stays `w`.
+    let scroll_rect = Rect::from_min_max(
+        pos2(left, content_top),
+        pos2(rect.right().max(left), content_bottom),
+    );
     let jump = app.ui.scroll_to_top;
     let mut sa = egui::ScrollArea::vertical()
         .id_salt(("library-paged", key.to_string()))
@@ -1219,7 +1234,7 @@ fn artist_line(
             break;
         }
         let seg = Rect::from_min_size(pos2(x, rect.top()), vec2(w, rect.height()));
-        if !r.id.is_empty() && !truncated {
+        if !r.id.is_empty() {
             let resp = ui.allocate_rect(seg, Sense::click());
             let hovered = pointer_in(ui, seg) || resp.hovered();
             if hovered {
@@ -1227,7 +1242,7 @@ fn artist_line(
             }
             let ht = theme::animate_hover(ui.ctx(), resp.id, hovered);
             let col = theme::lerp_color(th.text_dim, th.accent, ht);
-            draw_row_text(ui, seg, name, size, col, Align::Min, false, false);
+            draw_row_text(ui, seg, name, size, col, Align::Min, false, truncated);
             if resp.clicked() {
                 clicked = Some(r.clone());
             }
@@ -1311,7 +1326,7 @@ fn meta_line(
         let r = Rect::from_min_size(pos2(origin.x + x, origin.y + y), vec2(w, line_h));
         match seg {
             Seg::Link(a) => {
-                if !a.id.is_empty() && !truncated {
+                if !a.id.is_empty() {
                     let resp = ui.allocate_rect(r, Sense::click());
                     let hovered = pointer_in(ui, r) || resp.hovered();
                     if hovered {
@@ -1319,7 +1334,7 @@ fn meta_line(
                     }
                     let ht = theme::animate_hover(ui.ctx(), resp.id, hovered);
                     let col = theme::lerp_color(th.text_dim, th.accent, ht);
-                    draw_row_text(ui, r, &text, size, col, Align::Min, false, false);
+                    draw_row_text(ui, r, &text, size, col, Align::Min, false, truncated);
                     if resp.clicked() {
                         clicked = Some(a);
                     }
@@ -7785,6 +7800,7 @@ fn radar_release_body(
 }
 
 fn draw_radar(app: &mut App, ui: &mut Ui, rect: Rect, th: &Theme, sc: f32) {
+    app.maybe_auto_refresh_radar();
     let enabled = app.cfg.radar_enabled;
     let releases = app.radar_releases.clone();
     if !enabled {

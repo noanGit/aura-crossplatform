@@ -2,6 +2,7 @@
 //! grain, the Aurora app icon and animated "Aurora / Based on Aura" wordmark.
 //! The animation timing and flow follow the Aura splash design.
 
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::Instant;
 
 use eframe::egui::{
@@ -94,6 +95,17 @@ fn splash_progress(elapsed: f32, delay: f32, dur: f32) -> f32 {
     clamp01((elapsed - delay) / dur)
 }
 
+struct SplashAssets {
+    blobs: Vec<ColorImage>,
+    icon: Option<ColorImage>,
+}
+
+struct GrainFrames {
+    w: usize,
+    h: usize,
+    frames: Vec<ColorImage>,
+}
+
 pub struct SplashState {
     started: bool,
     start: Instant,
@@ -105,17 +117,36 @@ pub struct SplashState {
     saw_connecting: bool,
     blobs: Vec<TextureHandle>,
     icon: Option<TextureHandle>,
-    grain_init: bool,
-    grain_frame: u64,
-    grain_glow: i32,
+    asset_rx: Option<Receiver<SplashAssets>>,
+    grain: Vec<TextureHandle>,
     grain_w: usize,
     grain_h: usize,
-    grain: Option<TextureHandle>,
+    grain_rx: Option<Receiver<GrainFrames>>,
+    grain_failed: bool,
 }
 
 impl Default for SplashState {
     fn default() -> Self {
         let now = Instant::now();
+        // Splash textures (procedural blobs + embedded icon decode) are built
+        // on a worker so the first animated frames never hitch on the UI thread.
+        let (asset_tx, asset_rx) = mpsc::channel::<SplashAssets>();
+        let _ = std::thread::Builder::new()
+            .name("aurora-splash-assets".into())
+            .spawn(move || {
+                let blobs = BLOB_COLORS
+                    .iter()
+                    .map(|&(r, g, b)| make_blob_image(r, g, b))
+                    .collect();
+                let icon = crate::assets::asset_bytes("appicon/aurora_256.png")
+                    .and_then(|bytes| image::load_from_memory(bytes).ok())
+                    .map(|img| {
+                        let rgba = img.to_rgba8();
+                        let (w, h) = rgba.dimensions();
+                        ColorImage::from_rgba_unmultiplied([w as usize, h as usize], rgba.as_raw())
+                    });
+                let _ = asset_tx.send(SplashAssets { blobs, icon });
+            });
         Self {
             started: false,
             start: now,
@@ -127,12 +158,12 @@ impl Default for SplashState {
             saw_connecting: false,
             blobs: Vec::new(),
             icon: None,
-            grain_init: false,
-            grain_frame: 0,
-            grain_glow: 0,
+            asset_rx: Some(asset_rx),
+            grain: Vec::new(),
             grain_w: 0,
             grain_h: 0,
-            grain: None,
+            grain_rx: None,
+            grain_failed: false,
         }
     }
 }
@@ -216,33 +247,28 @@ impl SplashState {
     }
 
     fn ensure_assets(&mut self, ctx: &egui::Context) {
-        if self.blobs.is_empty() {
-            for (i, &(r, g, b)) in BLOB_COLORS.iter().enumerate() {
-                let image = make_blob_image(r, g, b);
-                let handle = ctx.load_texture(
-                    format!("aura_splash_blob_{i}"),
-                    image,
-                    TextureOptions::LINEAR,
-                );
-                self.blobs.push(handle);
-            }
-        }
-        if self.icon.is_none() {
-            if let Some(bytes) = crate::assets::asset_bytes("appicon/aurora_256.png") {
-                if let Ok(img) = image::load_from_memory(bytes) {
-                    let rgba = img.to_rgba8();
-                    let (w, h) = rgba.dimensions();
-                    let image = ColorImage::from_rgba_unmultiplied(
-                        [w as usize, h as usize],
-                        rgba.as_raw(),
+        let Some(rx) = self.asset_rx.as_ref() else { return; };
+        match rx.try_recv() {
+            Ok(assets) => {
+                for (i, image) in assets.blobs.into_iter().enumerate() {
+                    let handle = ctx.load_texture(
+                        format!("aura_splash_blob_{i}"),
+                        image,
+                        TextureOptions::LINEAR,
                     );
+                    self.blobs.push(handle);
+                }
+                if let Some(image) = assets.icon {
                     self.icon = Some(ctx.load_texture(
                         "aura_splash_icon",
                         image,
                         TextureOptions::LINEAR,
                     ));
                 }
+                self.asset_rx = None;
             }
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => { self.asset_rx = None; }
         }
     }
 
@@ -294,7 +320,7 @@ impl SplashState {
                     Color32::from_white_alpha((clamp01(op) * 255.0).round() as u8),
                 );
             }
-            self.draw_grain(&ctx, &painter, screen, elapsed, tim, glow_p, &boxes, alpha);
+            self.draw_grain(&ctx, &painter, screen, elapsed, tim, &boxes, alpha);
         }
 
         // ---- wordmark layout: icon on the left, Aurora / Based on Aura on the right ----
@@ -421,7 +447,6 @@ impl SplashState {
         screen: Rect,
         elapsed: f32,
         tim: SplashTiming,
-        glow_p: f32,
         boxes: &[BlobBox; 4],
         alpha: f32,
     ) {
@@ -430,82 +455,69 @@ impl SplashState {
         if w <= 0.0 || h <= 0.0 || !tim.reduced && alpha <= 0.001 {
             return;
         }
-        let frame: u64 = if tim.reduced {
-            0
-        } else {
-            (elapsed / (1.0 / 8.0)).max(0.0) as u64
-        };
         let max_dim = w.max(h);
         let nw = ((400.0 * w / max_dim).floor() as isize).max(1) as usize;
         let nh = ((400.0 * h / max_dim).floor() as isize).max(1) as usize;
-        let glow_bucket = (glow_p * 32.0) as i32;
-        if !self.grain_init
-            || self.grain_frame != frame
-            || self.grain_glow != glow_bucket
-            || self.grain_w != nw
-            || self.grain_h != nh
-        {
-            const STRENGTH: f32 = 0.09;
-            let mut pixels = vec![Color32::TRANSPARENT; nw * nh];
-            let mut seed: u64 = 0xA0FA2026C0FFEE11u64
-                ^ (frame.wrapping_add(1)).wrapping_mul(0x9E3779B97F4A7C15u64);
-            let sx = w / nw as f32;
-            let sy = h / nh as f32;
-            for y in 0..nh {
-                let py = (y as f32 + 0.5) * sy;
-                for x in 0..nw {
-                    let px = (x as f32 + 0.5) * sx;
-                    let mut mask = 0.0f32;
-                    for b in boxes {
-                        if b.opacity <= 0.001 || b.w <= 0.0 || b.h <= 0.0 {
-                            continue;
-                        }
-                        let dx = (px - b.cx) / (b.w * 0.5);
-                        let dy = (py - b.cy) / (b.h * 0.5);
-                        let d2 = dx * dx + dy * dy;
-                        if d2 >= 1.0 {
-                            continue;
-                        }
-                        let f = 1.0 - d2.sqrt();
-                        mask += f * f * (3.0 - 2.0 * f) * b.opacity;
-                    }
-                    if mask <= 0.001 {
-                        continue;
-                    }
-                    let v = split_mix64(&mut seed);
-                    let n = ((((v >> 40) & 0xFFFF) as f32 / 65535.0) * 2.0) - 1.0;
-                    let av = ((mask * STRENGTH * n.abs()).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-                    if av == 0 {
-                        continue;
-                    }
-                    pixels[y * nw + x] = if n >= 0.0 {
-                        Color32::from_rgba_premultiplied(av, av, av, av)
-                    } else {
-                        Color32::from_rgba_premultiplied(0, 0, 0, av)
-                    };
+
+        if let Some(rx) = self.grain_rx.as_ref() {
+            match rx.try_recv() {
+                Ok(grain) => {
+                    self.grain = grain
+                        .frames
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, image)| {
+                            ctx.load_texture(
+                                format!("aura_splash_grain_{i}"),
+                                image,
+                                TextureOptions::LINEAR,
+                            )
+                        })
+                        .collect();
+                    self.grain_w = grain.w;
+                    self.grain_h = grain.h;
+                    self.grain_rx = None;
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => {
+                    self.grain_rx = None;
+                    self.grain_failed = true;
                 }
             }
-            let image = ColorImage {
-                size: [nw, nh],
-                pixels,
-                source_size: Vec2::new(nw as f32, nh as f32),
-            };
-            if let Some(handle) = &mut self.grain {
-                handle.set(image, TextureOptions::LINEAR);
-            } else {
-                self.grain = Some(ctx.load_texture(
-                    "aura_splash_grain",
-                    image,
-                    TextureOptions::LINEAR,
-                ));
-            }
-            self.grain_frame = frame;
-            self.grain_glow = glow_bucket;
-            self.grain_w = nw;
-            self.grain_h = nh;
-            self.grain_init = true;
         }
-        if let Some(handle) = &self.grain {
+
+        // The per-pixel grain is baked once on a worker thread for a small set
+        // of frames and then cycled. Regenerating a 400px noise mask every
+        // update stalled the splash animation on the UI thread.
+        if (self.grain.is_empty() || self.grain_w != nw || self.grain_h != nh)
+            && self.grain_rx.is_none()
+            && !self.grain_failed
+        {
+            if !self.grain.is_empty() {
+                self.grain.clear();
+            }
+            let (tx, rx) = mpsc::channel::<GrainFrames>();
+            let boxes_copy = *boxes;
+            let spawned = std::thread::Builder::new()
+                .name("aurora-splash-grain".into())
+                .spawn(move || {
+                    let frames = make_grain_frames(w, h, nw, nh, boxes_copy, 4);
+                    let _ = tx.send(GrainFrames { w: nw, h: nh, frames });
+                });
+            if spawned.is_ok() {
+                self.grain_rx = Some(rx);
+            } else {
+                self.grain_failed = true;
+            }
+        }
+
+        if !self.grain.is_empty() && self.grain_w == nw && self.grain_h == nh {
+            let frame: u64 = if tim.reduced {
+                0
+            } else {
+                (elapsed / (1.0 / 8.0)).max(0.0) as u64
+            };
+            let handle = &self.grain[(frame as usize) % self.grain.len()];
             painter.image(
                 handle.id(),
                 screen,
@@ -514,6 +526,65 @@ impl SplashState {
             );
         }
     }
+}
+
+fn make_grain_frames(
+    w: f32,
+    h: f32,
+    nw: usize,
+    nh: usize,
+    boxes: [BlobBox; 4],
+    frame_count: usize,
+) -> Vec<ColorImage> {
+    const STRENGTH: f32 = 0.09;
+    let sx = w / nw as f32;
+    let sy = h / nh as f32;
+    let mut frames = Vec::with_capacity(frame_count);
+    for frame in 0..frame_count {
+        let mut pixels = vec![Color32::TRANSPARENT; nw * nh];
+        let mut seed: u64 = 0xA0FA2026C0FFEE11u64
+            ^ ((frame as u64).wrapping_add(1)).wrapping_mul(0x9E3779B97F4A7C15u64);
+        for y in 0..nh {
+            let py = (y as f32 + 0.5) * sy;
+            for x in 0..nw {
+                let px = (x as f32 + 0.5) * sx;
+                let mut mask = 0.0f32;
+                for b in &boxes {
+                    if b.opacity <= 0.001 || b.w <= 0.0 || b.h <= 0.0 {
+                        continue;
+                    }
+                    let dx = (px - b.cx) / (b.w * 0.5);
+                    let dy = (py - b.cy) / (b.h * 0.5);
+                    let d2 = dx * dx + dy * dy;
+                    if d2 >= 1.0 {
+                        continue;
+                    }
+                    let f = 1.0 - d2.sqrt();
+                    mask += f * f * (3.0 - 2.0 * f) * b.opacity;
+                }
+                if mask <= 0.001 {
+                    continue;
+                }
+                let v = split_mix64(&mut seed);
+                let n = ((((v >> 40) & 0xFFFF) as f32 / 65535.0) * 2.0) - 1.0;
+                let av = ((mask * STRENGTH * n.abs()).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                if av == 0 {
+                    continue;
+                }
+                pixels[y * nw + x] = if n >= 0.0 {
+                    Color32::from_rgba_premultiplied(av, av, av, av)
+                } else {
+                    Color32::from_rgba_premultiplied(0, 0, 0, av)
+                };
+            }
+        }
+        frames.push(ColorImage {
+            size: [nw, nh],
+            pixels,
+            source_size: Vec2::new(nw as f32, nh as f32),
+        });
+    }
+    frames
 }
 
 fn make_blob_image(r: u8, g: u8, b: u8) -> ColorImage {
@@ -541,6 +612,7 @@ fn make_blob_image(r: u8, g: u8, b: u8) -> ColorImage {
     ColorImage::from_rgba_unmultiplied([N, N], &data)
 }
 
+#[derive(Clone, Copy)]
 struct BlobBox {
     cx: f32,
     cy: f32,

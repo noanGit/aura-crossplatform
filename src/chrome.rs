@@ -1290,6 +1290,15 @@ pub fn draw_player_bar(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
         let show_text = true;
         let show_right_icons = !compact;
         let show_volume = true;
+        // In the full-size layout the title/artist block sits 3px below the
+        // bar centre so it optically matches the cover art. In compact or
+        // height-constrained bars there is no extra top offset to compensate
+        // for: keep the block truly centred in the bar.
+        let text_center_y = if show_cover && h >= theme::PLAYER_H {
+            rect.center().y + 3.0
+        } else {
+            rect.center().y
+        };
 
         // --- Left: artwork, title / artist, favourite ---
         let mut cover_size = 72.0_f32;
@@ -1425,8 +1434,8 @@ pub fn draw_player_bar(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
                 }
 
                 let title_rect = Rect::from_min_max(
-                    Pos2::new(tx, rect.center().y - 15.0),
-                    Pos2::new(tx + title_w, rect.center().y + 2.0),
+                    Pos2::new(tx, text_center_y - 18.0),
+                    Pos2::new(tx + title_w, text_center_y - 1.0),
                 );
                 let title_resp = ui
                     .allocate_rect(title_rect, Sense::click())
@@ -1450,8 +1459,8 @@ pub fn draw_player_bar(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
                 );
 
                 let artist_rect = Rect::from_min_max(
-                    Pos2::new(tx, rect.center().y + 3.0),
-                    Pos2::new(tx + text_w, rect.center().y + 21.0),
+                    Pos2::new(tx, text_center_y),
+                    Pos2::new(tx + text_w, text_center_y + 18.0),
                 );
                 let refs = app.song_artist_refs(s);
                 let _ = artist_line(
@@ -1514,8 +1523,8 @@ pub fn draw_player_bar(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
             }
             let max_w = max_w.max(0.0);
             let title_rect = Rect::from_min_max(
-                Pos2::new(tx, rect.center().y - 15.0),
-                Pos2::new(tx + max_w, rect.center().y + 2.0),
+                Pos2::new(tx, text_center_y - 18.0),
+                Pos2::new(tx + max_w, text_center_y - 1.0),
             );
             paint_text_row(
                 ui,
@@ -1528,8 +1537,8 @@ pub fn draw_player_bar(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
                 0.4,
             );
             let artist_rect = Rect::from_min_max(
-                Pos2::new(tx, rect.center().y + 3.0),
-                Pos2::new(tx + max_w, rect.center().y + 21.0),
+                Pos2::new(tx, text_center_y),
+                Pos2::new(tx + max_w, text_center_y + 18.0),
             );
             paint_text_row(
                 ui,
