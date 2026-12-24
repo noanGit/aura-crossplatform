@@ -149,6 +149,7 @@ pub struct Config {
     #[serde(default = "win_w")] pub window_width: i32,
     #[serde(default = "win_h")] pub window_height: i32,
     #[serde(default = "windowed")] pub window_mode: String,
+    #[serde(default = "zoom_one")] pub zoom_factor: f32,
 }
 fn one() -> f64 { 1.0 }
 fn default_accent() -> String { "#FF2E54".into() }
@@ -207,10 +208,11 @@ fn eq_bands() -> Vec<f64> { vec![0.0; 5] }
 fn win_w() -> i32 { 1440 }
 fn win_h() -> i32 { 900 }
 fn windowed() -> String { "windowed".into() }
+fn zoom_one() -> f32 { 1.0 }
 impl Default for Config {
     fn default() -> Self {
         Self {
-            current_server: String::new(), servers: vec![], volume: 1.0, accent: default_accent(), appearance: dark(), motion: standard(), language: String::new(), stream_quality: high(), max_bitrate: 320, shuffle: false, repeat: off(), fade_ms: 50, crossfade: false, crossfade_sec: 3, last_queue: vec![], last_track: 0, replay_gain: false, scrobble_enabled: true, scrobble_threshold: 0.5, beta_karaoke_lyrics: true, lyrics_offset: 0.0, download_quality: high(), offline_mode: false, cache_enabled: true, cache_max_size_mb: 2048, beta_features_enabled: false, external_service_url: ext_url(), external_service_port: 5030, slskd_username: slskd(), lastfm_username: String::new(), listenbrainz_username: String::new(), wrapped_show_on_home: false, radar_enabled: true, home_title_style: server_style(), home_custom_title: String::new(), show_stats_on_home: true, home_section_order: home_order(), selected_music_folder_ids: vec![], cover_size: large(), mix_preferences: MixPreferences::default(), lyrics_server_enabled: false, lyrics_server_address: String::new(), lyrics_server_user: String::new(), discord_enabled: true, discord_client_id: String::new(), eq_preset: eq_default(), eq_custom_bands: eq_bands(), window_width: 1440, window_height: 900, window_mode: windowed(),
+            current_server: String::new(), servers: vec![], volume: 1.0, accent: default_accent(), appearance: dark(), motion: standard(), language: String::new(), stream_quality: high(), max_bitrate: 320, shuffle: false, repeat: off(), fade_ms: 50, crossfade: false, crossfade_sec: 3, last_queue: vec![], last_track: 0, replay_gain: false, scrobble_enabled: true, scrobble_threshold: 0.5, beta_karaoke_lyrics: true, lyrics_offset: 0.0, download_quality: high(), offline_mode: false, cache_enabled: true, cache_max_size_mb: 2048, beta_features_enabled: false, external_service_url: ext_url(), external_service_port: 5030, slskd_username: slskd(), lastfm_username: String::new(), listenbrainz_username: String::new(), wrapped_show_on_home: false, radar_enabled: true, home_title_style: server_style(), home_custom_title: String::new(), show_stats_on_home: true, home_section_order: home_order(), selected_music_folder_ids: vec![], cover_size: large(), mix_preferences: MixPreferences::default(), lyrics_server_enabled: false, lyrics_server_address: String::new(), lyrics_server_user: String::new(), discord_enabled: true, discord_client_id: String::new(), eq_preset: eq_default(), eq_custom_bands: eq_bands(), window_width: 1440, window_height: 900, window_mode: windowed(), zoom_factor: 1.0,
         }
     }
 }

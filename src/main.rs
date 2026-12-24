@@ -41,6 +41,7 @@ fn main() -> eframe::Result {
     let paths = Paths::default_paths();
     paths.ensure();
     let cfg = config::load_config(&paths);
+    let initial_zoom = cfg.zoom_factor;
     let mode = cfg.window_mode.to_lowercase();
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([cfg.window_width.max(800) as f32, cfg.window_height.max(600) as f32])
@@ -80,6 +81,8 @@ fn main() -> eframe::Result {
         options,
         Box::new(move |cc| {
             theme::install_fonts(&cc.egui_ctx);
+            // Restore the user's saved egui zoom factor before the first pass.
+            cc.egui_ctx.options_mut(|o| o.zoom_factor = initial_zoom);
             Ok(Box::new(state::App::new(paths, cfg)))
         }),
     )

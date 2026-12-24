@@ -25,6 +25,10 @@ pub fn load_config(paths: &Paths) -> Config {
     cfg.stream_quality = stream_q.to_string();
     cfg.max_bitrate = stream_br;
     cfg.download_quality = normalize_download_quality(&cfg.download_quality).to_string();
+    if !cfg.zoom_factor.is_finite() {
+        cfg.zoom_factor = 1.0;
+    }
+    cfg.zoom_factor = cfg.zoom_factor.clamp(0.2, 5.0);
     cfg
 }
 
