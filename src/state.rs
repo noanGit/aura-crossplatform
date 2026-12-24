@@ -262,6 +262,12 @@ pub struct UiState {
     pub drag_seek: Option<f32>,
     pub tuner_dragging: bool,
     pub hovered_cover: Option<String>,
+    pub last_note_seen: String,
+    pub note_rev: u64,
+    pub last_note_rev: u64,
+    pub note_shown_at: f64,
+    pub last_active_downloads: usize,
+    pub download_note_shown_at: f64,
 }
 
 impl UiState {
@@ -451,6 +457,10 @@ pub struct App {
 impl App {
     pub fn send(&self, msg: BackendMsg) {
         let _ = self.tx.send(msg);
+    }
+    pub fn set_note(&mut self, note: String) {
+        self.note = note.into();
+        self.ui.note_rev = self.ui.note_rev.wrapping_add(1);
     }
     pub fn theme(&self) -> crate::theme::Theme {
         crate::theme::Theme::from_config(&self.cfg)

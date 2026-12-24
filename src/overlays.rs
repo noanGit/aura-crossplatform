@@ -2002,25 +2002,25 @@ fn universal_share_url(query: &str) -> String {
 fn copy_song_link(app: &mut App, song: &Song, ctx: &egui::Context) {
     let query = song_share_query(song);
     if query.is_empty() {
-        app.note = "No link found for this song".to_string();
+        app.set_note("No link found for this song".to_string());
         return;
     }
     let url = universal_share_url(&query);
     if url.is_empty() {
-        app.note = "No link found for this song".to_string();
+        app.set_note("No link found for this song".to_string());
     } else {
         ctx.copy_text(url);
-        app.note = "Link copied".to_string();
+        app.set_note("Link copied".to_string());
     }
 }
 
 fn show_in_folder(app: &mut App, path: &str) {
     let path = path.trim();
     if path.is_empty() {
-        app.note = "File path is unavailable.".to_string();
+        app.set_note("File path is unavailable.".to_string());
         return;
     }
-    app.note = path.to_string();
+    app.set_note(path.to_string());
     let p = std::path::Path::new(path);
     if p.exists() {
         if let Some(parent) = p.parent() {
@@ -3623,7 +3623,7 @@ fn draw_share_row(
     draw_copy_icon(&p, ci_icon, is_copied, theme.accent, theme);
     if copy_resp.clicked() {
         ui.ctx().copy_text(plat.url.clone());
-        app.note = "Link copied".to_string();
+        app.set_note("Link copied".to_string());
         *copied_now = plat.key.to_string();
         ui.data_mut(|d| d.insert_temp(copied_id, (*copied_now).clone()));
     } else if row_resp.clicked() && !disabled {

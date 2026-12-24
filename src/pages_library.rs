@@ -469,6 +469,23 @@ fn paint_heart_filled(painter: &Painter, rect: Rect, color: Color32) {
     painter.add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
 }
 
+/// Paints an album name like an inline artist link: hover accent, pointer
+/// cursor and truncation, returning true when clicked.
+pub(crate) fn draw_album_link(ui: &mut Ui, th: &Theme, rect: Rect, album: &str) -> bool {
+    if rect.width() <= 4.0 || rect.height() <= 2.0 || album.trim().is_empty() {
+        return false;
+    }
+    let resp = ui.allocate_rect(rect, Sense::click());
+    let hovered = pointer_in(ui, rect) || resp.hovered();
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let ht = theme::animate_hover(ui.ctx(), resp.id, hovered);
+    let col = theme::lerp_color(th.text_dim, th.accent, ht);
+    draw_row_text(ui, rect, album, 13.0, col, Align::Min, false, true);
+    resp.clicked()
+}
+
 /// Returns (album_x, artist_x, rating_x, time_x) for the five-column track
 /// table (Title | Album | Artist | Rating | Time), responsive to width.
 pub(crate) fn track_columns_trailing(w: f32, trailing: f32) -> (f32, f32, f32, f32) {
@@ -3019,8 +3036,8 @@ fn draw_song_row_at(
         true,
     );
 
-    // Album
-    if !song.album.trim().is_empty() {
+    // Album link
+    let album_clicked = if !song.album.trim().is_empty() {
         let album_rect = Rect::from_min_max(
             pos2(origin.x + album_x, rect.top()),
             pos2(
@@ -3028,17 +3045,10 @@ fn draw_song_row_at(
                 rect.bottom(),
             ),
         );
-        draw_row_text(
-            ui,
-            album_rect,
-            &song.album,
-            13.0,
-            th.text_dim,
-            Align::Min,
-            false,
-            true,
-        );
-    }
+        draw_album_link(ui, th, album_rect, &song.album)
+    } else {
+        false
+    };
 
     // Artist links
     let artist_rect = Rect::from_min_max(
@@ -3131,6 +3141,10 @@ fn draw_song_row_at(
         if !song.id.is_empty() {
             app.toggle_favorite(song);
         }
+    }
+    if album_clicked {
+        nested = true;
+        app.open_album_for_song(song);
     }
     if let Some(a) = artist_click {
         nested = true;
@@ -7406,7 +7420,7 @@ fn play_radar_previews(app: &mut App, shuffle: bool) {
         }
     }
     if songs.is_empty() {
-        app.note = "No previews available yet.".to_string();
+        app.set_note("No previews available yet.".to_string());
         return;
     }
     app.play_list(&songs, 0, shuffle);
@@ -7657,7 +7671,7 @@ fn radar_track_list_panel(
     if let Some(idx) = clicked_idx {
         if idx < tracks.len() {
             if !radar_preview_ok(&tracks[idx].preview) {
-                app.note = "No preview for this song.".to_string();
+                app.set_note("No preview for this song.".to_string());
             } else if idx < songs.len() {
                 app.play_list(songs, idx, false);
             }

@@ -832,7 +832,7 @@ impl App {
         let client = Arc::new(self.make_client(&server));
         self.client = Some(client.clone());
         self.images.configure(self.paths.clone(), Some(client.clone()));
-        self.connected = false; self.connecting = true; self.connect_error.clear(); self.note.clear();
+        self.connected = false; self.connecting = true; self.connect_error.clear(); self.set_note(String::new());
         let tx = self.tx.clone();
         let sid = server.id.clone();
         std::thread::spawn(move || {
@@ -917,7 +917,7 @@ impl App {
         if let Some(client) = self.client.clone() {
             client.clear_api_cache();
         }
-        self.note = "Refreshing server...".into();
+        self.set_note("Refreshing server...".into());
         self.load_home();
         self.start_prefetch();
     }
@@ -1156,6 +1156,37 @@ impl App {
         if !song.album_id.is_empty() { self.open_album_by_id(&song.album_id); }
         else if !song.artist_id.is_empty() { self.open_artist_by_id(&song.artist_id); }
     }
+    pub fn open_album_for_song(&mut self, song: &Song) {
+        if !song.album_id.is_empty() {
+            self.open_album_by_id(&song.album_id);
+            return;
+        }
+        let album_name = song.album.trim();
+        if album_name.is_empty() {
+            return;
+        }
+        let fold = |s: &str| s.trim().to_lowercase();
+        let target = fold(album_name);
+        let artist = fold(&song.artist);
+        let album = self
+            .library_albums
+            .iter()
+            .find(|a| {
+                fold(&a.name) == target
+                    && (artist.is_empty()
+                        || fold(&a.artist).contains(&artist)
+                        || artist.contains(&fold(&a.artist)))
+            })
+            .or_else(|| {
+                self.library_albums
+                    .iter()
+                    .find(|a| fold(&a.name) == target)
+            })
+            .cloned();
+        if let Some(album) = album {
+            self.open_album(album);
+        }
+    }
     pub fn open_playlist_rename(&mut self, id: &str, name: &str) { self.ui.menu = Some(MenuTarget::RenamePlaylist(id.to_string(), name.to_string())); }
     pub fn open_playlist_delete(&mut self, id: &str, name: &str) { self.ui.menu = Some(MenuTarget::DeletePlaylist(id.to_string(), name.to_string())); }
     pub fn open_track_menu(&mut self, song: &Song, pos: Pos2) { self.ui.menu = Some(MenuTarget::Track(song.clone())); self.ui.menu_pos = pos; }
@@ -1339,7 +1370,7 @@ impl App {
         } else if let Some(path) = local_opt {
             self.audio.play_url_with_fade(String::new(), vec![], Some(path), self.duration_ms, fade_in_ms, keep_old);
         } else if self.cfg.offline_mode {
-            self.note = "Offline mode: song is not downloaded".into();
+            self.set_note("Offline mode: song is not downloaded".into());
             self.playing = false;
             self.audio.stop();
         } else if let Some(client) = &self.client {
@@ -1349,7 +1380,7 @@ impl App {
                     let headers: Vec<(String, String)> = client.server().headers.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
                     self.audio.play_url_with_fade(url, headers, None, self.duration_ms, fade_in_ms, keep_old);
                 }
-                Err(e) => { self.note = format!("Playback error: {}", e); self.playing = false; }
+                Err(e) => { self.set_note(format!("Playback error: {}", e)); self.playing = false; }
             }
         } else { self.playing = false; }
         self.apply_audio_volume();
@@ -1506,7 +1537,7 @@ impl App {
         let pass = pass.into();
         let friendly = friendly.into();
         let url = url.trim().to_string();
-        if url.is_empty() || user.trim().is_empty() { self.note = "Server URL and username are required.".into(); return; }
+        if url.is_empty() || user.trim().is_empty() { self.set_note("Server URL and username are required.".into()); return; }
         let url = if url.starts_with("http://") || url.starts_with("https://") { url } else { format!("http://{}", url) };
         let id = make_id();
         let srv = Server { id: id.clone(), url: url.clone(), local_url: String::new(), username: user.trim().to_string(), friendly_name: friendly.trim().to_string(), password: String::new(), api_key: String::new(), headers: HashMap::new() };
@@ -1533,7 +1564,7 @@ impl App {
         if self.cfg.current_server == id {
             if let Some(srv) = self.current_server() { self.start_connect(srv); }
         }
-        self.note = "Server updated.".into();
+        self.set_note("Server updated.".into());
         Ok(())
     }
     pub fn delete_server(&mut self, id: &str) -> Result<(), String> {
@@ -1546,7 +1577,7 @@ impl App {
             self.logout_cleanup();
         }
         self.persist_config();
-        self.note = "Server removed.".into();
+        self.set_note("Server removed.".into());
         Ok(())
     }
     fn logout_cleanup(&mut self) {
@@ -1567,9 +1598,9 @@ impl App {
     pub fn ping_lastfm(&mut self) {
         let username = self.cfg.lastfm_username.trim().to_string();
         let api_key = self.secrets.get("_app").map(|s| s.lastfm_api_key.trim().to_string()).unwrap_or_default();
-        if username.is_empty() { self.note = "Username is required.".into(); return; }
-        if api_key.is_empty() { self.note = "API key is required".into(); return; }
-        self.note = "Connecting to Last.fm...".into();
+        if username.is_empty() { self.set_note("Username is required.".into()); return; }
+        if api_key.is_empty() { self.set_note("API key is required".into()); return; }
+        self.set_note("Connecting to Last.fm...".into());
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             let client = match reqwest::blocking::Client::builder().timeout(Duration::from_secs(12)).build() { Ok(c) => c, Err(e) => { let _ = tx.send(BackendMsg::Note(format!("Last.fm error: {}", e))); return; } };
@@ -1596,8 +1627,8 @@ impl App {
     }
     pub fn ping_gemini(&mut self) {
         let key = self.secrets.get("_app").map(|s| s.gemini_api_key.trim().to_string()).unwrap_or_default();
-        if key.is_empty() { self.note = "API key is required".into(); return; }
-        self.note = "Checking Gemini API key...".into();
+        if key.is_empty() { self.set_note("API key is required".into()); return; }
+        self.set_note("Checking Gemini API key...".into());
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             let client = match reqwest::blocking::Client::builder().timeout(Duration::from_secs(15)).build() { Ok(c) => c, Err(e) => { let _ = tx.send(BackendMsg::Note(format!("Gemini error: {}", e))); return; } };
@@ -1637,13 +1668,13 @@ impl App {
         if address.is_empty() {
             self.lyrics_server_testing = false; self.lyrics_server_check_ok = false;
             self.lyrics_server_check_error = "server address is required".into();
-            self.note = self.lyrics_server_check_error.clone();
+            self.set_note(self.lyrics_server_check_error.clone());
             return;
         }
         if user.is_empty() || password.trim().is_empty() {
             self.lyrics_server_testing = false; self.lyrics_server_check_ok = false;
             self.lyrics_server_check_error = "not signed in".into();
-            self.note = self.lyrics_server_check_error.clone();
+            self.set_note(self.lyrics_server_check_error.clone());
             return;
         }
         self.persist_config();
@@ -1683,7 +1714,7 @@ impl App {
             }
         }
         self.images.clear_cover_memory();
-        self.note = "Cache cleared.".into();
+        self.set_note("Cache cleared.".into());
     }
     pub fn cache_size_bytes(&self) -> i64 {
         fn walk(p: &std::path::Path) -> i64 {
@@ -2000,7 +2031,7 @@ impl App {
         let Some(client) = self.client.clone() else { return; };
         let comment = comment.into();
         let name = name.into().trim().to_string();
-        if name.is_empty() { self.note = "Playlist name is required.".into(); return; }
+        if name.is_empty() { self.set_note("Playlist name is required.".into()); return; }
         let song = song_id.into_iter().collect::<Vec<_>>(); let tx = self.tx.clone();
         std::thread::spawn(move || {
             let res = client.create_playlist(&name, &song, None);
@@ -2459,7 +2490,7 @@ impl App {
     }
 
     pub fn refresh_radar(&mut self) {
-        if !self.cfg.radar_enabled { self.note = "Radar is disabled.".into(); return; }
+        if !self.cfg.radar_enabled { self.set_note("Radar is disabled.".into()); return; }
         if self.radar_loading { return; }
         self.radar_auto_requested = true;
         self.radar_loading = true;
@@ -2542,16 +2573,16 @@ impl App {
                     if self.cfg.current_server == server_id || self.cfg.current_server.is_empty() {
                         match result {
                             Ok(()) => {
-                                self.connected = true; self.connecting = false; self.connect_error.clear(); self.note.clear();
+                                self.connected = true; self.connecting = false; self.connect_error.clear(); self.set_note(String::new());
                                 self.load_radar_store();
                                 self.resume_waiting_downloads();
                                 self.load_home(); self.load_playlists(); self.start_prefetch();
                                 self.maybe_auto_refresh_radar();
                             }
-                            Err(e) => { self.connected = false; self.connecting = false; self.connect_error = e.clone(); self.note = e; }
+                            Err(e) => { self.connected = false; self.connecting = false; self.connect_error = e.clone(); self.set_note(e); }
                         }
                     } else {
-                        self.note = match result { Ok(()) => "Server ping OK.".into(), Err(e) => format!("Server ping failed: {}", e) };
+                        self.set_note(match result { Ok(()) => "Server ping OK.".into(), Err(e) => format!("Server ping failed: {}", e) });
                     }
                 }
                 BackendMsg::HomeLoaded { seq, newest, recent, frequent, random, error } => {
@@ -2616,7 +2647,7 @@ impl App {
                     if let Ok(a) = result { self.play_list(&a.songs, 0, shuffle); }
                 }
                 BackendMsg::PlayArtistLoaded { result, .. } => {
-                    if let Ok(songs) = result { self.play_list(&songs, 0, false); } else if let Err(e) = result { self.note = e; }
+                    if let Ok(songs) = result { self.play_list(&songs, 0, false); } else if let Err(e) = result { self.set_note(e); }
                 }
                 BackendMsg::LyricsDone { track_key, result } => {
                     if self.lyrics.track_key == track_key {
@@ -2627,16 +2658,16 @@ impl App {
                         }
                     }
                 }
-                BackendMsg::PlaylistMutation { note, refresh } => { self.note = note; if refresh { self.load_playlists(); } }
+                BackendMsg::PlaylistMutation { note, refresh } => { self.set_note(note); if refresh { self.load_playlists(); } }
                 BackendMsg::FavoriteDone { kind, id, starred, result } => {
                     if let Err(e) = result {
-                        self.note = format!("Could not update favorite: {}", e);
+                        self.set_note(format!("Could not update favorite: {}", e));
                         match kind.as_str() { "song" => { self.fav_overrides.insert(id, !starred); }, "album" => { self.album_fav_overrides.insert(id, !starred); }, _ => { self.artist_fav_overrides.insert(id, !starred); } }
                     }
                 }
                 BackendMsg::GenresLoaded(g) => self.ui.available_genres = g,
                 BackendMsg::MusicFoldersLoaded(f) => self.ui.music_folders = f,
-                BackendMsg::Note(n) => self.note = n,
+                BackendMsg::Note(n) => self.set_note(n),
                 BackendMsg::Audio(ev) => self.handle_audio_event(ev),
                 BackendMsg::TrackStarted { duration_ms } => { self.duration_ms = duration_ms; self.track_loaded = true; }
                 BackendMsg::DownloadProgress { id, progress, done, total } => {
@@ -2734,8 +2765,8 @@ impl App {
                 BackendMsg::LyricsServerTested { result } => {
                     self.lyrics_server_testing = false;
                     match result {
-                        Ok(()) => { self.lyrics_server_check_ok = true; self.lyrics_server_check_error.clear(); self.note = "Lyrics server connected.".into(); }
-                        Err(e) => { self.lyrics_server_check_ok = false; self.lyrics_server_check_error = e.clone(); self.note = e; }
+                        Ok(()) => { self.lyrics_server_check_ok = true; self.lyrics_server_check_error.clear(); self.set_note("Lyrics server connected.".into()); }
+                        Err(e) => { self.lyrics_server_check_ok = false; self.lyrics_server_check_error = e.clone(); self.set_note(e); }
                     }
                 }
                 BackendMsg::RadarRefreshDone { result } => {
@@ -2751,7 +2782,7 @@ impl App {
                             let rels = self.radar_releases.clone();
                             let inlib = self.radar_in_library.clone();
                             self.radar_save_store(&rels, &inlib, &fetched);
-                            self.note = format!("Radar: {} releases.", self.radar_releases.len());
+                            self.set_note(format!("Radar: {} releases.", self.radar_releases.len()));
                         }
                         Err(e) => { self.radar_error = e; }
                     }
@@ -2767,7 +2798,7 @@ impl App {
                 self.track_loaded = true;
                 if duration_ms > 0 { self.duration_ms = duration_ms; } else if let Some(s) = &self.current_song { self.duration_ms = s.duration as i64 * 1000; }
             }
-            AudioEvent::Failed(e) => { self.note = format!("Playback error: {}", e); self.playing = false; }
+            AudioEvent::Failed(e) => { self.set_note(format!("Playback error: {}", e)); self.playing = false; }
             AudioEvent::TrackEnded => {
                 let qualified = self.listen_recorded_index.is_some();
                 self.finalize_listen_session(true);

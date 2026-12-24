@@ -407,6 +407,41 @@ fn nav_total_height() -> f32 {
     h + 8.0
 }
 
+/// Classifies footer status notes that represent errors (red dot) rather than
+/// neutral notifications (orange dot).
+fn note_looks_like_error(note: &str) -> bool {
+    let s = note.trim().to_ascii_lowercase();
+    if s.is_empty() {
+        return false;
+    }
+    const MARKERS: &[&str] = &[
+        "error",
+        "failed",
+        "failure",
+        "could not",
+        "couldn't",
+        "unable",
+        "unavailable",
+        "required",
+        "invalid",
+        "denied",
+        "unauthorized",
+        "forbidden",
+        "not found",
+        "offline mode",
+        "no preview",
+        "no link",
+        "timed out",
+        "timeout",
+        "not connected",
+    ];
+    if MARKERS.iter().any(|m| s.contains(m)) {
+        return true;
+    }
+    s.starts_with("gemini http")
+        || (s.starts_with("last.fm: ") && !s.starts_with("last.fm connected"))
+}
+
 pub fn draw_sidebar(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
     stable_scope(ui, rect, "aura_sidebar", |ui| {
         draw_sidebar_inner(app, ui, rect);
@@ -451,7 +486,11 @@ fn draw_sidebar_inner(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
     // headerTop - 4, and its total wordmark height (59px) places the search
     // capsule at y = 159; reproduce those absolute metrics so the search
     // capsule and nav list line up with the reference.
-    let header_top = rect.top() + 94.0;
+    // In compact/narrow windows pull the brand wordmark up so it does not sit
+    // behind a large empty top margin; regular windows keep the reference
+    // spacing.
+    let compact_header = overlay || h < 620.0;
+    let header_top = rect.top() + if compact_header { 24.0 } else { 94.0 };
     let brand_top = header_top - 3.0;
     let brand_x = rect.left() + 14.0;
     let main_font = widgets::heading_font(40.0);
@@ -482,7 +521,7 @@ fn draw_sidebar_inner(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
     let icon_y = header_top + 10.0;
 
     let search_x = rect.left() + 14.0;
-    let search_y = rect.top() + 159.0;
+    let search_y = brand_top + 68.0;
     let search_w = (w - 28.0).max(40.0);
     let search_h = 38.0_f32;
     let search_rect = Rect::from_min_size(Pos2::new(search_x, search_y), Vec2::new(search_w, search_h));
@@ -892,9 +931,56 @@ fn draw_sidebar_inner(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
         .current_server()
         .map(|s| format!("{} / {}", s.url, s.username))
         .unwrap_or_default();
-    let note = app.note.clone();
+    // Footer notifications stay visible for 10 seconds after they are shown,
+    // then fall back to the server name.
+    const NOTIFICATION_TTL: f64 = 10.0;
+    let now = ui.input(|i| i.time);
+    let note_now = app.note.clone();
+    if app.ui.last_note_rev != app.ui.note_rev || note_now != app.ui.last_note_seen {
+        app.ui.last_note_rev = app.ui.note_rev;
+        app.ui.last_note_seen = note_now.clone();
+        app.ui.note_shown_at = now;
+    }
+    let note_remaining = if !note_now.is_empty() {
+        NOTIFICATION_TTL - (now - app.ui.note_shown_at)
+    } else {
+        0.0
+    };
+    let note_visible = note_remaining > 0.0;
+
+    let active_downloads = app
+        .downloads
+        .iter()
+        .filter(|j| matches!(j.status.as_str(), "waiting" | "downloading"))
+        .count();
+    if active_downloads > app.ui.last_active_downloads {
+        app.ui.download_note_shown_at = now;
+    }
+    app.ui.last_active_downloads = active_downloads;
+    let download_remaining = if active_downloads > 0 {
+        NOTIFICATION_TTL - (now - app.ui.download_note_shown_at)
+    } else {
+        0.0
+    };
+    let download_visible = download_remaining > 0.0;
+
+    let (note, remaining) = if download_visible {
+        (
+            format!("Downloading {} songs...", active_downloads),
+            Some(download_remaining),
+        )
+    } else if note_visible {
+        (note_now, Some(note_remaining))
+    } else {
+        (String::new(), None)
+    };
+    if let Some(rem) = remaining {
+        ui.ctx()
+            .request_repaint_after(Duration::from_secs_f64(rem.clamp(0.01, NOTIFICATION_TTL)));
+    }
     let is_status =
         !note.is_empty() && note != normal_name && note != server_line && note != "Not connected";
+    let is_error = is_status && note_looks_like_error(&note);
     let footer_label = if is_status { note } else { normal_name };
 
     let pill_resp = ui
@@ -908,7 +994,14 @@ fn draw_sidebar_inner(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
     }
     let orange = Color32::from_rgb(0xFF, 0x9F, 0x0A);
     let green = Color32::from_rgb(0x32, 0xD7, 0x4B);
-    let dot_color = if is_status || !app.connected { orange } else { green };
+    let red = Color32::from_rgb(0xFF, 0x45, 0x3A);
+    let dot_color = if is_error || !app.connected {
+        red
+    } else if is_status {
+        orange
+    } else {
+        green
+    };
     let dot_rect = Rect::from_min_size(
         Pos2::new(pill_rect.left() + 10.0, pill_rect.center().y - 4.0),
         Vec2::splat(8.0),
@@ -1290,15 +1383,9 @@ pub fn draw_player_bar(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
         let show_text = true;
         let show_right_icons = !compact;
         let show_volume = true;
-        // In the full-size layout the title/artist block sits 3px below the
-        // bar centre so it optically matches the cover art. In compact or
-        // height-constrained bars there is no extra top offset to compensate
-        // for: keep the block truly centred in the bar.
-        let text_center_y = if show_cover && h >= theme::PLAYER_H {
-            rect.center().y + 3.0
-        } else {
-            rect.center().y
-        };
+        // The title/artist block sits 3px below the bar centre so it
+        // optically matches the cover art.
+        let text_center_y = rect.center().y + 3.0;
 
         // --- Left: artwork, title / artist, favourite ---
         let mut cover_size = 72.0_f32;
@@ -1357,14 +1444,7 @@ pub fn draw_player_bar(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
         };
 
         let cover_x = info_left;
-        // When the bar is height-constrained (window shorter than 620px), the
-        // left artwork sits flush with the top edge instead of leaving a top
-        // gap; the regular bar keeps it vertically centred.
-        let cy = if h < theme::PLAYER_H {
-            rect.top()
-        } else {
-            rect.top() + (h - cover_size) / 2.0
-        };
+        let cy = rect.top() + (h - cover_size) / 2.0;
         let cover_rect = Rect::from_min_size(Pos2::new(cover_x, cy), Vec2::splat(cover_size));
         if show_cover {
             theme::fill_rrect(

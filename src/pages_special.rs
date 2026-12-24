@@ -1801,7 +1801,7 @@ fn pane_servers(app: &mut App, ui: &mut egui::Ui, theme: &Theme) -> bool {
         let url_trim = raw_url.trim().to_string();
         let user_trim = user.trim().to_string();
         if url_trim.is_empty() || user_trim.is_empty() {
-            app.note = "Server URL and username are required.".into();
+            app.set_note("Server URL and username are required.".into());
             set_temp_string(
                 ui,
                 "settings.server.note",
@@ -4332,7 +4332,7 @@ fn pane_developer(app: &mut App, ui: &mut egui::Ui, theme: &Theme) -> bool {
                 &mut app.images,
                 theme,
             ) {
-                app.note.clear();
+                app.set_note(String::new());
                 app.ui.settings_copied = false;
             }
             if app.ui.settings_copied {
@@ -4663,6 +4663,7 @@ fn draw_downloaded_table(app: &mut App, ui: &mut egui::Ui, theme: &Theme, songs:
     let mut fav_song: Option<Song> = None;
     let mut rate_change: Option<(Song, i32)> = None;
     let mut menu_song: Option<(Song, Pos2)> = None;
+    let mut album_open: Option<Song> = None;
 
     for (idx, song) in songs.iter().enumerate() {
         let (_, row) = ui.allocate_space(Vec2::new(w, 40.0));
@@ -4785,22 +4786,17 @@ fn draw_downloaded_table(app: &mut App, ui: &mut egui::Ui, theme: &Theme, songs:
             true,
         );
 
-        // Album
-        if !song.album.trim().is_empty() {
+        // Album link
+        let album_clicked = if !song.album.trim().is_empty() {
             let album_right = (artist_x - 8.0).max(album_x + 20.0);
-            widgets::paint_text(
-                ui,
-                Rect::from_min_max(
-                    Pos2::new(row.left() + album_x, row.top()),
-                    Pos2::new(row.left() + album_right, row.bottom()),
-                ),
-                &song.album,
-                widgets::font(13.0),
-                theme.text_dim,
-                Align2::LEFT_CENTER,
-                true,
+            let album_rect = Rect::from_min_max(
+                Pos2::new(row.left() + album_x, row.top()),
+                Pos2::new(row.left() + album_right, row.bottom()),
             );
-        }
+            crate::pages_library::draw_album_link(ui, theme, album_rect, &song.album)
+        } else {
+            false
+        };
 
         // Artist
         let artist_text = if !song.artist.trim().is_empty() {
@@ -4877,7 +4873,9 @@ fn draw_downloaded_table(app: &mut App, ui: &mut egui::Ui, theme: &Theme, songs:
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
         let click_pos = resp.interact_pointer_pos();
-        if resp.clicked() {
+        if album_clicked {
+            album_open = Some(song.clone());
+        } else if resp.clicked() {
             if let Some(pos) = click_pos {
                 if heart_box.contains(pos) {
                     fav_song = Some(song.clone());
@@ -4899,6 +4897,9 @@ fn draw_downloaded_table(app: &mut App, ui: &mut egui::Ui, theme: &Theme, songs:
         }
     }
 
+    if let Some(song) = album_open {
+        app.open_album_for_song(&song);
+    }
     if let Some(idx) = play_idx {
         app.play_list(songs, idx, false);
     }
