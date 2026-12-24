@@ -472,6 +472,8 @@ pub struct Album {
     #[serde(default, rename="songCount")] pub song_count: i32,
     #[serde(default)] pub duration: i32,
     #[serde(default)] pub year: i32,
+    #[serde(default, rename="releaseDate")] pub release_date: String,
+    #[serde(default, rename="originalReleaseDate")] pub original_release_date: String,
     #[serde(default)] pub genre: String,
     #[serde(default)] pub starred: String,
     #[serde(default)] pub created: String,

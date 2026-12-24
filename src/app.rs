@@ -3102,9 +3102,6 @@ impl App {
             return;
         }
         let bg_tint = self.current_bg_tint(ui.ctx());
-        self.ui.page_bg_tint = bg_tint;
-        self.ui.page_bg_top = full_screen.min.y;
-        self.ui.page_bg_height = full_screen.height().max(1.0);
         theme::draw_background_with_tint(ui, &theme, &self.cfg, bg_tint);
         let topbar_h = crate::titlebar::height(ui.ctx(), self.cfg.mac_titlebar);
         let screen = Rect::from_min_max(

@@ -469,19 +469,27 @@ fn paint_heart_filled(painter: &Painter, rect: Rect, color: Color32) {
     painter.add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
 }
 
-pub(crate) fn track_columns_trailing(w: f32, trailing: f32) -> (f32, f32, f32) {
+/// Returns (album_x, artist_x, rating_x, time_x) for the five-column track
+/// table (Title | Album | Artist | Rating | Time), responsive to width.
+pub(crate) fn track_columns_trailing(w: f32, trailing: f32) -> (f32, f32, f32, f32) {
     let time_w = 52.0;
     let rating_w = 92.0;
-    let artist_w = 200.0;
     let time_x = (w - trailing - time_w).max(1.0);
-    let mut rating_x = time_x - rating_w;
-    let mut artist_x = rating_x - artist_w;
-    if artist_x < 250.0 {
-        artist_x = 220.0f32.max((w * 35.0 / 100.0).floor());
-        rating_x = artist_x + 110.0f32.max(((time_x - artist_x) * 45.0 / 100.0).floor());
-        rating_x = rating_x.min(time_x - 70.0);
+    let rating_x = (time_x - rating_w).max(1.0);
+    let available = (rating_x - 60.0).max(120.0);
+    let mut album_w = (available * 0.30).clamp(96.0, 220.0);
+    let mut artist_w = (available * 0.28).clamp(90.0, 190.0);
+    let min_title = (available * 0.35).clamp(60.0, 220.0);
+    let rest = (available - min_title).max(40.0);
+    let sum = album_w + artist_w;
+    if sum > rest && sum > 0.0 {
+        let scale = rest / sum;
+        album_w *= scale;
+        artist_w *= scale;
     }
-    (artist_x, rating_x, time_x)
+    let artist_x = rating_x - artist_w;
+    let album_x = artist_x - album_w;
+    (album_x.max(60.0), artist_x, rating_x, time_x)
 }
 
 fn track_play_button_size(row_h: f32) -> f32 {
@@ -2595,9 +2603,10 @@ fn draw_home(app: &mut App, ui: &mut Ui, rect: Rect, th: &Theme, sc: f32) {
 fn first_song_sort_dir(column: SongSortColumn) -> SongSortDir {
     match column {
         SongSortColumn::Rating => SongSortDir::Desc,
-        SongSortColumn::Title | SongSortColumn::Artist | SongSortColumn::Duration => {
-            SongSortDir::Asc
-        }
+        SongSortColumn::Title
+        | SongSortColumn::Album
+        | SongSortColumn::Artist
+        | SongSortColumn::Duration => SongSortDir::Asc,
     }
 }
 
@@ -2633,6 +2642,7 @@ pub(crate) fn sort_songs(songs: &mut [Song], sort: SongSort, ratings: &std::coll
     };
     match sort.column {
         SongSortColumn::Title => songs.sort_by(|a, b| order(cmp_text_folded(&a.title, &b.title))),
+        SongSortColumn::Album => songs.sort_by(|a, b| order(cmp_text_folded(&a.album, &b.album))),
         SongSortColumn::Artist => songs.sort_by(|a, b| order(cmp_text_folded(&a.artist, &b.artist))),
         SongSortColumn::Rating => songs.sort_by(|a, b| {
             let ra = ratings.get(&a.id).copied().unwrap_or(a.user_rating);
@@ -2728,41 +2738,6 @@ fn draw_sortable_header(
     }
 }
 
-/// Solid backdrop for a pinned track-table header. It approximates the page
-/// background at the header's screen y (including the detail-page tint) so
-/// rows scrolling underneath don't show through the pinned header.
-pub(crate) fn sticky_track_header_bg(app: &App, th: &Theme, y: f32) -> Color32 {
-    let mut r = if th.dark { 0x12 } else { th.base.r() } as f32;
-    let mut g = if th.dark { 0x12 } else { th.base.g() } as f32;
-    let mut b = if th.dark { 0x12 } else { th.base.b() } as f32;
-    if th.dark {
-        if let Some(tint) = app.ui.page_bg_tint {
-            let tint_h = 640.0_f32.min(app.ui.page_bg_height.max(1.0));
-            let rel_y = (y - app.ui.page_bg_top).max(0.0);
-            if rel_y < tint_h {
-                let mid = tint_h * 0.45;
-                let s = rel_y / mid;
-                let a = if s <= 1.0 {
-                    1.0 - 0.45 * s
-                } else {
-                    let s2 = (s - 1.0).clamp(0.0, 1.0);
-                    0.55 * (1.0 - s2)
-                };
-                let a = a.clamp(0.0, 1.0);
-                r += (tint.r() as f32 - r) * a;
-                g += (tint.g() as f32 - g) * a;
-                b += (tint.b() as f32 - b) * a;
-            }
-        }
-    }
-    Color32::from_rgba_unmultiplied(
-        r.round().clamp(0.0, 255.0) as u8,
-        g.round().clamp(0.0, 255.0) as u8,
-        b.round().clamp(0.0, 255.0) as u8,
-        0xF5,
-    )
-}
-
 pub(crate) fn draw_track_head_at(
     app: &mut App,
     ui: &mut Ui,
@@ -2774,7 +2749,7 @@ pub(crate) fn draw_track_head_at(
     sort_key: &str,
 ) {
     let h = 38.0;
-    let (artist_x, rating_x, time_x) = track_columns_trailing(w, trailing);
+    let (album_x, artist_x, rating_x, time_x) = track_columns_trailing(w, trailing);
     let painter = ui.painter();
     painter.rect_filled(
         Rect::from_min_size(origin, vec2(w, 1.0)),
@@ -2804,11 +2779,24 @@ pub(crate) fn draw_track_head_at(
         th,
         Rect::from_min_size(
             pos2(origin.x + 60.0, origin.y),
-            vec2((artist_x - 60.0).max(10.0), h),
+            vec2((album_x - 60.0).max(10.0), h),
         ),
         "Title",
         sort_key,
         SongSortColumn::Title,
+        Align::Min,
+    );
+    draw_sortable_header(
+        app,
+        ui,
+        th,
+        Rect::from_min_size(
+            pos2(origin.x + album_x, origin.y),
+            vec2((artist_x - album_x).max(10.0), h),
+        ),
+        "Album",
+        sort_key,
+        SongSortColumn::Album,
         Align::Min,
     );
     draw_sortable_header(
@@ -2925,7 +2913,7 @@ fn draw_song_row_at(
     } else {
         0.0
     };
-    let (artist_x, rating_x, time_x) = track_columns_trailing(w, trailing);
+    let (album_x, artist_x, rating_x, time_x) = track_columns_trailing(w, trailing);
 
     // Heart (20x20 centered vertically at row start)
     let heart_box = Rect::from_min_size(pos2(origin.x, rect.center().y - 10.0), Vec2::splat(20.0));
@@ -3013,7 +3001,7 @@ fn draw_song_row_at(
 
     // Title
     let title_left = origin.x + 60.0;
-    let title_right = (origin.x + artist_x - 12.0)
+    let title_right = (origin.x + album_x - 12.0)
         .max(title_left + 40.0)
         .min(origin.x + w - 4.0);
     let title_col = if current { th.accent } else { th.text };
@@ -3030,6 +3018,27 @@ fn draw_song_row_at(
         false,
         true,
     );
+
+    // Album
+    if !song.album.trim().is_empty() {
+        let album_rect = Rect::from_min_max(
+            pos2(origin.x + album_x, rect.top()),
+            pos2(
+                (origin.x + artist_x - 8.0).max(origin.x + album_x + 20.0),
+                rect.bottom(),
+            ),
+        );
+        draw_row_text(
+            ui,
+            album_rect,
+            &song.album,
+            13.0,
+            th.text_dim,
+            Align::Min,
+            false,
+            true,
+        );
+    }
 
     // Artist links
     let artist_rect = Rect::from_min_max(
@@ -3202,7 +3211,17 @@ fn song_table_block(
         } else {
             0.0
         };
-        if !sticky_header {
+        let original_clip = ui.clip_rect();
+        if sticky_header {
+            // Clip the scrolling rows below the pinned header so they vanish
+            // cleanly at its lower edge instead of showing through a backdrop.
+            let rows_top = viewport_top + 38.0;
+            let clipped = Rect::from_min_max(
+                Pos2::new(original_clip.left(), original_clip.top().max(rows_top)),
+                original_clip.max,
+            );
+            ui.set_clip_rect(clipped);
+        } else {
             draw_track_head_at(
                 app,
                 ui,
@@ -3236,12 +3255,10 @@ fn song_table_block(
             );
         }
         if sticky_header {
+            ui.set_clip_rect(original_clip);
             // Keep the sortable column header visible while the table scrolls
             // underneath it, pinned to the top of the scroll viewport.
             let header_origin = pos2(origin.x, viewport_top);
-            let header_rect = Rect::from_min_size(header_origin, vec2(w, 38.0));
-            let bg = sticky_track_header_bg(app, th, viewport_top);
-            ui.painter().rect_filled(header_rect, 0.0, bg);
             draw_track_head_at(
                 app,
                 ui,
@@ -4173,6 +4190,29 @@ fn album_detail_view(
     y - origin.y
 }
 
+fn album_release_sort_key(album: &Album) -> String {
+    let release = album.release_date.trim();
+    if !release.is_empty() {
+        return release.to_string();
+    }
+    let original = album.original_release_date.trim();
+    if !original.is_empty() {
+        return original.to_string();
+    }
+    if album.year > 0 {
+        return format!("{:04}-01-01", album.year);
+    }
+    String::new()
+}
+
+fn sort_albums_by_release_date(albums: &mut [Album]) {
+    albums.sort_by(|a, b| {
+        album_release_sort_key(b)
+            .cmp(&album_release_sort_key(a))
+            .then_with(|| cmp_text_folded(&a.name, &b.name))
+    });
+}
+
 fn artist_detail_view(
     app: &mut App,
     ui: &mut Ui,
@@ -4219,9 +4259,11 @@ fn artist_detail_view(
     if aw.albums.is_empty() {
         y += draw_empty_msg(ui, x, y, w, "No albums found yet.", th);
     } else {
+        let mut albums = aw.albums.clone();
+        sort_albums_by_release_date(&mut albums);
         y += draw_section_title(ui, th, x, y, "Albums");
         y += 10.0;
-        y += album_grid_at(app, ui, th, pos2(x, y), w, &aw.albums);
+        y += album_grid_at(app, ui, th, pos2(x, y), w, &albums);
     }
     y - origin.y
 }
@@ -7915,6 +7957,13 @@ mod tests {
         }
     }
 
+    fn song_album(id: &str, title: &str, album: &str, artist: &str, duration: i32, rating: i32) -> Song {
+        Song {
+            album: album.to_string(),
+            ..song(id, title, artist, duration, rating)
+        }
+    }
+
     #[test]
     fn sort_headers_cycle_three_states() {
         assert_eq!(
@@ -7937,14 +7986,18 @@ mod tests {
             next_song_sort(None, SongSortColumn::Artist),
             Some(SongSort { column: SongSortColumn::Artist, dir: SongSortDir::Asc })
         );
+        assert_eq!(
+            next_song_sort(None, SongSortColumn::Album),
+            Some(SongSort { column: SongSortColumn::Album, dir: SongSortDir::Asc })
+        );
     }
 
     #[test]
     fn song_sort_orders_text_rating_and_duration() {
         let mut songs = vec![
-            song("1", "Beta", "Zed", 240, 3),
-            song("2", "alpha", "Amy", 120, 5),
-            song("3", "Gamma", "Bob", 300, 1),
+            song_album("1", "Beta", "Nocturne", "Zed", 240, 3),
+            song_album("2", "alpha", "Aurora", "Amy", 120, 5),
+            song_album("3", "Gamma", "Mirage", "Bob", 300, 1),
         ];
         let mut ratings = HashMap::new();
         ratings.insert("3".to_string(), 4);
@@ -7956,6 +8009,11 @@ mod tests {
 
         sort_songs(&mut songs, SongSort { column: SongSortColumn::Artist, dir: SongSortDir::Asc }, &ratings);
         assert_eq!(songs.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), vec!["2", "3", "1"]);
+
+        sort_songs(&mut songs, SongSort { column: SongSortColumn::Album, dir: SongSortDir::Asc }, &ratings);
+        assert_eq!(songs.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), vec!["2", "3", "1"]);
+        sort_songs(&mut songs, SongSort { column: SongSortColumn::Album, dir: SongSortDir::Desc }, &ratings);
+        assert_eq!(songs.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), vec!["1", "3", "2"]);
 
         sort_songs(&mut songs, SongSort { column: SongSortColumn::Rating, dir: SongSortDir::Desc }, &ratings);
         assert_eq!(songs.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), vec!["2", "3", "1"]);

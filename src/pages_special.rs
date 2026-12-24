@@ -4590,8 +4590,8 @@ fn dl_song_for_job(app: &App, job: &DownloadJob, meta_by_id: &HashMap<String, Dl
     }
 }
 
-/// Go trackColumnsWithTrailing(W, 0): returns (artistX, ratingX, timeX).
-fn dl_track_columns(w: f32) -> (f32, f32, f32) {
+/// Returns (albumX, artistX, ratingX, timeX) for the downloads table.
+fn dl_track_columns(w: f32) -> (f32, f32, f32, f32) {
     crate::pages_library::track_columns_trailing(w, 0.0)
 }
 
@@ -4629,7 +4629,7 @@ fn draw_downloaded_table(app: &mut App, ui: &mut egui::Ui, theme: &Theme, songs:
         songs
     };
     let w = ui.available_width().max(160.0);
-    let (artist_x, rating_x, time_x) = dl_track_columns(w);
+    let (album_x, artist_x, rating_x, time_x) = dl_track_columns(w);
 
     // Allocate the 38px header row in the flow; when it scrolls above the
     // viewport top it is repainted pinned at the viewport top after the rows.
@@ -4638,7 +4638,15 @@ fn draw_downloaded_table(app: &mut App, ui: &mut egui::Ui, theme: &Theme, songs:
     let table_bottom = head.bottom() + songs.len() as f32 * 40.0;
     let sticky_header = head.top() < viewport_top - 0.5
         && table_bottom > viewport_top + 38.0;
-    if !sticky_header {
+    let original_clip = ui.clip_rect();
+    if sticky_header {
+        let rows_top = viewport_top + 38.0;
+        let clipped = Rect::from_min_max(
+            Pos2::new(original_clip.left(), original_clip.top().max(rows_top)),
+            original_clip.max,
+        );
+        ui.set_clip_rect(clipped);
+    } else {
         crate::pages_library::draw_track_head_at(
             app,
             ui,
@@ -4763,7 +4771,7 @@ fn draw_downloaded_table(app: &mut App, ui: &mut egui::Ui, theme: &Theme, songs:
         };
         let title_col = if current { theme.accent } else { theme.text };
         let title_x = 60.0_f32;
-        let title_right = (artist_x - 12.0).max(title_x + 40.0);
+        let title_right = (album_x - 12.0).max(title_x + 40.0);
         widgets::paint_text(
             ui,
             Rect::from_min_max(
@@ -4776,6 +4784,23 @@ fn draw_downloaded_table(app: &mut App, ui: &mut egui::Ui, theme: &Theme, songs:
             Align2::LEFT_CENTER,
             true,
         );
+
+        // Album
+        if !song.album.trim().is_empty() {
+            let album_right = (artist_x - 8.0).max(album_x + 20.0);
+            widgets::paint_text(
+                ui,
+                Rect::from_min_max(
+                    Pos2::new(row.left() + album_x, row.top()),
+                    Pos2::new(row.left() + album_right, row.bottom()),
+                ),
+                &song.album,
+                widgets::font(13.0),
+                theme.text_dim,
+                Align2::LEFT_CENTER,
+                true,
+            );
+        }
 
         // Artist
         let artist_text = if !song.artist.trim().is_empty() {
@@ -4887,15 +4912,12 @@ fn draw_downloaded_table(app: &mut App, ui: &mut egui::Ui, theme: &Theme, songs:
         app.set_rating(&song, r);
     }
     if sticky_header {
-        let header_rect =
-            Rect::from_min_size(Pos2::new(head.left(), viewport_top), Vec2::new(w, 38.0));
-        let bg = crate::pages_library::sticky_track_header_bg(app, theme, viewport_top);
-        ui.painter().rect_filled(header_rect, 0.0, bg);
+        ui.set_clip_rect(original_clip);
         crate::pages_library::draw_track_head_at(
             app,
             ui,
             theme,
-            header_rect.min,
+            Pos2::new(head.left(), viewport_top),
             w,
             false,
             0.0,

@@ -39,10 +39,10 @@ pub struct Mix {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SongSortColumn { Title, Artist, Rating, Duration }
+pub enum SongSortColumn { Title, Album, Artist, Rating, Duration }
 impl SongSortColumn {
     pub fn key(self) -> &'static str {
-        match self { Self::Title => "title", Self::Artist => "artist", Self::Rating => "rating", Self::Duration => "duration" }
+        match self { Self::Title => "title", Self::Album => "album", Self::Artist => "artist", Self::Rating => "rating", Self::Duration => "duration" }
     }
 }
 
@@ -254,9 +254,6 @@ pub struct UiState {
     pub eq_faders: [f32; 5],
     pub eq_preset: String,
     pub song_sort: HashMap<String, SongSort>,
-    pub page_bg_tint: Option<Color32>,
-    pub page_bg_top: f32,
-    pub page_bg_height: f32,
     pub last_route_key: String,
     pub route_fade_start: f64,
     pub loading_dots_phase: f64,
