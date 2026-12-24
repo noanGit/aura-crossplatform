@@ -38,6 +38,43 @@ pub struct Mix {
     pub accent: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SongSortColumn { Title, Artist, Rating, Duration }
+impl SongSortColumn {
+    pub fn key(self) -> &'static str {
+        match self { Self::Title => "title", Self::Artist => "artist", Self::Rating => "rating", Self::Duration => "duration" }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SongSortDir { Asc, Desc }
+impl SongSortDir {
+    pub fn opposite(self) -> Self { match self { Self::Asc => Self::Desc, Self::Desc => Self::Asc } }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SongSort { pub column: SongSortColumn, pub dir: SongSortDir }
+
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct LibraryCache {
+    #[serde(default)] pub songs: Vec<Song>,
+    #[serde(default)] pub albums: Vec<Album>,
+}
+
+pub struct SortedLibraryCache {
+    pub sort: SongSort,
+    pub library_rev: u64,
+    pub ratings_rev: u64,
+    pub songs: Vec<Song>,
+}
+
+pub struct SortedSongsViewCache {
+    pub sort: SongSort,
+    pub ratings_rev: u64,
+    pub signature: u64,
+    pub songs: Arc<Vec<Song>>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct WrappedSong {
     pub id: String,
@@ -207,6 +244,7 @@ pub struct UiState {
     pub tune_pitch_semitones: i32,
     pub eq_faders: [f32; 5],
     pub eq_preset: String,
+    pub song_sort: HashMap<String, SongSort>,
     pub last_route_key: String,
     pub route_fade_start: f64,
     pub loading_dots_phase: f64,
@@ -235,8 +273,9 @@ pub enum BackendMsg {
     PlaylistsLoaded(Result<Vec<Playlist>, String>),
     AlbumsPage(Vec<Album>),
     SongsPage(Vec<Song>),
+    LibraryDelta { songs: Vec<Song>, albums: Vec<Album> },
     PrefetchAlbumsDone,
-    PrefetchSongsDone,
+    PrefetchSongsDone { complete: bool },
     SearchDone { seq: u64, query: String, result: Result<SearchResult3, String> },
     DetailAlbum { id: String, result: Result<AlbumWithSongs, String> },
     DetailArtist { id: String, result: Result<ArtistWithAlbums, String> },
@@ -285,6 +324,10 @@ pub struct App {
     pub library_albums: Vec<Album>,
     pub library_artists: Vec<Artist>,
     pub library_songs: Vec<Song>,
+    pub library_rev: u64,
+    pub ratings_rev: u64,
+    pub sorted_library_cache: Option<SortedLibraryCache>,
+    pub song_view_cache: HashMap<String, SortedSongsViewCache>,
     pub starred: Starred2,
     pub albums_loaded: bool,
     pub songs_loaded: bool,

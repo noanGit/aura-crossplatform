@@ -8,7 +8,7 @@ use eframe::egui::{
     self, Color32, ColorImage, Pos2, Rect, TextureHandle, TextureOptions, Ui, Vec2,
 };
 
-use crate::model::{APP_BASED_ACCENT, APP_BASED_PREFIX, APP_BRAND};
+use crate::model::APP_BRAND;
 use crate::widgets;
 
 const BLOB_COLORS: [(u8, u8, u8); 4] = [
@@ -308,29 +308,14 @@ impl SplashState {
                 Color32::WHITE,
             )
         });
-        let mut sub_job = egui::text::LayoutJob::default();
-        sub_job.wrap.max_width = f32::INFINITY;
-        sub_job.append(
-            APP_BASED_PREFIX,
-            0.0,
-            egui::text::TextFormat {
-                font_id: widgets::font(sub_px),
-                color: Color32::WHITE,
-                ..Default::default()
-            },
+        let sub = widgets::layout_brand_subline(
+            ui,
+            sub_px,
+            (sub_px * 1.16).min(28.0),
+            Color32::WHITE,
         );
-        sub_job.append(
-            APP_BASED_ACCENT,
-            0.0,
-            egui::text::TextFormat {
-                font_id: widgets::heading_font(sub_px),
-                color: Color32::WHITE,
-                ..Default::default()
-            },
-        );
-        let sub_galley = ui.fonts(|f| f.layout_job(sub_job));
         let aura_dims = aura_galley.size();
-        let sub_dims = sub_galley.size();
+        let sub_dims = sub.size;
 
         let logo_h = aura_dims.y * 0.72;
         let logo_w = logo_h; // square app icon tile
@@ -386,18 +371,26 @@ impl SplashState {
             } else {
                 final_text_x + (1.0 - sub_ease) * (-sub_dims.x - gap * 1.5)
             };
-            let shape = egui::epaint::TextShape::new(
-                Pos2::new(sub_x, sub_y),
-                sub_galley.clone(),
-                Color32::WHITE,
-            )
-            .with_override_text_color(Color32::from_rgba_unmultiplied(
+            let sub_color = Color32::from_rgba_unmultiplied(
                 255,
                 255,
                 255,
                 (0xE0 as f32 / 255.0 * sub_alpha * 255.0).round() as u8,
-            ));
-            clip_painter.add(shape);
+            );
+            let prefix_shape = egui::epaint::TextShape::new(
+                Pos2::new(sub_x, sub_y) + sub.prefix_offset,
+                sub.prefix.clone(),
+                Color32::WHITE,
+            )
+            .with_override_text_color(sub_color);
+            let accent_shape = egui::epaint::TextShape::new(
+                Pos2::new(sub_x, sub_y) + sub.accent_offset,
+                sub.accent.clone(),
+                Color32::WHITE,
+            )
+            .with_override_text_color(sub_color);
+            clip_painter.add(prefix_shape);
+            clip_painter.add(accent_shape);
         }
 
         if logo_alpha > 0.001 {

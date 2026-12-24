@@ -147,14 +147,32 @@ impl SubsonicClient {
     }
 
     fn get_json(&self, endpoint: &str, params: &[(&str, String)]) -> Result<Value, String> {
+        self.get_json_inner(endpoint, params, true)
+    }
+
+    /// Like [`Self::get_json`] but always hits the server (used for incremental
+    /// library sync so freshly added albums/tracks are not hidden by the short
+    /// response cache). The fresh response still refreshes the cache file.
+    fn get_json_fresh(&self, endpoint: &str, params: &[(&str, String)]) -> Result<Value, String> {
+        self.get_json_inner(endpoint, params, false)
+    }
+
+    fn get_json_inner(
+        &self,
+        endpoint: &str,
+        params: &[(&str, String)],
+        allow_cached: bool,
+    ) -> Result<Value, String> {
         let cache_path = if is_cacheable(endpoint) {
             self.cache_path(endpoint, params)
         } else {
             None
         };
-        if let Some(path) = &cache_path {
-            if let Some(cached) = self.read_cache(path) {
-                return Ok(cached);
+        if allow_cached {
+            if let Some(path) = &cache_path {
+                if let Some(cached) = self.read_cache(path) {
+                    return Ok(cached);
+                }
             }
         }
 
@@ -229,12 +247,35 @@ impl SubsonicClient {
         size: i32,
         offset: i32,
     ) -> Result<Vec<Album>, String> {
+        self.get_album_list2_impl(kind, size, offset, true)
+    }
+
+    pub fn get_album_list2_fresh(
+        &self,
+        kind: &str,
+        size: i32,
+        offset: i32,
+    ) -> Result<Vec<Album>, String> {
+        self.get_album_list2_impl(kind, size, offset, false)
+    }
+
+    fn get_album_list2_impl(
+        &self,
+        kind: &str,
+        size: i32,
+        offset: i32,
+        allow_cached: bool,
+    ) -> Result<Vec<Album>, String> {
         let params = vec![
             ("type", kind.to_string()),
             ("size", size.to_string()),
             ("offset", offset.to_string()),
         ];
-        let resp = self.get_json("getAlbumList2", &params)?;
+        let resp = if allow_cached {
+            self.get_json("getAlbumList2", &params)?
+        } else {
+            self.get_json_fresh("getAlbumList2", &params)?
+        };
         let inner = resp.get("albumList2").and_then(|v| v.get("album"));
         if inner.is_none() && resp.get("albumList2").is_some_and(|v| v.is_array()) {
             return parse_items(resp.get("albumList2"));
@@ -275,6 +316,12 @@ impl SubsonicClient {
     pub fn get_album(&self, id: &str) -> Result<AlbumWithSongs, String> {
         let params = vec![("id", id.to_string())];
         let resp = self.get_json("getAlbum", &params)?;
+        get_key_or_default(&resp, "album")
+    }
+
+    pub fn get_album_fresh(&self, id: &str) -> Result<AlbumWithSongs, String> {
+        let params = vec![("id", id.to_string())];
+        let resp = self.get_json_fresh("getAlbum", &params)?;
         get_key_or_default(&resp, "album")
     }
 

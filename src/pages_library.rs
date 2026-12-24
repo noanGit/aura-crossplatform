@@ -5,8 +5,8 @@ use eframe::egui::{
 use crate::images::{IconColor, ImageCache};
 use crate::model::*;
 use crate::state::{
-    App, MenuTarget, Mix, RadarRelease, RadarTrack, WrappedAlbum, WrappedArtist, WrappedGenre,
-    WrappedSong, WrappedState,
+    App, MenuTarget, Mix, RadarRelease, RadarTrack, SongSort, SongSortColumn, SongSortDir,
+    WrappedAlbum, WrappedArtist, WrappedGenre, WrappedSong, WrappedState,
 };
 use crate::theme::{self, Theme};
 use crate::widgets;
@@ -835,16 +835,29 @@ fn draw_pager(
             None,
         );
         let box_rect = Rect::from_min_size(pos2(ox + 40.0, oy), vec2(52.0, 34.0));
-        let top = Color32::from_rgba_unmultiplied(0x18, 0x17, 0x1D, 0xE0);
-        let bot = Color32::from_rgba_unmultiplied(0x10, 0x0F, 0x14, 0xE8);
+        let (top, bot, border, hint_col) = if th.dark {
+            (
+                Color32::from_rgba_unmultiplied(0x18, 0x17, 0x1D, 0xE0),
+                Color32::from_rgba_unmultiplied(0x10, 0x0F, 0x14, 0xE8),
+                th.glass_edge,
+                th.faint,
+            )
+        } else {
+            (
+                Color32::from_rgb(0xF2, 0xF2, 0xF5),
+                Color32::from_rgb(0xE2, 0xE2, 0xE8),
+                Color32::from_black_alpha(0x28),
+                th.muted,
+            )
+        };
         theme::gradient_rrect(ui.painter(), box_rect, 9.0, top, bot);
-        theme::stroke_rrect(ui.painter(), box_rect.shrink(0.5), 9.0, 1.0, th.glass_edge);
+        theme::stroke_rrect(ui.painter(), box_rect.shrink(0.5), 9.0, 1.0, border);
         let edit_rect = Rect::from_min_size(
-            pos2(box_rect.left() + 4.0, box_rect.center().y - 10.0),
-            vec2(box_rect.width() - 8.0, 20.0),
+            pos2(box_rect.left() + 4.0, box_rect.top() + 2.0),
+            vec2(box_rect.width() - 8.0, box_rect.height() - 4.0),
         );
         let hint = if pager_edit.is_empty() {
-            egui::RichText::new(page_text.clone()).color(th.faint)
+            egui::RichText::new(page_text.clone()).color(hint_col)
         } else {
             egui::RichText::new("")
         };
@@ -856,6 +869,7 @@ fn draw_pager(
             .hint_text(hint)
             .hint_text_font(widgets::font(13.0))
             .horizontal_align(Align::Center)
+            .vertical_align(Align::Center)
             .desired_width(edit_rect.width())
             .margin(egui::Margin::symmetric(0, 0));
         let focused_before_edit = ui.memory(|m| m.has_focus(edit_id));
@@ -1735,14 +1749,26 @@ fn home_wrapped_card(app: &mut App, ui: &mut Ui, th: &Theme, rect: Rect) -> bool
         Vec2::splat(cover),
     );
     if let Some(tex) = app.images.embedded(ui.ctx(), "appicon/aurora_256.png") {
-        theme::fill_rrect(&painter, cover_rect, 10.0, Color32::from_black_alpha(0x66));
-        paint_texture(ui, tex, cover_rect);
+        // Clip the app icon to the tile shape with the featherable rounded-rect
+        // primitive instead of drawing a dark square shadow behind the PNG's
+        // transparent rounded corners (those corners showed up as grey horns
+        // on the light theme).
+        let corner = egui::CornerRadius::same(10);
+        let shape = egui::epaint::RectShape::filled(cover_rect, corner, Color32::WHITE)
+            .with_texture(tex, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)));
+        painter
+            .with_clip_rect(cover_rect.expand(1.0))
+            .add(shape);
         theme::stroke_rrect(
             &painter,
             cover_rect.shrink(0.5),
             10.0,
             1.0,
-            Color32::from_white_alpha(0x22),
+            if th.dark {
+                Color32::from_white_alpha(0x22)
+            } else {
+                Color32::from_black_alpha(0x18)
+            },
         );
     } else {
         widgets::paint_cover(
@@ -2336,7 +2362,152 @@ fn draw_home(app: &mut App, ui: &mut Ui, rect: Rect, th: &Theme, sc: f32) {
 // Song tables
 // ---------------------------------------------------------------------------
 
-fn draw_track_head_at(ui: &Ui, th: &Theme, origin: Pos2, w: f32, show_number: bool, trailing: f32) {
+fn first_song_sort_dir(column: SongSortColumn) -> SongSortDir {
+    match column {
+        SongSortColumn::Rating => SongSortDir::Desc,
+        SongSortColumn::Title | SongSortColumn::Artist | SongSortColumn::Duration => {
+            SongSortDir::Asc
+        }
+    }
+}
+
+fn next_song_sort(current: Option<SongSort>, column: SongSortColumn) -> Option<SongSort> {
+    match current {
+        Some(sort) if sort.column == column => {
+            if sort.dir == first_song_sort_dir(column) {
+                Some(SongSort {
+                    column,
+                    dir: sort.dir.opposite(),
+                })
+            } else {
+                None
+            }
+        }
+        _ => Some(SongSort {
+            column,
+            dir: first_song_sort_dir(column),
+        }),
+    }
+}
+
+fn cmp_text_folded(a: &str, b: &str) -> std::cmp::Ordering {
+    a.trim()
+        .chars()
+        .flat_map(char::to_lowercase)
+        .cmp(b.trim().chars().flat_map(char::to_lowercase))
+}
+
+pub(crate) fn sort_songs(songs: &mut [Song], sort: SongSort, ratings: &std::collections::HashMap<String, i32>) {
+    let order = |ord: std::cmp::Ordering| {
+        if sort.dir == SongSortDir::Desc { ord.reverse() } else { ord }
+    };
+    match sort.column {
+        SongSortColumn::Title => songs.sort_by(|a, b| order(cmp_text_folded(&a.title, &b.title))),
+        SongSortColumn::Artist => songs.sort_by(|a, b| order(cmp_text_folded(&a.artist, &b.artist))),
+        SongSortColumn::Rating => songs.sort_by(|a, b| {
+            let ra = ratings.get(&a.id).copied().unwrap_or(a.user_rating);
+            let rb = ratings.get(&b.id).copied().unwrap_or(b.user_rating);
+            order(ra.cmp(&rb))
+        }),
+        SongSortColumn::Duration => songs.sort_by(|a, b| order(a.duration.cmp(&b.duration))),
+    }
+}
+
+fn paint_sort_arrow(ui: &Ui, center: Pos2, dir: SongSortDir, color: Color32) {
+    let r = 3.2;
+    let (a, b, c) = if dir == SongSortDir::Asc {
+        (
+            pos2(center.x, center.y - r),
+            pos2(center.x - r, center.y + r * 0.65),
+            pos2(center.x + r, center.y + r * 0.65),
+        )
+    } else {
+        (
+            pos2(center.x, center.y + r),
+            pos2(center.x - r, center.y - r * 0.65),
+            pos2(center.x + r, center.y - r * 0.65),
+        )
+    };
+    ui.painter()
+        .add(egui::Shape::convex_polygon(vec![a, b, c], color, Stroke::NONE));
+}
+
+fn draw_sortable_header(
+    app: &mut App,
+    ui: &mut Ui,
+    th: &Theme,
+    rect: Rect,
+    label: &str,
+    sort_key: &str,
+    column: SongSortColumn,
+    align: Align,
+) {
+    let resp = ui.interact(
+        rect,
+        ui.make_persistent_id(("track_sort_header", sort_key, column.key())),
+        Sense::click(),
+    );
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let current = app.ui.song_sort.get(sort_key).copied();
+    if resp.clicked() {
+        match next_song_sort(current, column) {
+            Some(next) => {
+                app.ui.song_sort.insert(sort_key.to_string(), next);
+            }
+            None => {
+                app.ui.song_sort.remove(sort_key);
+            }
+        }
+    }
+    let active = current.filter(|s| s.column == column);
+    let hover_t = theme::animate_hover(ui.ctx(), resp.id, resp.hovered());
+    let color = if active.is_some() {
+        th.text
+    } else {
+        theme::lerp_color(th.text_dim, th.text, hover_t)
+    };
+    let text_w = widgets::text_size(ui, label, widgets::font(13.0)).x;
+    match align {
+        Align::Max => {
+            let label_rect = if active.is_some() {
+                Rect::from_min_max(
+                    rect.min,
+                    pos2((rect.max.x - 12.0).max(rect.min.x + 1.0), rect.max.y),
+                )
+            } else {
+                rect
+            };
+            draw_row_text(ui, label_rect, label, 13.0, color, Align::Max, false, false);
+            if let Some(sort) = active {
+                paint_sort_arrow(ui, pos2(rect.right() - 5.0, rect.center().y), sort.dir, color);
+            }
+        }
+        _ => {
+            draw_row_text(ui, rect, label, 13.0, color, Align::Min, false, false);
+            if let Some(sort) = active {
+                paint_sort_arrow(
+                    ui,
+                    pos2(rect.left() + text_w + 7.0, rect.center().y),
+                    sort.dir,
+                    color,
+                );
+            }
+        }
+    }
+}
+
+fn draw_track_head_at(
+    app: &mut App,
+    ui: &mut Ui,
+    th: &Theme,
+    origin: Pos2,
+    w: f32,
+    show_number: bool,
+    trailing: f32,
+    sort_key: &str,
+) {
     let h = 38.0;
     let (artist_x, rating_x, time_x) = track_columns_trailing(w, trailing);
     let painter = ui.painter();
@@ -2362,62 +2533,62 @@ fn draw_track_head_at(ui: &Ui, th: &Theme, origin: Pos2, w: f32, show_number: bo
             false,
         );
     }
-    draw_row_text(
+    draw_sortable_header(
+        app,
         ui,
+        th,
         Rect::from_min_size(
             pos2(origin.x + 60.0, origin.y),
             vec2((artist_x - 60.0).max(10.0), h),
         ),
         "Title",
-        13.0,
-        th.text_dim,
+        sort_key,
+        SongSortColumn::Title,
         Align::Min,
-        true,
-        false,
     );
-    draw_row_text(
+    draw_sortable_header(
+        app,
         ui,
+        th,
         Rect::from_min_size(
             pos2(origin.x + artist_x, origin.y),
             vec2((rating_x - artist_x).max(10.0), h),
         ),
         "Artist",
-        13.0,
-        th.text_dim,
+        sort_key,
+        SongSortColumn::Artist,
         Align::Min,
-        true,
-        false,
     );
-    draw_row_text(
+    draw_sortable_header(
+        app,
         ui,
+        th,
         Rect::from_min_size(
             pos2(origin.x + rating_x, origin.y),
             vec2((time_x - rating_x).max(10.0), h),
         ),
         "Rating",
-        13.0,
-        th.text_dim,
+        sort_key,
+        SongSortColumn::Rating,
         Align::Min,
-        true,
-        false,
     );
     let time_right = if trailing > 0.0 && w - trailing >= time_x {
         w - trailing
     } else {
         w
     };
-    draw_row_text(
+    draw_sortable_header(
+        app,
         ui,
+        th,
         Rect::from_min_size(
             pos2(origin.x + time_x, origin.y),
             vec2((time_right - time_x).max(10.0), h),
         ),
         "Time",
-        13.0,
-        th.text_dim,
+        sort_key,
+        SongSortColumn::Duration,
         Align::Max,
-        true,
-        false,
     );
 }
 
@@ -2737,7 +2908,23 @@ fn song_table_block(
     show_track_numbers: bool,
     with_row_play: bool,
     on_play_opens_album: bool,
+    sort_key: &str,
 ) -> f32 {
+    let mut sorted_storage: Option<Vec<Song>> = None;
+    let mut sorted_arc: Option<std::sync::Arc<Vec<Song>>> = None;
+    let songs: &[Song] = if let Some(sort) = app.ui.song_sort.get(sort_key).copied() {
+        if songs.len() >= 96 {
+            sorted_arc = Some(app.sorted_songs_view(sort_key, sort, songs));
+            sorted_arc.as_deref().map(Vec::as_slice).unwrap_or(&[])
+        } else {
+            let mut sorted = songs.to_vec();
+            sort_songs(&mut sorted, sort, &app.ratings);
+            sorted_storage = Some(sorted);
+            sorted_storage.as_deref().unwrap_or(&[])
+        }
+    } else {
+        songs
+    };
     let row_h = 40.0;
     let total_h = 38.0 + songs.len() as f32 * row_h;
     let area = Rect::from_min_size(origin, vec2(w, total_h.max(38.0)));
@@ -2747,7 +2934,16 @@ fn song_table_block(
         } else {
             0.0
         };
-        draw_track_head_at(ui, th, origin, w, show_track_numbers, trailing);
+        draw_track_head_at(
+            app,
+            ui,
+            th,
+            origin,
+            w,
+            show_track_numbers,
+            trailing,
+            sort_key,
+        );
         for (i, _song) in songs.iter().enumerate() {
             let y = origin.y + 38.0 + i as f32 * row_h;
             let num = if show_track_numbers && songs[i].track > 0 {
@@ -2792,6 +2988,7 @@ fn song_table_inline(
         use_track_numbers,
         false,
         false,
+        "inline",
     );
     ui.add_space(h);
 }
@@ -2836,7 +3033,11 @@ fn draw_songs(app: &mut App, ui: &mut Ui, rect: Rect, th: &Theme, sc: f32) {
     let start = (cur - 1) * SONGS_PAGE_SIZE;
     let end = (start + SONGS_PAGE_SIZE).min(all_len);
     let slice: Vec<Song> = if start < all_len {
-        app.library_songs[start..end].to_vec()
+        if let Some(sort) = app.ui.song_sort.get("songs").copied() {
+            app.sorted_library_page(sort, start, end)
+        } else {
+            app.library_songs[start..end].to_vec()
+        }
     } else {
         Vec::new()
     };
@@ -2851,7 +3052,7 @@ fn draw_songs(app: &mut App, ui: &mut Ui, rect: Rect, th: &Theme, sc: f32) {
             };
             return draw_empty_msg(ui, origin.x, origin.y, w, msg, th);
         }
-        song_table_block(app, ui, th, origin, w, &slice, false, false, false)
+        song_table_block(app, ui, th, origin, w, &slice, false, false, false, "songs")
     });
 }
 
@@ -3145,6 +3346,7 @@ fn draw_favorites(app: &mut App, ui: &mut Ui, rect: Rect, th: &Theme, sc: f32) {
                 false,
                 false,
                 false,
+                "favorites",
             );
         }
         y - origin.y
@@ -3517,7 +3719,18 @@ fn draw_search(app: &mut App, ui: &mut Ui, rect: Rect, th: &Theme, sc: f32) {
             }
             y += draw_section_title(ui, th, x, y, "Songs");
             y += 10.0;
-            y += song_table_block(app, ui, th, pos2(x, y), w, &res.songs, false, true, true);
+            y += song_table_block(
+                app,
+                ui,
+                th,
+                pos2(x, y),
+                w,
+                &res.songs,
+                false,
+                true,
+                true,
+                "search",
+            );
         }
         y - origin.y
     });
@@ -3655,7 +3868,19 @@ fn album_detail_view(
     if aw.songs.is_empty() {
         y += draw_empty_msg(ui, x, y, w, "This album has no songs.", th);
     } else {
-        y += song_table_block(app, ui, th, pos2(x, y), w, &aw.songs, true, false, false);
+        let table_key = format!("detail:album:{}", album.id);
+        y += song_table_block(
+            app,
+            ui,
+            th,
+            pos2(x, y),
+            w,
+            &aw.songs,
+            true,
+            false,
+            false,
+            &table_key,
+        );
     }
     y - origin.y
 }
@@ -3832,24 +4057,34 @@ fn playlist_detail_view(
         };
         let use_remove = table_w < w;
         let table_top = y;
+        let table_key = format!("detail:playlist:{}", pl.id);
+        let mut sorted_entries: Vec<Song>;
+        let displayed_entries: &[Song] = if let Some(sort) = app.ui.song_sort.get(&table_key).copied() {
+            sorted_entries = pw.entries.clone();
+            sort_songs(&mut sorted_entries, sort, &app.ratings);
+            &sorted_entries
+        } else {
+            &pw.entries
+        };
         y += song_table_block(
             app,
             ui,
             th,
             pos2(x, y),
             table_w,
-            &pw.entries,
+            displayed_entries,
             false,
             false,
             false,
+            &table_key,
         );
         if use_remove {
             let rows_area = Rect::from_min_size(
                 pos2(x, table_top + 38.0),
-                vec2(w, pw.entries.len() as f32 * 40.0),
+                vec2(w, displayed_entries.len() as f32 * 40.0),
             );
             abs_ui(ui, rows_area, |ui| {
-                for idx in 0..pw.entries.len() {
+                for idx in 0..displayed_entries.len() {
                     let bs = 28.0;
                     let bx2 = x + table_w + (remove_w - bs) * 0.5;
                     let by2 = rows_area.top() + idx as f32 * 40.0 + (40.0 - bs) * 0.5;
@@ -3865,16 +4100,29 @@ fn playlist_detail_view(
                         None,
                     );
                     if resp.clicked() {
+                        let clicked_id = displayed_entries
+                            .get(idx)
+                            .map(|s| s.id.clone())
+                            .unwrap_or_default();
+                        let mut original_idx = None;
                         if let Some(detail) = app.detail.playlist.as_mut() {
-                            if idx < detail.entries.len() {
-                                detail.entries.remove(idx);
-                                detail.playlist.song_count = detail.entries.len() as i32;
+                            let oi = if clicked_id.is_empty() {
+                                (idx < detail.entries.len()).then_some(idx)
+                            } else {
+                                detail.entries.iter().position(|s| s.id == clicked_id)
+                            };
+                            if let Some(oi) = oi {
+                                if oi < detail.entries.len() {
+                                    detail.entries.remove(oi);
+                                    detail.playlist.song_count = detail.entries.len() as i32;
+                                }
+                                original_idx = Some(oi);
                             }
                         }
-                        if let Some(client) = app.client.clone() {
+                        if let (Some(client), Some(oi)) = (app.client.clone(), original_idx) {
                             let pid = pl.id.clone();
                             let tx = app.tx.clone();
-                            let rem = vec![idx as i32];
+                            let rem = vec![oi as i32];
                             std::thread::spawn(move || {
                                 let res = client.update_playlist(&pid, None, None, None, &[], &rem);
                                 let _ = tx.send(crate::state::BackendMsg::PlaylistMutation {
@@ -5189,7 +5437,19 @@ fn mix_detail_view(app: &mut App, ui: &mut Ui, th: &Theme, origin: Pos2, w: f32,
         let h = draw_empty_msg(ui, x, y, max_w, "This mix has no songs.", th);
         y += h;
     } else {
-        let h = song_table_block(app, ui, th, pos2(x, y), w, &mix.songs, true, false, false);
+        let table_key = format!("mix:{}", mix.id);
+        let h = song_table_block(
+            app,
+            ui,
+            th,
+            pos2(x, y),
+            w,
+            &mix.songs,
+            true,
+            false,
+            false,
+            &table_key,
+        );
         y += h;
     }
     y - origin.y
@@ -7348,4 +7608,74 @@ fn draw_radar(app: &mut App, ui: &mut Ui, rect: Rect, th: &Theme, sc: f32) {
         };
         ui.add_space(h.max(0.0));
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn song(id: &str, title: &str, artist: &str, duration: i32, rating: i32) -> Song {
+        Song {
+            id: id.to_string(),
+            title: title.to_string(),
+            artist: artist.to_string(),
+            duration,
+            user_rating: rating,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn sort_headers_cycle_three_states() {
+        assert_eq!(
+            next_song_sort(None, SongSortColumn::Title),
+            Some(SongSort { column: SongSortColumn::Title, dir: SongSortDir::Asc })
+        );
+        let desc = SongSort { column: SongSortColumn::Title, dir: SongSortDir::Desc };
+        assert_eq!(next_song_sort(Some(SongSort { column: SongSortColumn::Title, dir: SongSortDir::Asc }), SongSortColumn::Title), Some(desc));
+        assert_eq!(next_song_sort(Some(desc), SongSortColumn::Title), None);
+
+        assert_eq!(
+            next_song_sort(None, SongSortColumn::Rating),
+            Some(SongSort { column: SongSortColumn::Rating, dir: SongSortDir::Desc })
+        );
+        assert_eq!(
+            next_song_sort(None, SongSortColumn::Duration),
+            Some(SongSort { column: SongSortColumn::Duration, dir: SongSortDir::Asc })
+        );
+        assert_eq!(
+            next_song_sort(None, SongSortColumn::Artist),
+            Some(SongSort { column: SongSortColumn::Artist, dir: SongSortDir::Asc })
+        );
+    }
+
+    #[test]
+    fn song_sort_orders_text_rating_and_duration() {
+        let mut songs = vec![
+            song("1", "Beta", "Zed", 240, 3),
+            song("2", "alpha", "Amy", 120, 5),
+            song("3", "Gamma", "Bob", 300, 1),
+        ];
+        let mut ratings = HashMap::new();
+        ratings.insert("3".to_string(), 4);
+
+        sort_songs(&mut songs, SongSort { column: SongSortColumn::Title, dir: SongSortDir::Asc }, &ratings);
+        assert_eq!(songs.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), vec!["2", "1", "3"]);
+        sort_songs(&mut songs, SongSort { column: SongSortColumn::Title, dir: SongSortDir::Desc }, &ratings);
+        assert_eq!(songs.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), vec!["3", "1", "2"]);
+
+        sort_songs(&mut songs, SongSort { column: SongSortColumn::Artist, dir: SongSortDir::Asc }, &ratings);
+        assert_eq!(songs.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), vec!["2", "3", "1"]);
+
+        sort_songs(&mut songs, SongSort { column: SongSortColumn::Rating, dir: SongSortDir::Desc }, &ratings);
+        assert_eq!(songs.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), vec!["2", "3", "1"]);
+        sort_songs(&mut songs, SongSort { column: SongSortColumn::Rating, dir: SongSortDir::Asc }, &ratings);
+        assert_eq!(songs.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), vec!["1", "3", "2"]);
+
+        sort_songs(&mut songs, SongSort { column: SongSortColumn::Duration, dir: SongSortDir::Asc }, &ratings);
+        assert_eq!(songs.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), vec!["2", "1", "3"]);
+        sort_songs(&mut songs, SongSort { column: SongSortColumn::Duration, dir: SongSortDir::Desc }, &ratings);
+        assert_eq!(songs.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), vec!["3", "1", "2"]);
+    }
 }

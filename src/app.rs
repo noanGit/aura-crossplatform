@@ -398,7 +398,7 @@ impl App {
             paths: paths.clone(), cfg, secrets, client: None, connected: false, connecting: false, connect_error: String::new(), note: String::new(),
             route: Route::Home, section_route: "home".into(), history: vec![Route::Home], history_idx: 0,
             detail: DetailState::default(), home: HomeState::default(), home_seq: 0,
-            library_albums: vec![], library_artists: vec![], library_songs: vec![], starred: Starred2::default(),
+            library_albums: vec![], library_artists: vec![], library_songs: vec![], library_rev: 0, ratings_rev: 0, sorted_library_cache: None, song_view_cache: HashMap::new(), starred: Starred2::default(),
             albums_loaded: false, songs_loaded: false, artists_loaded: false, favorites_loaded: false, prefetch_started: false, prefetch_seq: 0,
             playlists: vec![], playlists_loaded: false, playlists_loading: false, playlists_error: String::new(),
             search: SearchState::default(), search_seq: 0,
@@ -518,6 +518,77 @@ impl App {
         });
     }
 
+    /// Returns a page slice of the library sorted by `sort`, caching the sorted
+    /// copy so repaints while sorted do not re-sort the entire library.
+    pub fn sorted_library_page(&mut self, sort: SongSort, start: usize, end: usize) -> Vec<Song> {
+        let cache_valid = self.sorted_library_cache.as_ref().is_some_and(|cache| {
+            cache.sort == sort
+                && cache.library_rev == self.library_rev
+                && cache.ratings_rev == self.ratings_rev
+        });
+        if !cache_valid {
+            let mut songs = self.library_songs.clone();
+            pages_library::sort_songs(&mut songs, sort, &self.ratings);
+            self.sorted_library_cache = Some(SortedLibraryCache {
+                sort,
+                library_rev: self.library_rev,
+                ratings_rev: self.ratings_rev,
+                songs,
+            });
+        }
+        let cache = self.sorted_library_cache.as_ref().unwrap();
+        let len = cache.songs.len();
+        let end = end.min(len);
+        let start = start.min(end);
+        cache.songs[start..end].to_vec()
+    }
+
+    fn song_slice_signature(songs: &[Song]) -> u64 {
+        let mut hash: u64 = 1469598103934665603;
+        let mix = |hash: &mut u64, bytes: &[u8]| {
+            for b in bytes {
+                *hash ^= *b as u64;
+                *hash = hash.wrapping_mul(1099511628211);
+            }
+        };
+        mix(&mut hash, &(songs.len() as u64).to_le_bytes());
+        for song in songs {
+            mix(&mut hash, song.id.as_bytes());
+            mix(&mut hash, &[0]);
+            mix(&mut hash, song.title.as_bytes());
+            mix(&mut hash, &[0]);
+            mix(&mut hash, song.artist.as_bytes());
+            mix(&mut hash, &song.duration.to_le_bytes());
+            mix(&mut hash, &song.user_rating.to_le_bytes());
+        }
+        hash
+    }
+
+    /// Returns a cached sorted copy for song tables (used for large tables so
+    /// repaints do not re-sort the same slice every frame).
+    pub fn sorted_songs_view(&mut self, key: &str, sort: SongSort, songs: &[Song]) -> Arc<Vec<Song>> {
+        let signature = Self::song_slice_signature(songs);
+        let valid = self.song_view_cache.get(key).is_some_and(|cache| {
+            cache.sort == sort
+                && cache.ratings_rev == self.ratings_rev
+                && cache.signature == signature
+        });
+        if !valid {
+            let mut sorted = songs.to_vec();
+            pages_library::sort_songs(&mut sorted, sort, &self.ratings);
+            self.song_view_cache.insert(
+                key.to_string(),
+                SortedSongsViewCache {
+                    sort,
+                    ratings_rev: self.ratings_rev,
+                    signature,
+                    songs: Arc::new(sorted),
+                },
+            );
+        }
+        self.song_view_cache.get(key).unwrap().songs.clone()
+    }
+
     pub fn refresh_home(&mut self) {
         if self.cfg.offline_mode { return; }
         if let Some(client) = self.client.clone() {
@@ -557,45 +628,164 @@ impl App {
         });
     }
 
+    fn library_cache_path(&self, server: &Server) -> PathBuf {
+        let key = format!(
+            "{}\0{}\0{}",
+            server.id.trim(),
+            server.base_url(),
+            server.username.trim()
+        );
+        let hash = md5::compute(key.as_bytes());
+        self.paths
+            .data_dir
+            .join(format!("library-{:x}.json", hash))
+    }
+
+    fn load_library_cache(&self, server: &Server) -> Option<LibraryCache> {
+        let path = self.library_cache_path(server);
+        let bytes = std::fs::read(path).ok()?;
+        serde_json::from_slice::<LibraryCache>(&bytes).ok()
+    }
+
+    fn save_library_cache(&self) {
+        let Some(server) = self.current_server() else { return; };
+        let cache = LibraryCache {
+            songs: self.library_songs.clone(),
+            albums: self.library_albums.clone(),
+        };
+        let path = self.library_cache_path(&server);
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let Ok(bytes) = serde_json::to_vec(&cache) else { return; };
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, &bytes).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
+
     pub fn start_prefetch(&mut self) {
         let Some(client) = self.client.clone() else { return; };
+        let server = client.server().clone();
         self.prefetch_seq += 1;
         let seq = self.prefetch_seq;
         self.prefetch_started = true;
         self.albums_loaded = false; self.songs_loaded = false; self.artists_loaded = false; self.favorites_loaded = false;
         self.library_albums.clear(); self.library_artists.clear(); self.library_songs.clear(); self.starred = Starred2::default();
         self.mixes_ready = false; self.mixes.clear();
+
+        // Reuse the persisted library snapshot across restarts: the cached
+        // songs/albums are available immediately and the background sync only
+        // checks recently added albums for genuinely new tracks.
+        let mut incremental = false;
+        let mut known_album_counts: HashMap<String, i32> = HashMap::new();
+        let mut known_song_ids: HashSet<String> = HashSet::new();
+        if let Some(cache) = self.load_library_cache(&server) {
+            if !cache.songs.is_empty() {
+                incremental = true;
+                known_album_counts = cache
+                    .albums
+                    .iter()
+                    .filter(|a| !a.id.is_empty())
+                    .map(|a| (a.id.clone(), a.song_count))
+                    .collect();
+                known_song_ids = cache
+                    .songs
+                    .iter()
+                    .filter(|s| !s.id.is_empty())
+                    .map(|s| s.id.clone())
+                    .collect();
+                self.library_songs = cache.songs;
+                self.library_albums = cache.albums;
+                self.songs_loaded = true;
+                self.albums_loaded = !self.library_albums.is_empty();
+            }
+        }
+        self.library_rev = self.library_rev.wrapping_add(1);
+
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             if let Ok(starred) = client.get_starred2() { let _ = tx.send(BackendMsg::StarredLoaded(starred)); } else { let _ = tx.send(BackendMsg::StarredLoaded(Starred2::default())); }
             if let Ok(artists) = client.get_artists() { let _ = tx.send(BackendMsg::ArtistsLoaded(artists)); }
             if let Ok(playlists) = client.get_playlists() { let _ = tx.send(BackendMsg::PlaylistsLoaded(Ok(playlists))); }
-            let mut offset = 0;
-            loop {
-                match client.get_album_list2("alphabeticalByName", 500, offset) {
-                    Ok(mut albums) => {
-                        let n = albums.len();
-                        let _ = tx.send(BackendMsg::AlbumsPage(std::mem::take(&mut albums)));
-                        if n < 500 { break; }
-                        offset += 500;
+            if incremental {
+                let mut known_albums = known_album_counts;
+                let mut known_songs = known_song_ids;
+                let mut new_songs: Vec<Song> = Vec::new();
+                let mut updated_albums: Vec<Album> = Vec::new();
+                let mut offset = 0;
+                loop {
+                    let albums = match client.get_album_list2_fresh("newest", 500, offset) {
+                        Ok(v) if !v.is_empty() => v,
+                        _ => break,
+                    };
+                    let n = albums.len();
+                    let mut found_change = false;
+                    for album in albums {
+                        let cached_count = known_albums.get(&album.id).copied();
+                        if cached_count == Some(album.song_count) && !album.id.is_empty() {
+                            continue;
+                        }
+                        found_change = true;
+                        if let Ok(aw) = client.get_album_fresh(&album.id) {
+                            let mut meta = aw.album;
+                            if meta.id.is_empty() {
+                                meta = album;
+                            }
+                            known_albums.insert(meta.id.clone(), meta.song_count);
+                            for song in aw.songs {
+                                if song.id.is_empty() || known_songs.insert(song.id.clone()) {
+                                    new_songs.push(song);
+                                }
+                            }
+                            updated_albums.push(meta);
+                        }
                     }
-                    Err(_) => break,
-                }
-            }
-            let _ = tx.send(BackendMsg::PrefetchAlbumsDone);
-            let mut offset = 0;
-            loop {
-                match client.search3_offset("", 0, 0, 500, 0, 0, offset) {
-                    Ok(mut res) => {
-                        let n = res.songs.len();
-                        let _ = tx.send(BackendMsg::SongsPage(std::mem::take(&mut res.songs)));
-                        if n < 500 { break; }
-                        offset += 500;
+                    if n < 500 || !found_change {
+                        break;
                     }
-                    Err(_) => break,
+                    offset += 500;
                 }
+                if !new_songs.is_empty() || !updated_albums.is_empty() {
+                    let _ = tx.send(BackendMsg::LibraryDelta {
+                        songs: new_songs,
+                        albums: updated_albums,
+                    });
+                }
+                let _ = tx.send(BackendMsg::PrefetchAlbumsDone);
+                let _ = tx.send(BackendMsg::PrefetchSongsDone { complete: true });
+            } else {
+                let mut albums_complete = true;
+                let mut offset = 0;
+                loop {
+                    match client.get_album_list2("alphabeticalByName", 500, offset) {
+                        Ok(mut albums) => {
+                            let n = albums.len();
+                            let _ = tx.send(BackendMsg::AlbumsPage(std::mem::take(&mut albums)));
+                            if n < 500 { break; }
+                            offset += 500;
+                        }
+                        Err(_) => { albums_complete = false; break; }
+                    }
+                }
+                let _ = tx.send(BackendMsg::PrefetchAlbumsDone);
+                let mut songs_complete = true;
+                let mut offset = 0;
+                loop {
+                    match client.search3_offset("", 0, 0, 500, 0, 0, offset) {
+                        Ok(mut res) => {
+                            let n = res.songs.len();
+                            let _ = tx.send(BackendMsg::SongsPage(std::mem::take(&mut res.songs)));
+                            if n < 500 { break; }
+                            offset += 500;
+                        }
+                        Err(_) => { songs_complete = false; break; }
+                    }
+                }
+                let _ = tx.send(BackendMsg::PrefetchSongsDone {
+                    complete: albums_complete && songs_complete,
+                });
             }
-            let _ = tx.send(BackendMsg::PrefetchSongsDone);
             let _ = seq;
         });
     }
@@ -922,6 +1112,7 @@ impl App {
     pub fn set_rating(&mut self, song: &Song, rating: i32) {
         let r = rating.clamp(0, 5);
         self.ratings.insert(song.id.clone(), r);
+        self.ratings_rev = self.ratings_rev.wrapping_add(1);
         if let Some(client) = self.client.clone() { let id = song.id.clone(); std::thread::spawn(move || { let _ = client.set_rating(&id, r); }); }
     }
     pub fn toggle_album_favorite(&mut self, album: &Album) {
@@ -1035,14 +1226,14 @@ impl App {
     fn logout_cleanup(&mut self) {
         self.connected = false; self.connecting = false; self.client = None; self.images.configure(self.paths.clone(), None);
         self.audio.stop(); self.playing = false; self.current_song = None; self.queue.clear(); self.queue_pos = 0;
-        self.library_albums.clear(); self.library_artists.clear(); self.library_songs.clear(); self.starred = Starred2::default();
+        self.library_albums.clear(); self.library_artists.clear(); self.library_songs.clear(); self.library_rev = self.library_rev.wrapping_add(1); self.starred = Starred2::default();
         self.home = HomeState::default(); self.playlists.clear(); self.playlists_loaded = false; self.prefetch_started = false;
         self.route = Route::Home; self.history = vec![Route::Home]; self.history_idx = 0;
     }
     pub fn logout(&mut self) {
         self.connected = false; self.connecting = false; self.client = None; self.images.configure(self.paths.clone(), None);
         self.audio.stop(); self.playing = false; self.current_song = None; self.queue.clear(); self.queue_pos = 0;
-        self.library_albums.clear(); self.library_artists.clear(); self.library_songs.clear(); self.starred = Starred2::default();
+        self.library_albums.clear(); self.library_artists.clear(); self.library_songs.clear(); self.library_rev = self.library_rev.wrapping_add(1); self.starred = Starred2::default();
         self.home = HomeState::default(); self.playlists.clear(); self.playlists_loaded = false; self.prefetch_started = false;
         self.route = Route::Home; self.history = vec![Route::Home]; self.history_idx = 0;
         self.cfg.current_server.clear(); self.persist_config();
@@ -1155,6 +1346,15 @@ impl App {
         for sub in ["api", "covers"] {
             let dir = self.paths.cache_dir.join(sub);
             if let Ok(rd) = std::fs::read_dir(&dir) { for e in rd.flatten() { let p = e.path(); if p.is_dir() { let _ = std::fs::remove_dir_all(p); } else { let _ = std::fs::remove_file(p); } } }
+        }
+        if let Ok(rd) = std::fs::read_dir(&self.paths.data_dir) {
+            for e in rd.flatten() {
+                let name = e.file_name();
+                let name = name.to_string_lossy();
+                if name.starts_with("library-") && name.ends_with(".json") {
+                    let _ = std::fs::remove_file(e.path());
+                }
+            }
         }
         self.images.clear_cover_memory();
         self.note = "Cache cleared.".into();
@@ -2023,9 +2223,36 @@ impl App {
                     match res { Ok(p) => { self.playlists = p; self.playlists_loaded = true; self.playlists_error.clear(); }, Err(e) => { self.playlists_error = e; } }
                 }
                 BackendMsg::AlbumsPage(mut a) => { self.library_albums.append(&mut a); }
+                BackendMsg::LibraryDelta { songs, albums } => {
+                    for album in albums {
+                        if !album.id.is_empty() {
+                            if let Some(existing) = self.library_albums.iter_mut().find(|a| a.id == album.id) {
+                                *existing = album;
+                                continue;
+                            }
+                        }
+                        self.library_albums.push(album);
+                    }
+                    let mut known: HashSet<String> = self.library_songs.iter().map(|s| s.id.clone()).filter(|id| !id.is_empty()).collect();
+                    for song in songs {
+                        if song.id.is_empty() || known.insert(song.id.clone()) {
+                            self.library_songs.push(song);
+                        }
+                    }
+                    self.library_rev = self.library_rev.wrapping_add(1);
+                }
                 BackendMsg::PrefetchAlbumsDone => { self.albums_loaded = true; }
-                BackendMsg::SongsPage(mut s) => { self.library_songs.append(&mut s); }
-                BackendMsg::PrefetchSongsDone => { self.songs_loaded = true; self.generate_mixes(); }
+                BackendMsg::SongsPage(mut s) => {
+                    self.library_songs.append(&mut s);
+                    self.library_rev = self.library_rev.wrapping_add(1);
+                }
+                BackendMsg::PrefetchSongsDone { complete } => {
+                    self.songs_loaded = true;
+                    self.generate_mixes();
+                    if complete {
+                        self.save_library_cache();
+                    }
+                }
                 BackendMsg::SearchDone { seq, query, result } => {
                     if seq == self.search_seq && query == self.search.query {
                         self.search.loading = false; self.search.loaded = true;
@@ -2629,7 +2856,7 @@ impl App {
             ui,
             Pos2::new(rect.min.x + pad, title_y + 93.0),
             19.0,
-            19.0,
+            22.0,
             Color32::from_rgb(0xA9,0xA9,0xB2),
         );
         widgets::paint_text_wrapped(ui, Rect::from_min_size(Pos2::new(rect.min.x + pad, title_y + 140.0), Vec2::new(panel_w - pad * 2.0, 90.0)), "Your library. Your server.\nNothing in between.", widgets::font(18.0), Color32::from_rgb(0xA9,0xA9,0xB2), egui::Align2::LEFT_TOP);

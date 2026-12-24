@@ -470,7 +470,7 @@ fn draw_sidebar_inner(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
         ui,
         Pos2::new(brand_x, brand_top + sub_y),
         11.0,
-        11.0,
+        13.0,
         theme.text_dim,
     );
 
@@ -1240,8 +1240,14 @@ fn artist_line(
 }
 
 pub fn draw_player_bar(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
-    // The player bar always uses the dark palette, even in light appearance.
-    let theme = app.theme().dark_theme();
+    // The player bar follows the active appearance: dark #111 in dark mode,
+    // #E5E5E5 in light mode, with matching foreground colours.
+    let theme = app.theme();
+    let bar_bg = if theme.dark {
+        Color32::from_rgba_unmultiplied(0x11, 0x11, 0x11, 0xFA)
+    } else {
+        Color32::from_rgb(0xE5, 0xE5, 0xE5)
+    };
     let w = rect.width();
     let h = rect.height();
     if w <= 1.0 || h <= 1.0 {
@@ -1250,11 +1256,7 @@ pub fn draw_player_bar(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
 
     stable_scope(ui, rect, "aura_player_bar", |ui| {
         let painter = ui.painter().with_clip_rect(rect);
-        painter.rect_filled(
-            rect,
-            0.0,
-            Color32::from_rgba_unmultiplied(0x11, 0x11, 0x11, 0xFA),
-        );
+        painter.rect_filled(rect, 0.0, bar_bg);
         painter.rect_filled(
             Rect::from_min_max(
                 Pos2::new(rect.left(), rect.top()),
