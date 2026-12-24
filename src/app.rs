@@ -288,8 +288,8 @@ fn radar_fold_name(s: &str) -> String {
     s.trim().to_lowercase().split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-const RADAR_MAX_WORKERS: usize = 8;
-const RADAR_REQUEST_INTERVAL: Duration = Duration::from_millis(60);
+const RADAR_MAX_WORKERS: usize = 4;
+const RADAR_REQUEST_INTERVAL: Duration = Duration::from_millis(120);
 
 #[derive(Clone)]
 struct RadarRateLimiter {
@@ -315,6 +315,53 @@ impl RadarRateLimiter {
     }
 }
 
+fn radar_json_get(
+    client: &reqwest::blocking::Client,
+    limiter: &RadarRateLimiter,
+    url: &str,
+) -> Result<serde_json::Value, String> {
+    let mut last_err = String::new();
+    for attempt in 0..3u64 {
+        limiter.wait();
+        let parsed = (|| -> Result<serde_json::Value, String> {
+            let resp = client
+                .get(url)
+                .header("Accept", "application/json")
+                .send()
+                .map_err(|e| e.to_string())?;
+            let status = resp.status();
+            let body = resp.text().map_err(|e| e.to_string())?;
+            if !status.is_success() {
+                return Err(format!("HTTP {}", status.as_u16()));
+            }
+            let value: serde_json::Value =
+                serde_json::from_str(&body).map_err(|e| format!("decode: {}", e))?;
+            if let Some(err) = value.get("error") {
+                let msg = err
+                    .get("message")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Deezer error");
+                return Err(msg.to_string());
+            }
+            Ok(value)
+        })();
+        match parsed {
+            Ok(value) => return Ok(value),
+            Err(e) => {
+                last_err = e;
+                if attempt < 2 {
+                    std::thread::sleep(Duration::from_millis(300 * (attempt + 1)));
+                }
+            }
+        }
+    }
+    Err(last_err)
+}
+
+fn radar_release_date(released: &str) -> Option<chrono::NaiveDate> {
+    chrono::NaiveDate::parse_from_str(released.get(..10)?, "%Y-%m-%d").ok()
+}
+
 fn fetch_radar_artist(
     client: &reqwest::blocking::Client,
     limiter: &RadarRateLimiter,
@@ -324,48 +371,120 @@ fn fetch_radar_artist(
     unf_ids: &HashSet<String>,
     cutoff: chrono::NaiveDate,
     today: chrono::NaiveDate,
-) -> Option<(String, Vec<RadarRelease>)> {
-    // Search artist id on Deezer.
-    limiter.wait();
-    let search_url = format!("https://api.deezer.com/search/artist?q={}&limit=5", urlencode_query(name));
-    let search_json: serde_json::Value = client.get(&search_url).send().and_then(|r| r.json()).ok()?;
-    let mut artist_id: Option<String> = None;
-    if let Some(data) = search_json.get("data").and_then(|v| v.as_array()) {
-        for hit in data {
-            let hit_name = hit.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            if radar_fold_name(hit_name) == key {
-                artist_id = hit.get("id").and_then(|v| v.as_i64()).map(|v| v.to_string());
-                break;
-            }
+) -> Result<Option<(String, Vec<RadarRelease>)>, String> {
+    // Search the artist on Deezer. When several artists share the exact same
+    // name, pick the one with the most fans (lowest id on ties) so repeated
+    // refreshes resolve to the same discography instead of following whatever
+    // order the search API returned that minute.
+    let search_url = format!(
+        "https://api.deezer.com/search/artist?q={}&limit=10",
+        urlencode_query(name)
+    );
+    let search_json = radar_json_get(client, limiter, &search_url)?;
+    let Some(data) = search_json.get("data").and_then(|v| v.as_array()) else {
+        return Err("Deezer empty artist search".into());
+    };
+    let mut best_id: i64 = 0;
+    let mut best_fans: i64 = -1;
+    for hit in data {
+        let hit_name = hit.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        if radar_fold_name(hit_name) != key {
+            continue;
+        }
+        let Some(id) = hit.get("id").and_then(|v| v.as_i64()) else {
+            continue;
+        };
+        let fans = hit.get("nb_fan").and_then(|v| v.as_i64()).unwrap_or(0);
+        if fans > best_fans || (fans == best_fans && (best_id == 0 || id < best_id)) {
+            best_fans = fans;
+            best_id = id;
         }
     }
-    let aid = artist_id?;
-    if unf_ids.contains(&aid) { return None; }
-    limiter.wait();
+    if best_id == 0 {
+        return Ok(None);
+    }
+    let aid = best_id.to_string();
+    if unf_ids.contains(&aid) {
+        return Ok(None);
+    }
     let albums_url = format!("https://api.deezer.com/artist/{}/albums?limit=300", aid);
-    let albums_json: serde_json::Value = client.get(&albums_url).send().and_then(|r| r.json()).ok()?;
+    let albums_json = radar_json_get(client, limiter, &albums_url)?;
+    let Some(albums_data) = albums_json.get("data").and_then(|v| v.as_array()) else {
+        return Err("Deezer empty discography".into());
+    };
     let mut found: Vec<(String, RadarRelease)> = Vec::new();
-    if let Some(data) = albums_json.get("data").and_then(|v| v.as_array()) {
-        for al in data {
-            let rel = al.get("release_date").and_then(|v| v.as_str()).unwrap_or("").to_string();
-            if rel.len() < 10 { continue; }
-            let Ok(date) = chrono::NaiveDate::parse_from_str(&rel[..10], "%Y-%m-%d") else { continue; };
-            if date < cutoff || date > today + chrono::Duration::days(1) { continue; }
-            let id = al.get("id").and_then(|v| v.as_i64()).map(|v| v.to_string()).unwrap_or_default();
-            if id.is_empty() || hidden.contains(&id) { continue; }
-            let title = al.get("title").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
-            let kind = match al.get("record_type").and_then(|v| v.as_str()).unwrap_or("album").to_lowercase().as_str() {
-                "single" => "single", "ep" => "ep", "compile" => "compile", _ => "album",
-            }.to_string();
-            let cover = al.get("cover_medium").or_else(|| al.get("cover_big")).and_then(|v| v.as_str()).unwrap_or("").to_string();
-            let link = al.get("link").and_then(|v| v.as_str()).unwrap_or("").to_string();
-            found.push((rel.clone(), RadarRelease {
-                id, title, artist_name: name.to_string(), artist_id: aid.clone(), released: rel, kind, cover, link, in_library: false, lacking: 0,
-            }));
+    for al in albums_data {
+        let rel = al
+            .get("release_date")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let Some(date) = radar_release_date(&rel) else {
+            continue;
+        };
+        if date < cutoff || date > today + chrono::Duration::days(1) {
+            continue;
         }
+        let id = al
+            .get("id")
+            .and_then(|v| v.as_i64())
+            .map(|v| v.to_string())
+            .unwrap_or_default();
+        if id.is_empty() || hidden.contains(&id) {
+            continue;
+        }
+        let title = al
+            .get("title")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let kind = match al
+            .get("record_type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("album")
+            .to_lowercase()
+            .as_str()
+        {
+            "single" => "single",
+            "ep" => "ep",
+            "compile" => "compile",
+            _ => "album",
+        }
+        .to_string();
+        let cover = al
+            .get("cover_medium")
+            .or_else(|| al.get("cover_big"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let link = al
+            .get("link")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        found.push((
+            rel.clone(),
+            RadarRelease {
+                id,
+                title,
+                artist_name: name.to_string(),
+                artist_id: aid.clone(),
+                released: rel,
+                kind,
+                cover,
+                link,
+                in_library: false,
+                lacking: 0,
+            },
+        ));
     }
-    found.sort_by(|a, b| b.0.cmp(&a.0));
-    Some((aid, found.into_iter().map(|(_, rel)| rel).collect()))
+    found.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then(a.1.title.to_lowercase().cmp(&b.1.title.to_lowercase()))
+            .then(a.1.id.cmp(&b.1.id))
+    });
+    Ok(Some((aid, found.into_iter().map(|(_, rel)| rel).collect())))
 }
 
 fn fetch_radar_releases(
@@ -374,6 +493,7 @@ fn fetch_radar_releases(
     records: &[PlayRecord],
     hidden: &HashSet<String>,
     unfollowed: &[ArtistRef],
+    previous: &[RadarRelease],
 ) -> Result<(Vec<RadarRelease>, HashSet<String>), String> {
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(15))
@@ -419,7 +539,8 @@ fn fetch_radar_releases(
             .min(artists.len());
         let limiter = RadarRateLimiter::new(RADAR_REQUEST_INTERVAL);
         let next_idx = AtomicUsize::new(0);
-        let (result_tx, result_rx) = mpsc::channel::<(usize, Option<(String, Vec<RadarRelease>)>)>();
+        type ArtistResult = Result<Option<(String, Vec<RadarRelease>)>, String>;
+        let (result_tx, result_rx) = mpsc::channel::<(usize, ArtistResult)>();
         std::thread::scope(|scope| {
             for _ in 0..workers {
                 let client = client.clone();
@@ -449,25 +570,80 @@ fn fetch_radar_releases(
             }
         });
         drop(result_tx);
-        let mut fetched: Vec<Option<(String, Vec<RadarRelease>)>> =
+        let mut fetched: Vec<Option<ArtistResult>> =
             (0..artists.len()).map(|_| None).collect();
         for (idx, res) in result_rx {
             if let Some(slot) = fetched.get_mut(idx) {
-                *slot = res;
+                *slot = Some(res);
             }
         }
+        let mut seen_ids: HashSet<String> = HashSet::new();
+        let mut answered = 0usize;
         // Apply per-artist caps in the original deterministic artist order.
-        for (aid, found) in fetched.into_iter().flatten() {
-            let used = *per_artist.get(&aid).unwrap_or(&0);
-            if used >= 3 { continue; }
-            let cap = 3 - used;
-            for rel in found.into_iter().take(cap) {
-                *per_artist.entry(aid.clone()).or_insert(0) += 1;
-                releases.push(rel);
+        // On a transient fetch error, keep that artist's previous releases so
+        // one failed request does not change the list size between refreshes.
+        for (idx, item) in fetched.into_iter().enumerate() {
+            let (key, _) = &artists[idx];
+            match item {
+                Some(Ok(Some((aid, found)))) => {
+                    answered += 1;
+                    for rel in found {
+                        if seen_ids.contains(&rel.id) { continue; }
+                        let used = *per_artist.get(&aid).unwrap_or(&0);
+                        if used >= 3 { break; }
+                        seen_ids.insert(rel.id.clone());
+                        per_artist.insert(aid.clone(), used + 1);
+                        releases.push(rel);
+                    }
+                }
+                Some(Ok(None)) => {
+                    answered += 1;
+                }
+                _ => {
+                    let mut prevs: Vec<&RadarRelease> = previous
+                        .iter()
+                        .filter(|r| {
+                            radar_fold_name(&r.artist_name) == *key
+                                && !hidden.contains(&r.id)
+                                && (r.artist_id.is_empty() || !unf_ids.contains(&r.artist_id))
+                                && radar_release_date(&r.released)
+                                    .map(|d| d >= cutoff && d <= today + chrono::Duration::days(1))
+                                    .unwrap_or(false)
+                        })
+                        .collect();
+                    prevs.sort_by(|a, b| {
+                        b.released
+                            .cmp(&a.released)
+                            .then(a.title.to_lowercase().cmp(&b.title.to_lowercase()))
+                            .then(a.id.cmp(&b.id))
+                    });
+                    for rel in prevs {
+                        if seen_ids.contains(&rel.id) { continue; }
+                        let aid = if rel.artist_id.is_empty() {
+                            key.clone()
+                        } else {
+                            rel.artist_id.clone()
+                        };
+                        let used = *per_artist.get(&aid).unwrap_or(&0);
+                        if used >= 3 { break; }
+                        seen_ids.insert(rel.id.clone());
+                        per_artist.insert(aid, used + 1);
+                        releases.push(rel.clone());
+                    }
+                }
             }
+        }
+        if answered == 0 {
+            return Err("Deezer couldn't be reached".into());
         }
     }
-    releases.sort_by(|a, b| b.released.cmp(&a.released).then(a.artist_name.to_lowercase().cmp(&b.artist_name.to_lowercase())).then(a.title.cmp(&b.title)));
+    releases.sort_by(|a, b| {
+        b.released
+            .cmp(&a.released)
+            .then(a.artist_name.to_lowercase().cmp(&b.artist_name.to_lowercase()))
+            .then(a.title.cmp(&b.title))
+            .then(a.id.cmp(&b.id))
+    });
     // Match known album titles in the local library.
     let mut in_library: HashSet<String> = HashSet::new();
     let local_albums: Vec<(String, String)> = albums.iter().map(|a| (radar_fold_name(&a.name), radar_fold_name(&a.artist))).collect();
@@ -481,7 +657,6 @@ fn fetch_radar_releases(
     }
     Ok((releases, in_library))
 }
-
 fn urlencode_query(s: &str) -> String {
     let mut out = String::new();
     for b in s.bytes() {
@@ -2230,8 +2405,9 @@ impl App {
         self.radar_hidden = data.hidden;
         self.radar_unfollowed = data.unfollowed;
         self.radar_loaded = data.loaded;
-        self.radar_loading = false;
-        self.radar_error.clear();
+        if !self.radar_loading {
+            self.radar_error.clear();
+        }
         self.radar_track_lists.clear(); self.radar_track_loading.clear(); self.radar_track_errors.clear();
     }
 
@@ -2294,8 +2470,9 @@ impl App {
         let records = self.history_records.clone();
         let hidden = self.radar_hidden.clone();
         let unfollowed = self.radar_unfollowed.clone();
+        let previous = self.radar_releases.clone();
         std::thread::spawn(move || {
-            let result = fetch_radar_releases(&songs, &albums, &records, &hidden, &unfollowed);
+            let result = fetch_radar_releases(&songs, &albums, &records, &hidden, &unfollowed, &previous);
             let _ = tx.send(BackendMsg::RadarRefreshDone { result });
         });
     }
@@ -2925,6 +3102,9 @@ impl App {
             return;
         }
         let bg_tint = self.current_bg_tint(ui.ctx());
+        self.ui.page_bg_tint = bg_tint;
+        self.ui.page_bg_top = full_screen.min.y;
+        self.ui.page_bg_height = full_screen.height().max(1.0);
         theme::draw_background_with_tint(ui, &theme, &self.cfg, bg_tint);
         let topbar_h = crate::titlebar::height(ui.ctx(), self.cfg.mac_titlebar);
         let screen = Rect::from_min_max(

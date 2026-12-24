@@ -1357,7 +1357,14 @@ pub fn draw_player_bar(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
         };
 
         let cover_x = info_left;
-        let cy = rect.top() + (h - cover_size) / 2.0;
+        // When the bar is height-constrained (window shorter than 620px), the
+        // left artwork sits flush with the top edge instead of leaving a top
+        // gap; the regular bar keeps it vertically centred.
+        let cy = if h < theme::PLAYER_H {
+            rect.top()
+        } else {
+            rect.top() + (h - cover_size) / 2.0
+        };
         let cover_rect = Rect::from_min_size(Pos2::new(cover_x, cy), Vec2::splat(cover_size));
         if show_cover {
             theme::fill_rrect(

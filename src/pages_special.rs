@@ -1434,15 +1434,22 @@ fn draw_settings(app: &mut App, ui: &mut egui::Ui, rect: Rect) {
         return;
     }
     let pane = app.ui.settings_pane.clone();
-    let changed = in_clip_bleed(ui, pane_rect, |ui| {
+    // Keep the pane content width unchanged but extend the ScrollArea's outer
+    // rect to the page/viewport right edge so its floating scrollbar sits
+    // flush against the window edge like the library pages.
+    let pane_scroll_rect = Rect::from_min_max(
+        pane_rect.min,
+        Pos2::new(rect.right().max(pane_rect.left()), pane_rect.max.y),
+    );
+    let pane_content_w = (pane_rect.width() - 24.0).max(60.0);
+    let changed = in_clip_bleed(ui, pane_scroll_rect, |ui| {
         egui::ScrollArea::vertical()
             .id_salt(format!("settings:pane:{}", pane))
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing = Vec2::ZERO;
                 // Go scrollArea reserves an 8px bar + 6px gutter on the right.
-                ui.set_max_width((ui.available_width() - 24.0).max(60.0));
-                let _ = ui.available_width();
+                ui.set_max_width(pane_content_w);
                 match pane.as_str() {
                     "playback" => pane_playback(app, ui, &theme),
                     "lyrics" => pane_lyrics(app, ui, &theme),
@@ -4585,15 +4592,7 @@ fn dl_song_for_job(app: &App, job: &DownloadJob, meta_by_id: &HashMap<String, Dl
 
 /// Go trackColumnsWithTrailing(W, 0): returns (artistX, ratingX, timeX).
 fn dl_track_columns(w: f32) -> (f32, f32, f32) {
-    let time_x = w - 52.0;
-    let mut rating_x = time_x - 92.0;
-    let mut artist_x = rating_x - 200.0;
-    if artist_x < 250.0 {
-        artist_x = 220.0_f32.max(w * 0.35);
-        rating_x = artist_x + 110.0_f32.max((time_x - artist_x) * 0.45);
-        rating_x = rating_x.min(time_x - 70.0);
-    }
-    (artist_x, rating_x, time_x)
+    crate::pages_library::track_columns_trailing(w, 0.0)
 }
 
 fn draw_star(painter: &egui::Painter, center: Pos2, radius: f32, color: Color32) {
@@ -4619,68 +4618,38 @@ fn clear_download_delete_confirm(ui: &egui::Ui, app: &mut App) {
 }
 
 fn draw_downloaded_table(app: &mut App, ui: &mut egui::Ui, theme: &Theme, songs: &[Song]) {
+    // Sort the downloaded songs with the same cycling column headers as the
+    // library track tables.
+    let mut sorted_storage: Vec<Song>;
+    let songs: &[Song] = if let Some(sort) = app.ui.song_sort.get("downloads").copied() {
+        sorted_storage = songs.to_vec();
+        crate::pages_library::sort_songs(&mut sorted_storage, sort, &app.ratings);
+        &sorted_storage
+    } else {
+        songs
+    };
     let w = ui.available_width().max(160.0);
     let (artist_x, rating_x, time_x) = dl_track_columns(w);
 
-    // Table header (38px, top/bottom hairlines)
+    // Allocate the 38px header row in the flow; when it scrolls above the
+    // viewport top it is repainted pinned at the viewport top after the rows.
     let (_, head) = ui.allocate_space(Vec2::new(w, 38.0));
-    let hp = ui.painter().clone();
-    hp.rect_filled(
-        Rect::from_min_max(head.left_top(), Pos2::new(head.right(), head.top() + 1.0)),
-        0.0,
-        theme::surface_alpha(theme, 0x14),
-    );
-    hp.rect_filled(
-        Rect::from_min_max(
-            Pos2::new(head.left(), head.bottom() - 1.0),
-            head.right_bottom(),
-        ),
-        0.0,
-        theme::surface_alpha(theme, 0x14),
-    );
-    let hrect = |x0: f32, x1: f32| {
-        Rect::from_min_max(
-            Pos2::new(head.left() + x0, head.top()),
-            Pos2::new(head.left() + x1.max(x0 + 1.0), head.bottom()),
-        )
-    };
-    let hfont = widgets::font(13.0);
-    widgets::paint_text(
-        ui,
-        hrect(60.0, artist_x),
-        "Title",
-        hfont.clone(),
-        theme.text_dim,
-        Align2::LEFT_CENTER,
-        true,
-    );
-    widgets::paint_text(
-        ui,
-        hrect(artist_x, rating_x),
-        "Artist",
-        hfont.clone(),
-        theme.text_dim,
-        Align2::LEFT_CENTER,
-        true,
-    );
-    widgets::paint_text(
-        ui,
-        hrect(rating_x, time_x),
-        "Rating",
-        hfont.clone(),
-        theme.text_dim,
-        Align2::LEFT_CENTER,
-        true,
-    );
-    widgets::paint_text(
-        ui,
-        hrect(time_x, w),
-        "Time",
-        hfont,
-        theme.text_dim,
-        Align2::RIGHT_CENTER,
-        true,
-    );
+    let viewport_top = ui.clip_rect().top() + ui.visuals().clip_rect_margin;
+    let table_bottom = head.bottom() + songs.len() as f32 * 40.0;
+    let sticky_header = head.top() < viewport_top - 0.5
+        && table_bottom > viewport_top + 38.0;
+    if !sticky_header {
+        crate::pages_library::draw_track_head_at(
+            app,
+            ui,
+            theme,
+            head.min,
+            w,
+            false,
+            0.0,
+            "downloads",
+        );
+    }
 
     let mut play_idx: Option<usize> = None;
     let mut fav_song: Option<Song> = None;
@@ -4916,6 +4885,22 @@ fn draw_downloaded_table(app: &mut App, ui: &mut egui::Ui, theme: &Theme, songs:
     }
     if let Some((song, r)) = rate_change {
         app.set_rating(&song, r);
+    }
+    if sticky_header {
+        let header_rect =
+            Rect::from_min_size(Pos2::new(head.left(), viewport_top), Vec2::new(w, 38.0));
+        let bg = crate::pages_library::sticky_track_header_bg(app, theme, viewport_top);
+        ui.painter().rect_filled(header_rect, 0.0, bg);
+        crate::pages_library::draw_track_head_at(
+            app,
+            ui,
+            theme,
+            header_rect.min,
+            w,
+            false,
+            0.0,
+            "downloads",
+        );
     }
 }
 
@@ -5216,15 +5201,23 @@ fn draw_downloads(app: &mut App, ui: &mut egui::Ui, rect: Rect) {
         }
     }
 
-    in_clip_bleed(ui, body, |ui| {
+    // Extend the scroll viewport to the page/viewport right edge so the
+    // floating scrollbar is flush right; the content keeps its original
+    // inset and width.
+    let downloads_scroll_rect = Rect::from_min_max(
+        body.min,
+        Pos2::new(rect.right().max(body.left()), body.max.y),
+    );
+    let downloads_content_w = (body.width() - 24.0).max(160.0);
+    in_clip_bleed(ui, downloads_scroll_rect, |ui| {
         egui::ScrollArea::vertical()
             .id_salt("page:downloads")
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing = Vec2::ZERO;
                 // Go scrollArea reserves an 8px bar + 6px gutter on the right.
-                ui.set_max_width((ui.available_width() - 24.0).max(160.0));
-                let w = ui.available_width().max(160.0);
+                ui.set_max_width(downloads_content_w);
+                let w = downloads_content_w;
 
                 // Data: app.downloads is authoritative; fall back to Go's
                 // downloads.json when the app has not loaded it yet.

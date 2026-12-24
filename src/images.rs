@@ -10,14 +10,18 @@ use crate::api::SubsonicClient;
 use crate::model::{cover_file_name, Paths};
 
 /// Keep the on-disk cache in a few canonical sizes, while uploading textures
-/// resampled to their exact physical display size.
+/// resampled to their exact physical display size. Large covers fetch a
+/// higher-resolution source (e.g. 640px for a 332px detail cover, 1024px for
+/// full-size Now Playing artwork) and downsample locally: requesting the exact
+/// display size from the server yields a hard, visibly compressed JPEG near
+/// 1:1, while area-averaging a larger source removes those artifacts.
 fn canonical_cover_size(display_px: i32) -> i32 {
     let disk = display_px.clamp(48, 1024);
     match disk {
-        60..=90 => 72,
-        300..=360 => 340,
-        600..=680 => 640,
-        other => other,
+        0..=90 => 72,
+        91..=180 => 168,
+        181..=400 => 640,
+        _ => 1024,
     }
 }
 

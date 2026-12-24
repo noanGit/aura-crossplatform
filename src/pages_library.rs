@@ -469,7 +469,7 @@ fn paint_heart_filled(painter: &Painter, rect: Rect, color: Color32) {
     painter.add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
 }
 
-fn track_columns_trailing(w: f32, trailing: f32) -> (f32, f32, f32) {
+pub(crate) fn track_columns_trailing(w: f32, trailing: f32) -> (f32, f32, f32) {
     let time_w = 52.0;
     let rating_w = 92.0;
     let artist_w = 200.0;
@@ -2728,7 +2728,42 @@ fn draw_sortable_header(
     }
 }
 
-fn draw_track_head_at(
+/// Solid backdrop for a pinned track-table header. It approximates the page
+/// background at the header's screen y (including the detail-page tint) so
+/// rows scrolling underneath don't show through the pinned header.
+pub(crate) fn sticky_track_header_bg(app: &App, th: &Theme, y: f32) -> Color32 {
+    let mut r = if th.dark { 0x12 } else { th.base.r() } as f32;
+    let mut g = if th.dark { 0x12 } else { th.base.g() } as f32;
+    let mut b = if th.dark { 0x12 } else { th.base.b() } as f32;
+    if th.dark {
+        if let Some(tint) = app.ui.page_bg_tint {
+            let tint_h = 640.0_f32.min(app.ui.page_bg_height.max(1.0));
+            let rel_y = (y - app.ui.page_bg_top).max(0.0);
+            if rel_y < tint_h {
+                let mid = tint_h * 0.45;
+                let s = rel_y / mid;
+                let a = if s <= 1.0 {
+                    1.0 - 0.45 * s
+                } else {
+                    let s2 = (s - 1.0).clamp(0.0, 1.0);
+                    0.55 * (1.0 - s2)
+                };
+                let a = a.clamp(0.0, 1.0);
+                r += (tint.r() as f32 - r) * a;
+                g += (tint.g() as f32 - g) * a;
+                b += (tint.b() as f32 - b) * a;
+            }
+        }
+    }
+    Color32::from_rgba_unmultiplied(
+        r.round().clamp(0.0, 255.0) as u8,
+        g.round().clamp(0.0, 255.0) as u8,
+        b.round().clamp(0.0, 255.0) as u8,
+        0xF5,
+    )
+}
+
+pub(crate) fn draw_track_head_at(
     app: &mut App,
     ui: &mut Ui,
     th: &Theme,
@@ -3158,22 +3193,27 @@ fn song_table_block(
     let row_h = 40.0;
     let total_h = 38.0 + songs.len() as f32 * row_h;
     let area = Rect::from_min_size(origin, vec2(w, total_h.max(38.0)));
+    let viewport_top = ui.clip_rect().top() + ui.visuals().clip_rect_margin;
+    let sticky_header = origin.y < viewport_top - 0.5
+        && origin.y + total_h > viewport_top + 38.0;
     abs_ui(ui, area, |ui| {
         let trailing = if with_row_play {
             track_play_button_size(row_h) + 22.0
         } else {
             0.0
         };
-        draw_track_head_at(
-            app,
-            ui,
-            th,
-            origin,
-            w,
-            show_track_numbers,
-            trailing,
-            sort_key,
-        );
+        if !sticky_header {
+            draw_track_head_at(
+                app,
+                ui,
+                th,
+                origin,
+                w,
+                show_track_numbers,
+                trailing,
+                sort_key,
+            );
+        }
         for (i, _song) in songs.iter().enumerate() {
             let y = origin.y + 38.0 + i as f32 * row_h;
             let num = if show_track_numbers && songs[i].track > 0 {
@@ -3193,6 +3233,24 @@ fn song_table_block(
                 show_track_numbers,
                 with_row_play,
                 on_play_opens_album,
+            );
+        }
+        if sticky_header {
+            // Keep the sortable column header visible while the table scrolls
+            // underneath it, pinned to the top of the scroll viewport.
+            let header_origin = pos2(origin.x, viewport_top);
+            let header_rect = Rect::from_min_size(header_origin, vec2(w, 38.0));
+            let bg = sticky_track_header_bg(app, th, viewport_top);
+            ui.painter().rect_filled(header_rect, 0.0, bg);
+            draw_track_head_at(
+                app,
+                ui,
+                th,
+                header_origin,
+                w,
+                show_track_numbers,
+                trailing,
+                sort_key,
             );
         }
     });
