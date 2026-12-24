@@ -5,8 +5,8 @@ use eframe::egui::{
 use crate::images::{IconColor, ImageCache};
 use crate::model::*;
 use crate::state::{
-    App, MenuTarget, Mix, RadarRelease, RadarTrack, SongSort, SongSortColumn, SongSortDir,
-    WrappedAlbum, WrappedArtist, WrappedGenre, WrappedSong, WrappedState,
+    App, MenuTarget, Mix, RadarRelease, RadarTrack, ShelfScrollState, SongSort, SongSortColumn,
+    SongSortDir, WrappedAlbum, WrappedArtist, WrappedGenre, WrappedSong, WrappedState,
 };
 use crate::theme::{self, Theme};
 use crate::widgets;
@@ -104,10 +104,9 @@ fn current_year() -> i32 {
 }
 
 fn pointer_in(ui: &Ui, rect: Rect) -> bool {
-    ui.ctx()
-        .pointer_hover_pos()
-        .map(|p| rect.contains(p))
-        .unwrap_or(false)
+    // Respect the current clip rect and layer stack, so clipped content (for
+    // example rows hidden under the bottom player bar) cannot react to hover.
+    ui.rect_contains_pointer(rect)
 }
 
 fn rect_hover_t(ui: &Ui, rect: Rect, hovered: bool) -> f32 {
@@ -1934,6 +1933,7 @@ fn quick_picks_at(
     total_h
 }
 
+#[allow(clippy::too_many_arguments)]
 fn shelf_header(
     app: &mut App,
     ui: &mut Ui,
@@ -1941,6 +1941,9 @@ fn shelf_header(
     rect: Rect,
     title: &str,
     key: &str,
+    scrollable: bool,
+    can_prev: bool,
+    can_next: bool,
     page: usize,
     total_pages: usize,
 ) -> ShelfAction {
@@ -1969,10 +1972,9 @@ fn shelf_header(
             action = ShelfAction::Refresh;
         }
         right -= 4.0;
-        if total_pages > 1 {
+        if scrollable {
             right -= bs;
             let next_rect = Rect::from_min_size(pos2(right, top), Vec2::splat(bs));
-            let can_next = page + 1 < total_pages;
             let next = widgets::icon_button(
                 ui,
                 &mut app.images,
@@ -1989,7 +1991,6 @@ fn shelf_header(
             right -= 4.0;
             right -= bs;
             let prev_rect = Rect::from_min_size(pos2(right, top), Vec2::splat(bs));
-            let can_prev = page > 0;
             let prev = widgets::icon_button(
                 ui,
                 &mut app.images,
@@ -2108,6 +2109,97 @@ fn song_shelf_card_in(
     }
 }
 
+fn shelf_edge_alpha(x: f32, row_rect: Rect, fade_w: f32, left_fade: bool, right_fade: bool) -> f32 {
+    let mut alpha = 1.0_f32;
+    if left_fade && x < row_rect.left() + fade_w {
+        let t = ((x - row_rect.left()) / fade_w).clamp(0.0, 1.0);
+        alpha = alpha.min(t * t * (3.0 - 2.0 * t));
+    }
+    if right_fade && x > row_rect.right() - fade_w {
+        let t = ((row_rect.right() - x) / fade_w).clamp(0.0, 1.0);
+        alpha = alpha.min(t * t * (3.0 - 2.0 * t));
+    }
+    alpha
+}
+
+/// Re-emits one recorded shelf-card shape with a true horizontal alpha mask.
+/// Shapes in the opaque middle are added once; shapes crossing a fade zone are
+/// split into thin vertical strips, each drawn with its interpolated alpha.
+/// This makes the card itself transparent toward the edges instead of covering
+/// it with a background-colored overlay.
+fn emit_masked_shelf_shape(
+    painter: &Painter,
+    cs: &egui::epaint::ClippedShape,
+    row_rect: Rect,
+    fade_w: f32,
+    left_fade: bool,
+    right_fade: bool,
+    stripe_w: f32,
+) {
+    let bounds = cs
+        .shape
+        .visual_bounding_rect()
+        .intersect(cs.clip_rect)
+        .intersect(Rect::from_min_max(
+            pos2(row_rect.left(), row_rect.top() - 16.0),
+            pos2(row_rect.right(), row_rect.bottom() + 16.0),
+        ));
+    let y0 = cs.clip_rect.top();
+    let y1 = cs.clip_rect.bottom();
+    if bounds.width() <= 0.05 || y1 <= y0 {
+        return;
+    }
+    let left_end = row_rect.left() + fade_w;
+    let right_start = row_rect.right() - fade_w;
+    let mut cuts = vec![bounds.left(), bounds.right()];
+    if left_fade && left_end > bounds.left() && left_end < bounds.right() {
+        cuts.push(left_end);
+    }
+    if right_fade && right_start > bounds.left() && right_start < bounds.right() {
+        cuts.push(right_start);
+    }
+    cuts.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    cuts.dedup_by(|a, b| (*a - *b).abs() < 0.01);
+    let add = |x0: f32, x1: f32, opacity: f32| {
+        if x1 <= x0 || opacity <= 0.003 {
+            return;
+        }
+        let clip = cs.clip_rect.intersect(Rect::from_min_max(
+            pos2(x0, y0),
+            pos2(x1, y1),
+        ));
+        if clip.width() <= 0.01 || clip.height() <= 0.01 {
+            return;
+        }
+        let mut p = painter.with_clip_rect(clip);
+        if opacity < 0.997 {
+            p.set_opacity(opacity);
+        }
+        p.add(cs.shape.clone());
+    };
+    for pair in cuts.windows(2) {
+        let a = pair[0];
+        let b = pair[1];
+        if b - a <= 0.01 {
+            continue;
+        }
+        let mid = (a + b) * 0.5;
+        let alpha = shelf_edge_alpha(mid, row_rect, fade_w, left_fade, right_fade);
+        if alpha >= 0.997 {
+            add(a, b, 1.0);
+        } else if alpha > 0.003 {
+            let mut x = a;
+            while x < b - 0.001 {
+                let xe = (x + stripe_w).min(b);
+                let xm = (x + xe) * 0.5;
+                let a_val = shelf_edge_alpha(xm, row_rect, fade_w, left_fade, right_fade);
+                add(x, xe, a_val);
+                x = xe;
+            }
+        }
+    }
+}
+
 fn draw_shelf(
     app: &mut App,
     ui: &mut Ui,
@@ -2120,57 +2212,180 @@ fn draw_shelf(
 ) -> f32 {
     let cover = app.cover_size().shelf_dp();
     let gap = 22.0;
-    let per_page = (((w + gap) / (cover + gap)).floor() as usize).max(1);
+    let step = cover + gap;
     let total = data.len();
+    let list_h = cover + 78.0;
+    let card_h = list_h - 8.0;
+    let per_page = (((w + gap) / step).floor() as usize).max(1);
     let total_pages = ((total + per_page - 1) / per_page).max(1);
-    let mut page = *app.ui.home_shelf_pages.get(key).unwrap_or(&0);
-    if page >= total_pages {
-        page = total_pages - 1;
-    }
-    app.ui.home_shelf_pages.insert(key.to_string(), page);
+    let content_w = total as f32 * cover + total.saturating_sub(1) as f32 * gap;
+    let max_scroll = (content_w - w).max(0.0);
+    let scrollable = max_scroll > 0.5;
+    let page_stride = per_page as f32 * step;
+    let now = ui.ctx().input(|i| i.time);
+
+    let mut state = app
+        .ui
+        .home_shelf_scroll
+        .get(key)
+        .copied()
+        .unwrap_or_default();
+    state.offset = state.offset.clamp(0.0, max_scroll);
+    state.target = state.target.clamp(0.0, max_scroll);
+    state.anim_from = state.anim_from.clamp(0.0, max_scroll);
+    let page = if scrollable && max_scroll > 0.0 && total_pages > 1 {
+        (((state.target / max_scroll) * (total_pages - 1) as f32).round() as usize)
+            .min(total_pages - 1)
+    } else {
+        0
+    };
+    let can_prev = scrollable && state.target > 0.5;
+    let can_next = scrollable && state.target < max_scroll - 0.5;
     let head_rect = Rect::from_min_size(origin, vec2(w, 70.0));
-    let action = shelf_header(app, ui, th, head_rect, title, key, page, total_pages);
+    let action = shelf_header(
+        app,
+        ui,
+        th,
+        head_rect,
+        title,
+        key,
+        scrollable,
+        can_prev,
+        can_next,
+        page,
+        total_pages,
+    );
+    if total == 0 {
+        app.ui.home_shelf_scroll.insert(key.to_string(), state);
+        return 70.0;
+    }
+    let mut new_target = state.target;
     match action {
         ShelfAction::Refresh => {
             app.refresh_home();
         }
         ShelfAction::Prev => {
-            page = page.saturating_sub(1);
-            app.ui.home_shelf_pages.insert(key.to_string(), page);
+            new_target = (state.target - page_stride).max(0.0);
         }
         ShelfAction::Next => {
-            page = (page + 1).min(total_pages - 1);
-            app.ui.home_shelf_pages.insert(key.to_string(), page);
+            new_target = (state.target + page_stride).min(max_scroll);
         }
         ShelfAction::None => {}
     }
-    let list_h = cover + 78.0;
-    if total == 0 {
-        return 70.0;
+    if scrollable && (new_target - state.target).abs() > 0.01 {
+        state.anim_from = state.offset;
+        state.anim_start = now;
+        state.anim_dur = 0.24;
+        state.target = new_target;
+        ui.ctx().request_repaint();
     }
-    let card_h = list_h - 8.0;
-    let start = page * per_page;
-    let end = (start + per_page).min(total);
-    let row_origin = pos2(origin.x, origin.y + 70.0);
-    let row_area = Rect::from_min_size(row_origin, vec2(w, (list_h - 8.0).max(1.0)));
-    abs_ui(ui, row_area, |ui| {
-        for i in start..end {
-            let x = (i - start) as f32 * (cover + gap);
-            let rect =
-                Rect::from_min_size(pos2(row_origin.x + x, row_origin.y), vec2(cover, card_h));
-            match data {
-                ShelfData::Albums(albums) => {
-                    album_card_in(app, ui, th, rect, &albums[i], cover, 9.0, 29.0);
+    if (state.target - state.offset).abs() > 0.05 {
+        let p = if state.anim_dur > 0.0 {
+            ((now - state.anim_start) / state.anim_dur as f64).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let eased = 1.0 - (1.0 - p).powi(3);
+        state.offset = state.anim_from + (state.target - state.anim_from) * eased as f32;
+        if p >= 1.0 {
+            state.offset = state.target;
+        } else {
+            ui.ctx().request_repaint();
+        }
+    } else {
+        state.offset = state.target;
+    }
+    app.ui.home_shelf_scroll.insert(key.to_string(), state);
+
+    let row_rect = Rect::from_min_size(
+        pos2(origin.x, origin.y + 70.0),
+        vec2(w, card_h.max(1.0)),
+    );
+    let clip = Rect::from_min_max(
+        pos2(row_rect.left(), ui.clip_rect().top()),
+        pos2(row_rect.right(), ui.clip_rect().bottom()),
+    )
+    .intersect(ui.clip_rect());
+    if clip.width() > 0.5 && clip.height() > 0.5 {
+        let mut child = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(row_rect)
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+        );
+        child.set_clip_rect(clip);
+        child.spacing_mut().item_spacing = Vec2::ZERO;
+        let first = ((state.offset / step).floor() as isize - 1).max(0) as usize;
+        let last = (((state.offset + w) / step).ceil() as usize + 1).min(total);
+        let left_fade = scrollable && state.offset > 0.5;
+        let right_fade = scrollable && state.offset < max_scroll - 0.5;
+        let fade_w = (cover * 0.30).clamp(36.0, 72.0).min(w * 0.45);
+        let stripe_w = (3.0 / ui.ctx().pixels_per_point().max(1.0)).max(1.0);
+        for i in first..last {
+            let x = row_rect.left() + i as f32 * step - state.offset;
+            if x + cover < row_rect.left() - 1.0 || x > row_rect.right() + 1.0 {
+                continue;
+            }
+            let rect = Rect::from_min_size(pos2(x, row_rect.top()), vec2(cover, card_h));
+            let crosses_fade = (left_fade && x < row_rect.left() + fade_w + 12.0)
+                || (right_fade && x + cover > row_rect.right() - fade_w - 12.0);
+            if crosses_fade {
+                let ctx = child.ctx().clone();
+                let layer = child.layer_id();
+                let start = ctx.graphics_mut(|g| g.entry(layer).next_idx());
+                match data {
+                    ShelfData::Albums(albums) => {
+                        album_card_in(app, &mut child, th, rect, &albums[i], cover, 9.0, 29.0);
+                    }
+                    ShelfData::Artists(artists) => {
+                        artist_card_in(app, &mut child, th, rect, &artists[i], cover, card_h);
+                    }
+                    ShelfData::Songs(songs) => {
+                        song_shelf_card_in(app, &mut child, th, rect, songs, i, cover);
+                    }
                 }
-                ShelfData::Artists(artists) => {
-                    artist_card_in(app, ui, th, rect, &artists[i], cover, card_h);
+                let end = ctx.graphics_mut(|g| g.entry(layer).next_idx());
+                if end.0 > start.0 {
+                    let recorded: Vec<egui::epaint::ClippedShape> = ctx.graphics_mut(|g| {
+                        let list = g.entry(layer);
+                        let entries: Vec<egui::epaint::ClippedShape> = list
+                            .all_entries()
+                            .skip(start.0)
+                            .take(end.0 - start.0)
+                            .cloned()
+                            .collect();
+                        for idx in start.0..end.0 {
+                            list.reset_shape(egui::layers::ShapeIdx(idx));
+                        }
+                        entries
+                    });
+                    let painter = child.painter().clone();
+                    for cs in &recorded {
+                        emit_masked_shelf_shape(
+                            &painter,
+                            cs,
+                            row_rect,
+                            fade_w,
+                            left_fade,
+                            right_fade,
+                            stripe_w,
+                        );
+                    }
                 }
-                ShelfData::Songs(songs) => {
-                    song_shelf_card_in(app, ui, th, rect, songs, i, cover);
+            } else {
+                match data {
+                    ShelfData::Albums(albums) => {
+                        album_card_in(app, &mut child, th, rect, &albums[i], cover, 9.0, 29.0);
+                    }
+                    ShelfData::Artists(artists) => {
+                        artist_card_in(app, &mut child, th, rect, &artists[i], cover, card_h);
+                    }
+                    ShelfData::Songs(songs) => {
+                        song_shelf_card_in(app, &mut child, th, rect, songs, i, cover);
+                    }
                 }
             }
         }
-    });
+    }
     70.0 + list_h + 26.0
 }
 

@@ -1270,20 +1270,26 @@ pub fn draw_player_bar(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
         let pad = 22.0_f32;
         let center_pad = 16.0_f32;
         let volume_w = 122.0_f32;
+        let right_btn = 34.0_f32;
+        let right_gap = 8.0_f32;
+        let right_icons_w = 4.0 * right_btn + 3.0 * right_gap;
+        let right_with_volume_w = right_icons_w + 12.0 + volume_w;
         // At the minimum window size the player bar switches to a compact
         // layout: hide the cover and the right-hand utility buttons instead of
         // hiding the track info and volume control. Keep title/artist/favorite,
-        // transport + scrubber and the volume slider.
+        // transport + scrubber and the volume slider. In the regular layout
+        // reserve enough room for both the utility icons and the volume slider
+        // so resizing never makes the volume control disappear.
         let (left_w, right_w) = if compact {
             ((w * 0.26).clamp(190.0, 230.0), volume_w)
         } else {
             let flank = if w >= 1180.0 { 336.0_f32 } else { 220.0_f32 };
-            (flank, flank)
+            (flank, flank.max(right_with_volume_w))
         };
         let show_cover = !compact;
         let show_text = true;
         let show_right_icons = !compact;
-        let show_volume = compact || w >= 1080.0;
+        let show_volume = true;
 
         // --- Left: artwork, title / artist, favourite ---
         let mut cover_size = 72.0_f32;
@@ -1733,9 +1739,7 @@ pub fn draw_player_bar(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
 
         // --- Right: lyrics, tuner, queue, fullscreen, volume ---
         let right_x = rect.left() + w - pad - right_w;
-        let volume_shown = show_volume && (compact || right_w > volume_w + 130.0);
-        let right_btn = 34.0_f32;
-        let right_gap = 8.0_f32;
+        let volume_shown = show_volume;
         let icons: [(&str, &str, bool); 4] = [
             (
                 "lyrics",

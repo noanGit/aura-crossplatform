@@ -1318,8 +1318,8 @@ fn draw_settings(app: &mut App, ui: &mut egui::Ui, rect: Rect) {
         widgets::paint_text(
             ui,
             Rect::from_min_size(
-                Pos2::new(nav_rect.left() + 18.0, nav_rect.top() + 12.0),
-                Vec2::new((nav_w - 30.0).max(40.0), 46.0),
+                Pos2::new(nav_rect.left() + 18.0, nav_rect.top() + 8.0),
+                Vec2::new((nav_w - 30.0).max(40.0), 56.0),
             ),
             "Settings",
             widgets::heading_font(38.0),
@@ -1328,7 +1328,7 @@ fn draw_settings(app: &mut App, ui: &mut egui::Ui, rect: Rect) {
             true,
         );
     }
-    let title_h = if compact { 56.0 } else { 64.0 };
+    let title_h = if compact { 56.0 } else { 70.0 };
     let nav_top = nav_rect.top() + title_h;
     let nav_h = (nav_rect.bottom() - nav_top - 6.0).max(40.0);
     let nav_list_rect =
@@ -3899,6 +3899,18 @@ fn pane_appearance(app: &mut App, ui: &mut egui::Ui, theme: &Theme) -> bool {
                 app.cfg.cover_size = v;
                 dirty = true;
             }
+        }
+        #[cfg(target_os = "linux")]
+        if toggle_row(
+            ui,
+            "macOS-Style Title Bar",
+            "Use the custom traffic-light window bar on Linux.",
+            app.cfg.mac_titlebar,
+            theme,
+        ) {
+            app.cfg.mac_titlebar = !app.cfg.mac_titlebar;
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Decorations(!app.cfg.mac_titlebar));
+            dirty = true;
         }
     });
     vspace(ui, 14.0);

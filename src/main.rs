@@ -52,7 +52,9 @@ fn main() -> eframe::Result {
         .with_title(model::APP_NAME);
     #[cfg(target_os = "linux")]
     {
-        viewport = viewport.with_decorations(false);
+        // Custom macOS-style title bar hides native decorations; disabling it
+        // restores the desktop's native window chrome.
+        viewport = viewport.with_decorations(!cfg.mac_titlebar);
     }
     if let Some(icon) = window_icon() { viewport = viewport.with_icon(icon); }
 

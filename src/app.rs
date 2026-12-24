@@ -2677,7 +2677,7 @@ impl App {
         }
         let bg_tint = self.current_bg_tint(ui.ctx());
         theme::draw_background_with_tint(ui, &theme, &self.cfg, bg_tint);
-        let topbar_h = crate::titlebar::height(ui.ctx());
+        let topbar_h = crate::titlebar::height(ui.ctx(), self.cfg.mac_titlebar);
         let screen = Rect::from_min_max(
             Pos2::new(full_screen.min.x, full_screen.min.y + topbar_h),
             full_screen.max,
@@ -2776,9 +2776,23 @@ impl App {
             if self.ui.np_alpha > 0.001 {
                 widgets::in_rect(ui, content_rect, |ui| overlays::draw_now_playing(self, ui, content_rect));
             }
-            // Player bar.
+            // Player bar. Keep it on its own layer above the page content
+            // (but below menus/modals) and reserve the whole bar rectangle for
+            // interaction so controls underneath it cannot receive hover/clicks.
             let bar_rect = Rect::from_min_size(Pos2::new(screen.min.x, screen.min.y + content_h), Vec2::new(w, bar_h));
-            widgets::in_rect(ui, bar_rect, |ui| chrome::draw_player_bar(self, ui, bar_rect));
+            let bar_layer_id = egui::Id::new("aura_player_bar_layer");
+            egui::Area::new(bar_layer_id)
+                .order(egui::Order::Middle)
+                .fixed_pos(bar_rect.min)
+                .default_size(bar_rect.size())
+                .constrain(false)
+                .movable(false)
+                .interactable(true)
+                .show(ui.ctx(), |ui| {
+                    ui.set_clip_rect(bar_rect);
+                    let _backdrop = ui.allocate_rect(bar_rect, egui::Sense::click());
+                    chrome::draw_player_bar(self, ui, bar_rect);
+                });
             if self.ui.tuner_open { overlays::draw_tuner_overlay(self, ui, screen); }
             widgets::in_rect(ui, screen, |ui| {
                 overlays::draw_menus_and_modals(self, ui, screen);

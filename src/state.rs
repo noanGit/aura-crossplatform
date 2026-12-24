@@ -55,6 +55,15 @@ impl SongSortDir {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SongSort { pub column: SongSortColumn, pub dir: SongSortDir }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ShelfScrollState {
+    pub offset: f32,
+    pub target: f32,
+    pub anim_from: f32,
+    pub anim_start: f64,
+    pub anim_dur: f32,
+}
+
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct LibraryCache {
     #[serde(default)] pub songs: Vec<Song>,
@@ -193,7 +202,7 @@ pub struct UiState {
     pub sidebar_open: bool,
     pub sidebar_initialized: bool,
     pub narrow: bool,
-    pub home_shelf_pages: HashMap<String, usize>,
+    pub home_shelf_scroll: HashMap<String, ShelfScrollState>,
     pub page_songs: usize,
     pub page_albums: usize,
     pub page_artists: usize,

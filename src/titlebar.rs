@@ -12,22 +12,28 @@ use crate::widgets;
 
 const LINUX_BAR_H: f32 = 38.0;
 
-pub fn height(ctx: &egui::Context) -> f32 {
+pub fn height(ctx: &egui::Context, enabled: bool) -> f32 {
     #[cfg(target_os = "linux")]
     {
+        if !enabled {
+            return 0.0;
+        }
         let fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
         if fullscreen { 0.0 } else { LINUX_BAR_H }
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = ctx;
+        let _ = (ctx, enabled);
         0.0
     }
 }
 
 #[cfg(target_os = "linux")]
 pub fn draw(app: &mut App, ui: &mut egui::Ui, full: Rect) {
-    let bar_h = height(ui.ctx());
+    if !app.cfg.mac_titlebar {
+        return;
+    }
+    let bar_h = height(ui.ctx(), true);
     if bar_h <= 0.0 || full.width() <= 1.0 || full.height() < bar_h {
         return;
     }
