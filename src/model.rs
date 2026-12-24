@@ -461,6 +461,36 @@ impl Song {
     }
 }
 
+fn flexible_date_string(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::String(s) => s.trim().to_string(),
+        serde_json::Value::Number(n) => n
+            .as_i64()
+            .map(|y| format!("{:04}", y))
+            .unwrap_or_default(),
+        serde_json::Value::Object(map) => {
+            let year = map.get("year").and_then(|v| v.as_i64());
+            let month = map.get("month").and_then(|v| v.as_i64());
+            let day = map.get("day").and_then(|v| v.as_i64());
+            match (year, month, day) {
+                (Some(y), Some(m), Some(d)) => format!("{:04}-{:02}-{:02}", y, m, d),
+                (Some(y), Some(m), None) => format!("{:04}-{:02}", y, m),
+                (Some(y), None, _) => format!("{:04}", y),
+                _ => String::new(),
+            }
+        }
+        _ => String::new(),
+    }
+}
+
+fn deserialize_flexible_date<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(flexible_date_string(&value))
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Album {
     #[serde(default)] pub id: String,
@@ -472,8 +502,8 @@ pub struct Album {
     #[serde(default, rename="songCount")] pub song_count: i32,
     #[serde(default)] pub duration: i32,
     #[serde(default)] pub year: i32,
-    #[serde(default, rename="releaseDate")] pub release_date: String,
-    #[serde(default, rename="originalReleaseDate")] pub original_release_date: String,
+    #[serde(default, rename="releaseDate", deserialize_with="deserialize_flexible_date")] pub release_date: String,
+    #[serde(default, rename="originalReleaseDate", deserialize_with="deserialize_flexible_date")] pub original_release_date: String,
     #[serde(default)] pub genre: String,
     #[serde(default)] pub starred: String,
     #[serde(default)] pub created: String,
@@ -632,4 +662,27 @@ pub fn default_cover_colors(key: &str) -> (egui::Color32, egui::Color32) {
     ];
     let p = PALETTES[(hash as usize) % 8];
     (egui::Color32::from_rgb(p.0[0],p.0[1],p.0[2]), egui::Color32::from_rgb(p.1[0],p.1[1],p.1[2]))
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn album_deserializes_object_and_string_release_dates() {
+        let album: Album = serde_json::from_str(
+            r#"{"id":"a1","name":"Test","year":2026,"releaseDate":{"year":2026,"month":5,"day":2},"originalReleaseDate":{}}"#,
+        )
+        .expect("album with object releaseDate");
+        assert_eq!(album.release_date, "2026-05-02");
+        assert_eq!(album.original_release_date, "");
+
+        let album: Album = serde_json::from_str(
+            r#"{"id":"a2","releaseDate":"2024-11-08","originalReleaseDate":{"year":2023}}"#,
+        )
+        .expect("album with string releaseDate");
+        assert_eq!(album.release_date, "2024-11-08");
+        assert_eq!(album.original_release_date, "2023");
+    }
 }
