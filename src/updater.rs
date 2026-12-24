@@ -13,7 +13,7 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 pub const DEFAULT_RELEASE_API: &str =
-    "https://api.github.com/repos/noanGit/aura-crossplatform/releases/latest";
+    "https://api.github.com/repos/noanGit/aurora-rs/releases/latest";
 
 #[derive(Clone, Debug, Default)]
 pub struct Asset {

@@ -19,7 +19,7 @@ Aurora contacts only the services needed for the features you choose to use:
 - **Your Navidrome/Subsonic server.** Connecting, library browsing, search, covers, streams, playlists, favorites, scrobbles, and downloads go directly to the server you configure. Credentials and custom headers are sent only to that server.
 - **LRCLIB (`lrclib.net`).** When lyrics are requested, the track title, artist, album, and duration are sent.
 - **Deezer public API (`api.deezer.com`).** When Release Radar is enabled, artist names and release identifiers are sent to look up new releases and track lists.
-- **GitHub Releases API.** On launch, Windows builds and Linux AppImage builds request the public releases API of `github.com/noanGit/aura-crossplatform` to check for a newer version. The request carries no personal data beyond standard network information and a User-Agent containing the app version.
+- **GitHub Releases API.** On launch, Windows builds and Linux AppImage builds request the public releases API of `github.com/noanGit/aurora-rs` to check for a newer version. The request carries no personal data beyond standard network information and a User-Agent containing the app version.
 - **Discord.** Rich Presence is sent locally over IPC to the running Discord client (Unix socket on Linux or named pipe on Windows). Incognito Mode disables it.
 - **Last.fm (`ws.audioscrobbler.com`).** If you connect a Last.fm account, the app requests profile statistics by username.
 - **Google Gemini.** If you save an API key and translate lyrics, the title, artist, and lyrics are sent to the Google Generative Language API.
@@ -41,4 +41,4 @@ The developer does not sell, share, or publish your data. The application includ
 
 ## Changes
 
-This policy may be updated together with the application; the current version is always in this file in the repository. Questions can be raised via [Issues](https://github.com/noanGit/aura-crossplatform/issues).
+This policy may be updated together with the application; the current version is always in this file in the repository. Questions can be raised via [Issues](https://github.com/noanGit/aurora-rs/issues).

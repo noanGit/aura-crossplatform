@@ -15,7 +15,7 @@ const API_VERSION: &str = "1.16.1";
 const CLIENT_NAME: &str = "Aurora";
 const CACHE_TTL_SECS: f64 = 20.0 * 60.0;
 const LYRICS_USER_AGENT: &str =
-    concat!("Aurora/", env!("CARGO_PKG_VERSION"), " (https://github.com/noanGit/aura-crossplatform)");
+    concat!("Aurora/", env!("CARGO_PKG_VERSION"), " (https://github.com/noanGit/aurora-rs)");
 
 #[derive(Clone)]
 pub struct SubsonicClient {

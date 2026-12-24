@@ -11,13 +11,13 @@
 
 <p align="center">
   <a href="https://github.com/adrbn/aura"><img src="https://img.shields.io/badge/Aura-unofficial%20port-121212" alt="Unofficial port of Aura" /></a>
-  <a href="https://github.com/noanGit/aura-crossplatform/releases/latest"><img src="https://img.shields.io/badge/status-beta-FFB020" alt="Beta" /></a>
-  <a href="https://github.com/noanGit/aura-crossplatform/releases/latest"><img src="https://img.shields.io/badge/Platform-Linux%20%7C%20Windows-0078D4" alt="Platform: Linux and Windows" /></a>
+  <a href="https://github.com/noanGit/aurora-rs/releases/latest"><img src="https://img.shields.io/badge/status-beta-FFB020" alt="Beta" /></a>
+  <a href="https://github.com/noanGit/aurora-rs/releases/latest"><img src="https://img.shields.io/badge/Platform-Linux%20%7C%20Windows-0078D4" alt="Platform: Linux and Windows" /></a>
   <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-1.85%2B-000000?logo=rust&logoColor=white" alt="Rust 1.85+" /></a>
   <a href="https://github.com/emilk/egui"><img src="https://img.shields.io/badge/UI-egui%200.32-FF2E54" alt="egui 0.32" /></a>
   <a href="https://wgpu.rs/"><img src="https://img.shields.io/badge/Renderer-wgpu%2025-7B61FF" alt="wgpu 25" /></a>
   <a href="https://www.navidrome.org/"><img src="https://img.shields.io/badge/Server-Navidrome%20%2F%20Subsonic-1B9AAA" alt="Navidrome / Subsonic" /></a>
-  <a href="https://github.com/noanGit/aura-crossplatform/releases/latest"><img src="https://img.shields.io/github/v/release/noanGit/aura-crossplatform?label=release&color=FF2E54" alt="Latest release" /></a>
+  <a href="https://github.com/noanGit/aurora-rs/releases/latest"><img src="https://img.shields.io/github/v/release/noanGit/aurora-rs?label=release&color=FF2E54" alt="Latest release" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-blue" alt="License: GPL-3.0" /></a>
 </p>
 
@@ -30,8 +30,8 @@
 **Aurora** is an **UNOFFICIAL Linux and Windows port of [Aura](https://github.com/adrbn/aura)**, the macOS / Apple-platform music client for Navidrome and Subsonic. It is built in Rust with egui and wgpu, and is made under the conditions offered by the developer of the official Aura application, [adrbn](https://github.com/adrbn). Aurora is not endorsed or developed by the Aura project.
 
 - **Official Aura repository:** https://github.com/adrbn/aura
-- **Aurora source:** https://github.com/noanGit/aura-crossplatform
-- **Downloads:** https://github.com/noanGit/aura-crossplatform/releases
+- **Aurora source:** https://github.com/noanGit/aurora-rs
+- **Downloads:** https://github.com/noanGit/aurora-rs/releases
 - **Privacy policy:** [PRIVACY.md](PRIVACY.md)
 
 > **Beta:** Aurora is currently in **beta**. The final look, interface, features and behaviour may differ in future releases.
@@ -93,7 +93,7 @@ Aurora plays the music on your own server. Point it at **Navidrome**, or any ser
 
 ### 1. Linux AppImage (recommended)
 
-Download `aurora-linux.appimage` from the [Releases](https://github.com/noanGit/aura-crossplatform/releases/latest) page:
+Download `aurora-linux.appimage` from the [Releases](https://github.com/noanGit/aurora-rs/releases/latest) page:
 
 ```sh
 chmod +x aurora-linux.appimage
@@ -104,7 +104,7 @@ The AppImage is self-contained. When launched as an AppImage it can update itsel
 
 ### 2. Windows portable executable (recommended)
 
-Download `aurora-windows-x86_64.exe` from [Releases](https://github.com/noanGit/aura-crossplatform/releases/latest), put it in any folder and run it. No installer, runtime or extra dependencies are required.
+Download `aurora-windows-x86_64.exe` from [Releases](https://github.com/noanGit/aurora-rs/releases/latest), put it in any folder and run it. No installer, runtime or extra dependencies are required.
 
 Release builds are currently unsigned, so Windows SmartScreen may show a warning. You can compare your download with the SHA-256 checksum listed on the release. Windows 11 Smart App Control may require a signed binary.
 
@@ -130,8 +130,8 @@ Local data uses `~/.config/aurora`, `~/.local/share/aurora` and `~/.cache/aurora
 ### Build and run
 
 ```sh
-git clone https://github.com/noanGit/aura-crossplatform.git
-cd aura-crossplatform
+git clone https://github.com/noanGit/aurora-rs.git
+cd aurora-rs
 
 cargo build --release
 ./target/release/aurora
