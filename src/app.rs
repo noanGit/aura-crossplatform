@@ -409,7 +409,7 @@ impl App {
             images, audio, ui, tx, rx, connect_started: false, initial_connect_done: false, startup_time: Instant::now(), last_save: Instant::now(), config_dirty: false,
             cover_ready_seq: 0, pending_cover_size: CoverSize::Large, is_light: false, theme_synced: false,
             update_release: None, update_downloading: false, update_progress: 0, update_error: String::new(), update_quit_requested: false, tick_last: Instant::now(),
-            listen_elapsed: 0.0, listen_last_tick: None, listen_song_id: String::new(), listen_recorded_index: None, listen_recorded_secs: 0, last_eq: [0.0; 5], last_audio_vol: 1.0, bg_tint_cache: HashMap::new(), mpris: None, discord: None, last_discord_enabled: false, discord_art_key: String::new(), discord_art_url: String::new(), crossfade_next: false, splash: crate::splash::SplashState::default(),
+            listen_elapsed: 0.0, listen_last_tick: None, listen_song_id: String::new(), listen_recorded_index: None, listen_recorded_secs: 0, last_eq: [0.0; 5], last_audio_vol: 1.0, bg_tint_cache: HashMap::new(), bg_tint_pending: HashSet::new(), mpris: None, discord: None, last_discord_enabled: false, discord_art_key: String::new(), discord_art_url: String::new(), crossfade_next: false, splash: crate::splash::SplashState::default(),
         };
         app.last_audio_vol = app.cfg.volume as f32;
         app.ui.narrow = narrow;
@@ -2440,12 +2440,11 @@ impl App {
         String::new()
     }
 
-    fn current_bg_tint(&mut self) -> Option<Color32> {
+    fn current_bg_tint(&mut self, ctx: &egui::Context) -> Option<Color32> {
         if !self.theme().dark { return None; }
         let cover_id = self.detail_cover_id();
         if cover_id.is_empty() { return None; }
-        if let Some(v) = self.bg_tint_cache.get(&cover_id) { return *v; }
-        let mut tint = None;
+        if let Some(v) = self.bg_tint_cache.get(&cover_id) { return Some(*v); }
         for size in [340, 320, 150] {
             let path = self.paths.cover_dir.join(cover_file_name(&cover_id, size));
             if let Ok(bytes) = std::fs::read(&path) {
@@ -2453,14 +2452,31 @@ impl App {
                     let rgba = img.to_rgba8();
                     let (w, h) = rgba.dimensions();
                     if let Some(rgb) = theme::dominant_tint_rgba(rgba.as_raw(), w as usize, h as usize) {
-                        tint = Some(Color32::from_rgb(rgb[0], rgb[1], rgb[2]));
+                        let tint = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+                        self.bg_tint_cache.insert(cover_id, tint);
+                        return Some(tint);
                     }
-                    break;
                 }
             }
         }
-        self.bg_tint_cache.insert(cover_id, tint);
-        tint
+        // Cover art can still be downloading when a detail page opens (and on
+        // narrow layouts the page cover may be requested at another canonical
+        // size). Never cache a miss permanently: fetch the 340px tint source
+        // once and recompute as soon as it lands on disk.
+        let primary = self.paths.cover_dir.join(cover_file_name(&cover_id, 340));
+        let has_primary = std::fs::metadata(&primary).map(|m| m.len() > 0).unwrap_or(false);
+        if !has_primary && !self.bg_tint_pending.contains(&cover_id) {
+            if let Some(client) = self.client.clone() {
+                self.bg_tint_pending.insert(cover_id.clone());
+                let path = primary;
+                let ctx = ctx.clone();
+                std::thread::spawn(move || {
+                    let _ = client.download_cover_file(&cover_id, 340, &path);
+                    ctx.request_repaint();
+                });
+            }
+        }
+        None
     }
 
     fn ui_update(&mut self, ui: &mut egui::Ui) {
@@ -2478,7 +2494,7 @@ impl App {
             ui.ctx().request_repaint_after(Duration::from_millis(16));
             return;
         }
-        let bg_tint = self.current_bg_tint();
+        let bg_tint = self.current_bg_tint(ui.ctx());
         theme::draw_background_with_tint(ui, &theme, &self.cfg, bg_tint);
         let topbar_h = crate::titlebar::height(ui.ctx());
         let screen = Rect::from_min_max(
