@@ -1627,13 +1627,16 @@ mod tests {
 // ---------------------------------------------------------------------------
 
 const SPATIAL_BLOCK_LEN: usize = 513;
+/// Stereo side below this frequency is removed so bass stays mono-centred.
 const SPATIAL_BASS_HZ: f64 = 80.0;
+/// HRTF spatialisation is applied only above this frequency; lower bands stay
+/// dry and phase-coherent with the centred bass.
+const SPATIAL_HRTF_CUTOFF_HZ: f64 = 350.0;
 const SPATIAL_ROTATION_SECS: f64 = 12.0; // one clockwise orbit every 12 s
 const SPATIAL_ELEVATION: f64 = 0.20; // gentle vertical movement (20%)
 const SPATIAL_SOURCE_SPREAD_DEG: f64 = 40.0; // left/right sources stay 80 deg apart
 const SPATIAL_DISTANCE_M: f64 = 2.5;
 const SPATIAL_REVERB_MIX: f32 = 0.18;
-const SPATIAL_INTENSITY: f32 = 0.65;
 const SPATIAL_STEREO_WIDTH: f32 = 1.35;
 const SPATIAL_GAIN_COMPENSATION: f32 = 0.80;
 const SPATIAL_FADE_SECS: f64 = 0.40;
@@ -1796,6 +1799,33 @@ fn soft_limit(x: f32) -> f32 {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct FirstOrderHp {
+    g: f64,
+    p: f64,
+    x1: f64,
+    y1: f64,
+}
+
+impl FirstOrderHp {
+    fn new(freq: f64, sample_rate: f64) -> Self {
+        let k = (std::f64::consts::PI * freq / sample_rate.max(1.0)).tan();
+        let p = (1.0 - k) / (1.0 + k);
+        let g = 1.0 / (1.0 + k);
+        Self { g, p, x1: 0.0, y1: 0.0 }
+    }
+    fn reset(&mut self) {
+        self.x1 = 0.0;
+        self.y1 = 0.0;
+    }
+    fn process(&mut self, x: f64) -> f64 {
+        let y = self.g * (x - self.x1) + self.p * self.y1;
+        self.x1 = x;
+        self.y1 = y;
+        y
+    }
+}
+
 struct SpatialSource<I: Source> {
     input: I,
     enabled: Arc<AtomicBool>,
@@ -1806,12 +1836,21 @@ struct SpatialSource<I: Source> {
     hrtf_right: Option<HrtfProcessor>,
     history_left: Vec<f32>,
     history_right: Vec<f32>,
-    bass_lp: [Biquad; 2],
-    hp_left: [Biquad; 2],
-    hp_right: [Biquad; 2],
+    // Stereo-width crossover: only the side signal is high-passed at 80 Hz.
+    side_hp: [Biquad; 2],
+    // HRTF high band: cascaded first-order high-passes. Subtracting this
+    // high band from the full signal gives an exact phase-identity dry
+    // complement with steep high-pass rejection.
+    high_hp_left: [FirstOrderHp; 4],
+    high_hp_right: [FirstOrderHp; 4],
     reverb: SpatialReverb,
-    mono_block: Vec<f32>,
     dry_block: Vec<(f32, f32)>,
+    l0_buf: Vec<f32>,
+    r0_buf: Vec<f32>,
+    high_l: Vec<f32>,
+    high_r: Vec<f32>,
+    hrtf_l_buf: Vec<(f32, f32)>,
+    hrtf_r_buf: Vec<(f32, f32)>,
     out_block: Vec<(f32, f32)>,
     block_frames: usize,
     out_pos: usize,
@@ -1827,18 +1866,16 @@ impl<I: Source> SpatialSource<I> {
         let channels = (input.channels().get() as usize).max(1);
         let sample_rate = (input.sample_rate().get() as f64).max(1.0);
         let q = std::f64::consts::FRAC_1_SQRT_2;
-        let mut bass_lp = [Biquad::default(); 2];
-        let mut hp_left = [Biquad::default(); 2];
-        let mut hp_right = [Biquad::default(); 2];
-        for b in bass_lp.iter_mut() {
-            b.set_lowpass(SPATIAL_BASS_HZ, q, sample_rate);
-        }
-        for b in hp_left.iter_mut() {
+        let mut side_hp = [Biquad::default(); 2];
+        for b in side_hp.iter_mut() {
             b.set_highpass(SPATIAL_BASS_HZ, q, sample_rate);
         }
-        for b in hp_right.iter_mut() {
-            b.set_highpass(SPATIAL_BASS_HZ, q, sample_rate);
-        }
+        let high_hp_left = [FirstOrderHp::new(SPATIAL_HRTF_CUTOFF_HZ, sample_rate); 4];
+        let high_hp_right = [FirstOrderHp::new(SPATIAL_HRTF_CUTOFF_HZ, sample_rate); 4];
+        let history_len = hrir
+            .as_ref()
+            .map(|h| 2 * h.len().saturating_sub(1))
+            .unwrap_or(0);
         Self {
             input,
             enabled,
@@ -1847,14 +1884,19 @@ impl<I: Source> SpatialSource<I> {
             hrir,
             hrtf_left: None,
             hrtf_right: None,
-            history_left: Vec::new(),
-            history_right: Vec::new(),
-            bass_lp,
-            hp_left,
-            hp_right,
+            history_left: vec![0.0; history_len],
+            history_right: vec![0.0; history_len],
+            side_hp,
+            high_hp_left,
+            high_hp_right,
             reverb: SpatialReverb::new(sample_rate),
-            mono_block: Vec::with_capacity(SPATIAL_BLOCK_LEN),
             dry_block: Vec::with_capacity(SPATIAL_BLOCK_LEN),
+            l0_buf: vec![0.0; SPATIAL_BLOCK_LEN],
+            r0_buf: vec![0.0; SPATIAL_BLOCK_LEN],
+            high_l: vec![0.0; SPATIAL_BLOCK_LEN],
+            high_r: vec![0.0; SPATIAL_BLOCK_LEN],
+            hrtf_l_buf: vec![(0.0, 0.0); SPATIAL_BLOCK_LEN],
+            hrtf_r_buf: vec![(0.0, 0.0); SPATIAL_BLOCK_LEN],
             out_block: vec![(0.0, 0.0); SPATIAL_BLOCK_LEN],
             block_frames: 0,
             out_pos: SPATIAL_BLOCK_LEN,
@@ -1866,20 +1908,24 @@ impl<I: Source> SpatialSource<I> {
         }
     }
 
-    fn reset_processing(&mut self) {
-        for b in self.bass_lp.iter_mut() {
-            b.reset();
-        }
-        for b in self.hp_left.iter_mut() {
-            b.reset();
-        }
-        for b in self.hp_right.iter_mut() {
-            b.reset();
-        }
+    fn reset_effect_state(&mut self) {
         self.reverb.reset();
-        self.history_left.clear();
-        self.history_right.clear();
+        self.history_left.fill(0.0);
+        self.history_right.fill(0.0);
         self.angle = 0.0;
+    }
+
+    fn reset_processing(&mut self) {
+        for b in self.side_hp.iter_mut() {
+            b.reset();
+        }
+        for b in self.high_hp_left.iter_mut() {
+            b.reset();
+        }
+        for b in self.high_hp_right.iter_mut() {
+            b.reset();
+        }
+        self.reset_effect_state();
     }
 
     fn ensure_hrtf(&mut self) {
@@ -1887,17 +1933,19 @@ impl<I: Source> SpatialSource<I> {
             if let Some(hrir) = self.hrir.as_ref() {
                 let left = HrtfProcessor::new((**hrir).clone(), SPATIAL_BLOCK_LEN);
                 let right = HrtfProcessor::new((**hrir).clone(), SPATIAL_BLOCK_LEN);
+                let history_len = 2 * hrir.len().saturating_sub(1);
+                self.history_left.resize(history_len, 0.0);
+                self.history_right.resize(history_len, 0.0);
+                self.history_left.fill(0.0);
+                self.history_right.fill(0.0);
                 self.hrtf_left = Some(left);
                 self.hrtf_right = Some(right);
-                self.history_left.clear();
-                self.history_right.clear();
             }
         }
     }
 
-    fn read_frame(&mut self) -> Option<(f32, f32, f32)> {
+    fn read_frame(&mut self) -> Option<(f32, f32)> {
         let channels = self.channels;
-        let mut sum = 0.0f64;
         let mut first_l = 0.0f32;
         let mut second_r = 0.0f32;
         for i in 0..channels {
@@ -1907,24 +1955,21 @@ impl<I: Source> SpatialSource<I> {
             } else if i == 1 {
                 second_r = v;
             }
-            sum += v as f64;
         }
         let (l, r) = if channels == 1 {
             (first_l, first_l)
         } else {
             (first_l, second_r)
         };
-        Some((l, r, (sum / channels as f64) as f32))
+        Some((l, r))
     }
 
     fn copy_dry_block(&mut self) {
-        let len = SPATIAL_BLOCK_LEN;
-        for i in 0..len {
+        for i in 0..SPATIAL_BLOCK_LEN {
             self.out_block[i] = self.dry_block.get(i).copied().unwrap_or((0.0, 0.0));
         }
         self.block_frames = 0;
         self.dry_block.clear();
-        self.mono_block.clear();
         self.out_pos = 0;
         self.out_right = false;
     }
@@ -1934,6 +1979,11 @@ impl<I: Source> SpatialSource<I> {
         let want = self.enabled.load(Ordering::Relaxed);
         let processing = want || self.mix > 0.0;
         if !processing {
+            // Bit-exact bypass when disabled: no crossover, delay or limiting
+            // touches the signal. Keep the HRTF processors allocated so
+            // toggling mid-track does not allocate on the audio thread.
+            self.active_started = false;
+            self.mix = 0.0;
             self.copy_dry_block();
             return;
         }
@@ -1957,30 +2007,34 @@ impl<I: Source> SpatialSource<I> {
         };
         let mix_step = (end_mix - start_mix) / len as f64;
 
-        // Only the mono sum below 120 Hz is centered. Everything above 120 Hz
-        // stays in stereo: the original left and right channels each get their
-        // own HRTF source, orbiting opposite one another.
-        let mut bass = vec![0.0f32; len];
-        let mut upper_l = vec![0.0f32; len];
-        let mut upper_r = vec![0.0f32; len];
+        // Split once, with an exact phase-identity complement: the dry low
+        // branch is `l0 - high` and the wet high branch is the HRTF result.
+        // Below the HRTF cutoff the dry signal therefore remains untouched,
+        // while above it only the spatialised high band is used.
         for i in 0..len {
-            let dry = self.dry_block.get(i).copied().unwrap_or((0.0, 0.0));
-            let mono = self.mono_block.get(i).copied().unwrap_or(0.0) as f64;
-            let mut low = mono;
-            for b in self.bass_lp.iter_mut() {
-                low = b.process(0, low);
+            let (l, r) = self.dry_block.get(i).copied().unwrap_or((0.0, 0.0));
+            let mid = (l as f64 + r as f64) * 0.5;
+            let side = (l as f64 - r as f64) * 0.5;
+            let mut side_high = side;
+            for b in self.side_hp.iter_mut() {
+                side_high = b.process(0, side_high);
             }
-            let mut high_l = dry.0 as f64;
-            for b in self.hp_left.iter_mut() {
-                high_l = b.process(0, high_l);
+            let l0 = mid + side_high;
+            let r0 = mid - side_high;
+
+            let mut high_l = l0;
+            for b in self.high_hp_left.iter_mut() {
+                high_l = b.process(high_l);
             }
-            let mut high_r = dry.1 as f64;
-            for b in self.hp_right.iter_mut() {
-                high_r = b.process(0, high_r);
+            let mut high_r = r0;
+            for b in self.high_hp_right.iter_mut() {
+                high_r = b.process(high_r);
             }
-            bass[i] = low as f32;
-            upper_l[i] = high_l as f32;
-            upper_r[i] = high_r as f32;
+
+            self.l0_buf[i] = (l0 - high_l) as f32;
+            self.r0_buf[i] = (r0 - high_r) as f32;
+            self.high_l[i] = high_l as f32;
+            self.high_r[i] = high_r as f32;
         }
 
         let omega = std::f64::consts::TAU / SPATIAL_ROTATION_SECS;
@@ -1992,12 +2046,14 @@ impl<I: Source> SpatialSource<I> {
         let new_right = spatial_vector(next_angle + spread);
         let hrtf_gain = spatial_distance_gain(SPATIAL_DISTANCE_M);
 
-        let mut hrtf_left_out = vec![(0.0f32, 0.0f32); len];
-        let mut hrtf_right_out = vec![(0.0f32, 0.0f32); len];
+        for i in 0..len {
+            self.hrtf_l_buf[i] = (0.0, 0.0);
+            self.hrtf_r_buf[i] = (0.0, 0.0);
+        }
         if let Some(mut processor) = self.hrtf_left.take() {
             processor.process_samples(HrtfContext {
-                source: &upper_l,
-                output: &mut hrtf_left_out,
+                source: &self.high_l,
+                output: &mut self.hrtf_l_buf,
                 new_sample_vector: new_left,
                 prev_sample_vector: prev_left,
                 new_gain: hrtf_gain,
@@ -2008,8 +2064,8 @@ impl<I: Source> SpatialSource<I> {
         }
         if let Some(mut processor) = self.hrtf_right.take() {
             processor.process_samples(HrtfContext {
-                source: &upper_r,
-                output: &mut hrtf_right_out,
+                source: &self.high_r,
+                output: &mut self.hrtf_r_buf,
                 new_sample_vector: new_right,
                 prev_sample_vector: prev_right,
                 new_gain: hrtf_gain,
@@ -2020,43 +2076,41 @@ impl<I: Source> SpatialSource<I> {
         }
         self.angle = next_angle.rem_euclid(std::f64::consts::TAU);
 
+        let reverb_mix = SPATIAL_REVERB_MIX;
         let mut mix = start_mix;
         for i in 0..len {
             let dry = self.dry_block.get(i).copied().unwrap_or((0.0, 0.0));
-            let low = bass[i];
-            let spatial_hi_l = hrtf_left_out[i].0 + hrtf_right_out[i].0;
-            let spatial_hi_r = hrtf_left_out[i].1 + hrtf_right_out[i].1;
-            let (rev_l, rev_r) = self.reverb.process(spatial_hi_l, spatial_hi_r);
-            let wet_hi_l = (spatial_hi_l + rev_l * SPATIAL_REVERB_MIX) * SPATIAL_GAIN_COMPENSATION;
-            let wet_hi_r = (spatial_hi_r + rev_r * SPATIAL_REVERB_MIX) * SPATIAL_GAIN_COMPENSATION;
+            let wet_l = (self.hrtf_l_buf[i].0 + self.hrtf_r_buf[i].0) * SPATIAL_GAIN_COMPENSATION;
+            let wet_r = (self.hrtf_l_buf[i].1 + self.hrtf_r_buf[i].1) * SPATIAL_GAIN_COMPENSATION;
+            let (rev_l, rev_r) = self.reverb.process(wet_l, wet_r);
+            let wet_l = wet_l + rev_l * reverb_mix;
+            let wet_r = wet_r + rev_r * reverb_mix;
+            let wet_mid = (wet_l + wet_r) * 0.5;
+            let wet_side = (wet_l - wet_r) * 0.5 * SPATIAL_STEREO_WIDTH;
+            let spatial_l = wet_mid + wet_side;
+            let spatial_r = wet_mid - wet_side;
 
-            // Preserve the original stereo image and widen it with controlled
-            // mid/side processing while mixing in the binaural HRTF field.
-            let dry_mid = (upper_l[i] + upper_r[i]) * 0.5;
-            let dry_side = (upper_l[i] - upper_r[i]) * 0.5;
-            let wet_mid = (wet_hi_l + wet_hi_r) * 0.5;
-            let wet_side = (wet_hi_l - wet_hi_r) * 0.5;
-            let mid = dry_mid * (1.0 - SPATIAL_INTENSITY) + wet_mid * SPATIAL_INTENSITY;
-            let side = (dry_side * (1.0 - SPATIAL_INTENSITY) + wet_side * SPATIAL_INTENSITY)
-                * SPATIAL_STEREO_WIDTH;
-            let eff_l = low + mid + side;
-            let eff_r = low + mid - side;
-
+            // Below the HRTF cutoff the low branch is nearly the whole
+            // signal, so transitions preserve bass/mid phase and level.
+            let low_l = self.l0_buf[i];
+            let low_r = self.r0_buf[i];
+            let dry_high_l = dry.0 - low_l;
+            let dry_high_r = dry.1 - low_r;
             let m = mix as f32;
-            let out_l = dry.0 * (1.0 - m) + eff_l * m;
-            let out_r = dry.1 * (1.0 - m) + eff_r * m;
+            let angle = m * std::f32::consts::FRAC_PI_2;
+            let g_dry = angle.cos();
+            let g_wet = angle.sin();
+            let out_l = low_l + dry_high_l * g_dry + spatial_l * g_wet;
+            let out_r = low_r + dry_high_r * g_dry + spatial_r * g_wet;
             self.out_block[i] = (soft_limit(out_l), soft_limit(out_r));
             mix += mix_step;
         }
         self.mix = end_mix;
         if end_mix <= 0.0 {
             self.active_started = false;
-            self.hrtf_left = None;
-            self.hrtf_right = None;
         }
         self.block_frames = 0;
         self.dry_block.clear();
-        self.mono_block.clear();
         self.out_pos = 0;
         self.out_right = false;
     }
@@ -2074,9 +2128,8 @@ impl<I: Source> Iterator for SpatialSource<I> {
                 return None;
             }
             while self.block_frames < SPATIAL_BLOCK_LEN {
-                if let Some((l, r, mono)) = self.read_frame() {
+                if let Some((l, r)) = self.read_frame() {
                     self.dry_block.push((l, r));
-                    self.mono_block.push(mono);
                     self.block_frames += 1;
                 } else {
                     self.input_done = true;
@@ -2088,7 +2141,6 @@ impl<I: Source> Iterator for SpatialSource<I> {
             }
             while self.block_frames < SPATIAL_BLOCK_LEN {
                 self.dry_block.push((0.0, 0.0));
-                self.mono_block.push(0.0);
                 self.block_frames += 1;
             }
             self.process_block();
@@ -2130,14 +2182,11 @@ impl<I: Source> Source for SpatialSource<I> {
         if result.is_ok() {
             self.block_frames = 0;
             self.dry_block.clear();
-            self.mono_block.clear();
             self.out_block.fill((0.0, 0.0));
             self.out_pos = SPATIAL_BLOCK_LEN;
             self.out_right = false;
             self.input_done = false;
             self.active_started = false;
-            self.hrtf_left = None;
-            self.hrtf_right = None;
             self.reset_processing();
         }
         result
@@ -2148,70 +2197,274 @@ impl<I: Source> Source for SpatialSource<I> {
 mod spatial_tests {
     use super::*;
     use std::f32::consts::TAU;
+    use std::sync::OnceLock;
 
-    struct StereoTone {
+    const SR: u32 = 48_000;
+
+    struct TestTone {
         remaining_frames: usize,
         frame: usize,
         channel: usize,
-        freq_left: f32,
-        freq_right: f32,
+        left_freq: f32,
+        right_freq: f32,
+        amp: f32,
+        sample_rate: u32,
     }
 
-    impl Iterator for StereoTone {
+    impl Iterator for TestTone {
         type Item = f32;
         fn next(&mut self) -> Option<f32> {
             if self.remaining_frames == 0 {
                 return None;
             }
-            let freq = if self.channel == 0 { self.freq_left } else { self.freq_right };
-            let sample = (self.frame as f32 * freq * TAU / 48_000.0).sin() * 0.5;
+            let freq = if self.channel == 0 { self.left_freq } else { self.right_freq };
+            let value = (self.frame as f32 * freq * TAU / self.sample_rate as f32).sin() * self.amp;
             if self.channel == 0 {
                 self.channel = 1;
-                Some(sample)
+                Some(value)
             } else {
                 self.channel = 0;
                 self.frame += 1;
                 self.remaining_frames -= 1;
-                Some(sample)
+                Some(value)
             }
         }
     }
 
-    impl Source for StereoTone {
+    impl Source for TestTone {
         fn current_span_len(&self) -> Option<usize> { None }
         fn channels(&self) -> rodio::ChannelCount {
             std::num::NonZeroU16::new(2).unwrap()
         }
         fn sample_rate(&self) -> rodio::SampleRate {
-            std::num::NonZeroU32::new(48_000).unwrap()
+            std::num::NonZeroU32::new(self.sample_rate).unwrap()
         }
         fn total_duration(&self) -> Option<Duration> {
-            Some(Duration::from_secs_f64(self.remaining_frames as f64 / 48_000.0))
+            Some(Duration::from_secs_f64(
+                self.remaining_frames as f64 / self.sample_rate as f64,
+            ))
         }
+    }
+
+    struct BufferSource {
+        samples: Vec<f32>,
+        pos: usize,
+        channels: u16,
+        sample_rate: u32,
+    }
+
+    impl Iterator for BufferSource {
+        type Item = f32;
+        fn next(&mut self) -> Option<f32> {
+            let value = *self.samples.get(self.pos)?;
+            self.pos += 1;
+            Some(value)
+        }
+    }
+
+    impl Source for BufferSource {
+        fn current_span_len(&self) -> Option<usize> { None }
+        fn channels(&self) -> rodio::ChannelCount {
+            std::num::NonZeroU16::new(self.channels).unwrap()
+        }
+        fn sample_rate(&self) -> rodio::SampleRate {
+            std::num::NonZeroU32::new(self.sample_rate).unwrap()
+        }
+        fn total_duration(&self) -> Option<Duration> {
+            Some(Duration::from_secs_f64(
+                (self.samples.len() / self.channels as usize) as f64 / self.sample_rate as f64,
+            ))
+        }
+    }
+
+    struct NoiseSource {
+        remaining: usize,
+        frame: usize,
+        ch: usize,
+        l: u32,
+        r: u32,
+        sample_rate: u32,
+    }
+
+    impl Iterator for NoiseSource {
+        type Item = f32;
+        fn next(&mut self) -> Option<f32> {
+            if self.remaining == 0 {
+                return None;
+            }
+            let v = if self.ch == 0 {
+                self.l = self.l.wrapping_mul(1664525).wrapping_add(1013904223);
+                ((self.l >> 9) as f32 / (1u32 << 23) as f32) - 1.0
+            } else {
+                self.r = self.r.wrapping_mul(1664525).wrapping_add(1013904223);
+                ((self.r >> 9) as f32 / (1u32 << 23) as f32) - 1.0
+            } * 0.1;
+            self.ch ^= 1;
+            if self.ch == 0 {
+                self.frame += 1;
+                self.remaining -= 1;
+            }
+            Some(v)
+        }
+    }
+
+    impl Source for NoiseSource {
+        fn current_span_len(&self) -> Option<usize> { None }
+        fn channels(&self) -> rodio::ChannelCount {
+            std::num::NonZeroU16::new(2).unwrap()
+        }
+        fn sample_rate(&self) -> rodio::SampleRate {
+            std::num::NonZeroU32::new(self.sample_rate).unwrap()
+        }
+        fn total_duration(&self) -> Option<Duration> { None }
+    }
+
+    fn load_hrir(sample_rate: u32) -> Arc<HrirSphere> {
+        let bytes = crate::assets::asset_bytes("hrtf/IRC_1002_C.bin")
+            .expect("embedded HRIR sphere");
+        Arc::new(HrirSphere::new(std::io::Cursor::new(bytes), sample_rate).expect("HRIR sphere"))
     }
 
     fn hrir_48k() -> Arc<HrirSphere> {
-        let bytes = crate::assets::asset_bytes("hrtf/IRC_1002_C.bin")
-            .expect("embedded HRIR sphere");
-        Arc::new(HrirSphere::new(std::io::Cursor::new(bytes), 48_000).expect("HRIR sphere"))
+        static SPHERE: OnceLock<Arc<HrirSphere>> = OnceLock::new();
+        SPHERE.get_or_init(|| load_hrir(SR)).clone()
+    }
+
+    struct Metrics {
+        rms_l: f64,
+        rms_r: f64,
+        side_rms: f64,
+        peak: f32,
+    }
+
+    impl Metrics {
+        fn comb(&self) -> f64 {
+            ((self.rms_l * self.rms_l + self.rms_r * self.rms_r) * 0.5).sqrt()
+        }
+    }
+
+    fn measure_response(
+        sample_rate: u32,
+        left_freq: f32,
+        right_freq: f32,
+        enabled: bool,
+        angle: f64,
+        hrir: &Arc<HrirSphere>,
+    ) -> Metrics {
+        let settle = (sample_rate as f64 * 0.30) as usize;
+        let log = (sample_rate as f64 * 0.20) as usize;
+        let extra = SPATIAL_BLOCK_LEN + 8;
+        let input = TestTone {
+            remaining_frames: settle + log + extra,
+            frame: 0,
+            channel: 0,
+            left_freq,
+            right_freq,
+            amp: 0.25,
+            sample_rate,
+        };
+        let enabled_flag = Arc::new(AtomicBool::new(enabled));
+        let mut source = SpatialSource::new(
+            input,
+            enabled_flag,
+            if enabled { Some(hrir.clone()) } else { None },
+        );
+        if enabled {
+            source.mix = 1.0;
+            source.active_started = true;
+            source.angle = angle;
+            source.reset_processing();
+            source.angle = angle;
+            source.ensure_hrtf();
+        }
+        let mut l = Vec::with_capacity(log);
+        let mut r = Vec::with_capacity(log);
+        let mut peak = 0.0f32;
+        for frame in 0..(settle + log) {
+            let left = source.next().expect("spatial L");
+            let right = source.next().expect("spatial R");
+            assert!(left.is_finite() && right.is_finite());
+            if frame >= settle {
+                l.push(left as f64);
+                r.push(right as f64);
+                peak = peak.max(left.abs()).max(right.abs());
+            }
+        }
+        let n = l.len() as f64;
+        let rms_l = (l.iter().map(|v| v * v).sum::<f64>() / n).sqrt();
+        let rms_r = (r.iter().map(|v| v * v).sum::<f64>() / n).sqrt();
+        let side_rms = (l
+            .iter()
+            .zip(&r)
+            .map(|(a, b)| {
+                let s = (a - b) * 0.5;
+                s * s
+            })
+            .sum::<f64>()
+            / n)
+            .sqrt();
+        Metrics { rms_l, rms_r, side_rms, peak }
+    }
+
+    fn db_ratio(value: f64, reference: f64) -> f64 {
+        20.0 * (value / reference).log10()
     }
 
     #[test]
-    fn spatial_hrtf_source_outputs_finite_non_silent_stereo() {
+    fn spatial_hrtf_source_is_finite_wide_and_orbits() {
         let enabled = Arc::new(AtomicBool::new(true));
-        let input = StereoTone { remaining_frames: 24_000, frame: 0, channel: 0, freq_left: 440.0, freq_right: 660.0 };
+        let input = TestTone {
+            remaining_frames: 24_000,
+            frame: 0,
+            channel: 0,
+            left_freq: 440.0,
+            right_freq: 660.0,
+            amp: 0.5,
+            sample_rate: SR,
+        };
         let mut source = SpatialSource::new(input, enabled, Some(hrir_48k()));
         let samples: Vec<f32> = (0..24_000).map(|_| source.next().expect("spatial sample")).collect();
         assert!(samples.iter().all(|s| s.is_finite()));
         let frames: Vec<(f32, f32)> = samples.chunks_exact(2).map(|p| (p[0], p[1])).collect();
         assert!(frames.iter().any(|(l, r)| l.abs() + r.abs() > 1e-3));
         assert!(frames.iter().any(|(l, r)| (l - r).abs() > 1e-3));
+
+        let hrir = hrir_48k();
+        let freq = 2000.0f32;
+        let centered = measure_response(SR, freq, freq, true, 0.0, &hrir);
+        assert!(
+            centered.side_rms > centered.comb() * 0.05,
+            "centered spatial output lost stereo width"
+        );
+        let left_only = measure_response(SR, freq, 0.0, true, 0.0, &hrir);
+        let right_only = measure_response(SR, 0.0, freq, true, 0.0, &hrir);
+        assert!(left_only.side_rms > left_only.comb() * 0.05);
+        assert!(right_only.side_rms > right_only.comb() * 0.05);
+        let left_balance = left_only.rms_l - left_only.rms_r;
+        let right_balance = right_only.rms_l - right_only.rms_r;
+        assert!(left_balance * right_balance < 0.0, "hard-panned channels collapsed");
+
+        let right_side = measure_response(SR, freq, freq, true, std::f64::consts::FRAC_PI_2, &hrir);
+        let left_side = measure_response(SR, freq, freq, true, 3.0 * std::f64::consts::FRAC_PI_2, &hrir);
+        let br = right_side.rms_r - right_side.rms_l;
+        let bl = left_side.rms_r - left_side.rms_l;
+        assert!(br * bl < 0.0, "orbit did not flip lateral balance");
+        assert!(br.abs() > right_side.comb() * 0.02);
+        assert!(bl.abs() > left_side.comb() * 0.02);
     }
 
     #[test]
-    fn disabled_spatial_source_preserves_stereo_and_eq_still_works() {
+    fn disabled_spatial_source_is_transparent_and_eq_still_works() {
         let enabled = Arc::new(AtomicBool::new(false));
-        let input = StereoTone { remaining_frames: 8_000, frame: 0, channel: 0, freq_left: 440.0, freq_right: 440.0 };
+        let input = TestTone {
+            remaining_frames: 8_000,
+            frame: 0,
+            channel: 0,
+            left_freq: 440.0,
+            right_freq: 440.0,
+            amp: 0.5,
+            sample_rate: SR,
+        };
         let spatial = SpatialSource::new(input, enabled, None);
         assert_eq!(spatial.current_span_len(), Some(SPATIAL_BLOCK_LEN * 2));
         let flat_gains = Arc::new(Mutex::new([0.0f64; 5]));
@@ -2223,7 +2476,15 @@ mod spatial_tests {
         assert!(flat_rms.is_finite() && flat_rms > 0.0);
 
         let enabled = Arc::new(AtomicBool::new(false));
-        let input = StereoTone { remaining_frames: 8_000, frame: 0, channel: 0, freq_left: 440.0, freq_right: 440.0 };
+        let input = TestTone {
+            remaining_frames: 8_000,
+            frame: 0,
+            channel: 0,
+            left_freq: 440.0,
+            right_freq: 440.0,
+            amp: 0.5,
+            sample_rate: SR,
+        };
         let spatial = SpatialSource::new(input, enabled, None);
         let boosted_gains = Arc::new(Mutex::new([0.0, 12.0, 12.0, 0.0, 0.0]));
         let mut boosted = EqSource::new(spatial, boosted_gains);
@@ -2232,5 +2493,176 @@ mod spatial_tests {
             .map(|v| v * v)
             .sum::<f64>();
         assert!(boosted_rms.is_finite() && boosted_rms > flat_rms * 1.05);
+
+        let frames = SPATIAL_BLOCK_LEN * 4;
+        let mut samples = Vec::with_capacity(frames * 2);
+        let mut seed = 0x1234_5678u32;
+        for _ in 0..frames {
+            for _ in 0..2 {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                samples.push(((seed >> 8) as f32 / (1u32 << 24) as f32) * 2.0 - 1.0);
+            }
+        }
+        let expected = samples.clone();
+        let input = BufferSource { samples, pos: 0, channels: 2, sample_rate: SR };
+        let mut spatial = SpatialSource::new(
+            input,
+            Arc::new(AtomicBool::new(false)),
+            Some(hrir_48k()),
+        );
+        let output: Vec<f32> = (0..expected.len()).map(|_| spatial.next().unwrap()).collect();
+        assert_eq!(output.len(), expected.len());
+        for (i, (a, b)) in output.iter().zip(&expected).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "sample {i} changed during disabled bypass");
+        }
+    }
+
+    #[test]
+    fn bass_stays_centered_and_flat_across_orbit_and_sample_rates() {
+        let hrir = hrir_48k();
+        for &freq in &[20.0f32, 60.0, 80.0, 100.0, 150.0, 200.0] {
+            let bypass = measure_response(SR, freq, freq, false, 0.0, &hrir);
+            for &angle in &[0.0, std::f64::consts::FRAC_PI_2] {
+                let m = measure_response(SR, freq, freq, true, angle, &hrir);
+                let db = db_ratio(m.comb(), bypass.comb());
+                if freq <= 80.0 {
+                    assert!(db.abs() <= 1.0, "centered {freq} Hz at {angle:.2} rad: {db:+.2} dB");
+                } else {
+                    assert!(db > -3.0, "centered {freq} Hz at {angle:.2} rad: {db:+.2} dB");
+                }
+            }
+        }
+        for &(freq, max_side_db) in &[(40.0f32, -18.0f64), (60.0, -9.0)] {
+            let bypass = measure_response(SR, freq, -freq, false, 0.0, &hrir);
+            for &angle in &[0.0, std::f64::consts::FRAC_PI_2] {
+                let m = measure_response(SR, freq, -freq, true, angle, &hrir);
+                let side_db = db_ratio(m.side_rms, bypass.side_rms);
+                assert!(
+                    side_db <= max_side_db,
+                    "anti-phase {freq} Hz at {angle:.2} rad: side {side_db:+.2} dB"
+                );
+            }
+        }
+        for &sample_rate in &[44_100u32, 96_000] {
+            let hrir = load_hrir(sample_rate);
+            for &freq in &[60.0f32, 120.0] {
+                let bypass = measure_response(sample_rate, freq, freq, false, 0.0, &hrir);
+                let m = measure_response(sample_rate, freq, freq, true, 0.0, &hrir);
+                let db = db_ratio(m.comb(), bypass.comb());
+                if freq <= 80.0 {
+                    assert!(db.abs() <= 1.0, "{sample_rate} sr: {freq} Hz {db:+.2} dB");
+                } else {
+                    assert!(db > -3.0, "{sample_rate} sr: {freq} Hz {db:+.2} dB");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn enable_disable_fade_stays_continuous() {
+        let hrir = hrir_48k();
+        let win_frames = 1200; // 25 ms (exact cycles for 80/120/200 Hz at 48 kHz)
+        let enable_at = SR as usize * 30 / 100; // 0.30 s
+        let disable_at = SR as usize * 110 / 100; // 1.10 s
+        let total = SR as usize * 170 / 100; // 1.70 s = 68 windows
+
+        for &freq in &[80.0f32, 120.0] {
+            let input = TestTone {
+                remaining_frames: total,
+                frame: 0,
+                channel: 0,
+                left_freq: freq,
+                right_freq: freq,
+                amp: 0.25,
+                sample_rate: SR,
+            };
+            let flag = Arc::new(AtomicBool::new(false));
+            let mut source = SpatialSource::new(input, flag.clone(), Some(hrir.clone()));
+            let mut windows = Vec::with_capacity(68);
+            let mut energy = 0.0f64;
+            let mut n = 0usize;
+            let mut peak = 0.0f32;
+            let mut max_step = 0.0f32;
+            let mut prev_l = 0.0f32;
+            for frame in 0..total {
+                if frame == enable_at {
+                    flag.store(true, Ordering::Relaxed);
+                }
+                if frame == disable_at {
+                    flag.store(false, Ordering::Relaxed);
+                }
+                let l = source.next().expect("L");
+                let r = source.next().expect("R");
+                assert!(l.is_finite() && r.is_finite());
+                peak = peak.max(l.abs()).max(r.abs());
+                max_step = max_step.max((l - prev_l).abs());
+                prev_l = l;
+                energy += (l as f64).powi(2) + (r as f64).powi(2);
+                n += 2;
+                if (frame + 1) % win_frames == 0 {
+                    windows.push((energy / n as f64).sqrt());
+                    energy = 0.0;
+                    n = 0;
+                }
+            }
+            let reference = windows[2..=10].iter().sum::<f64>() / 9.0;
+            for i in 12..=59 {
+                let db = db_ratio(windows[i], reference);
+                assert!(
+                    (-2.0..=2.5).contains(&db),
+                    "{freq} Hz window {i} level {db:+.2} dB outside [-2.0, +2.5] dB"
+                );
+            }
+            let off_after = windows[60..=67].iter().sum::<f64>() / 8.0;
+            assert!(db_ratio(off_after, reference).abs() < 0.25);
+            assert!(peak <= 1.0);
+            let natural_step = 0.25 * TAU * freq / SR as f32;
+            assert!(max_step <= natural_step * 2.0);
+        }
+
+        let input = NoiseSource {
+            remaining: total,
+            frame: 0,
+            ch: 0,
+            l: 12345,
+            r: 67890,
+            sample_rate: SR,
+        };
+        let flag = Arc::new(AtomicBool::new(false));
+        let mut source = SpatialSource::new(input, flag.clone(), Some(hrir));
+        let mut windows = Vec::with_capacity(68);
+        let mut energy = 0.0f64;
+        let mut n = 0usize;
+        let mut peak = 0.0f32;
+        for frame in 0..total {
+            if frame == enable_at {
+                flag.store(true, Ordering::Relaxed);
+            }
+            if frame == disable_at {
+                flag.store(false, Ordering::Relaxed);
+            }
+            let l = source.next().expect("L");
+            let r = source.next().expect("R");
+            assert!(l.is_finite() && r.is_finite());
+            peak = peak.max(l.abs()).max(r.abs());
+            energy += (l as f64).powi(2) + (r as f64).powi(2);
+            n += 2;
+            if (frame + 1) % win_frames == 0 {
+                windows.push((energy / n as f64).sqrt());
+                energy = 0.0;
+                n = 0;
+            }
+        }
+        let reference = windows[2..=10].iter().sum::<f64>() / 9.0;
+        for i in 12..=59 {
+            let db = db_ratio(windows[i], reference);
+            assert!(
+                (-2.5..=2.0).contains(&db),
+                "noise window {i} level {db:+.2} dB outside [-2.5, +2.0] dB"
+            );
+        }
+        let off_after = windows[60..=67].iter().sum::<f64>() / 8.0;
+        assert!(db_ratio(off_after, reference).abs() < 0.5);
+        assert!(peak <= 1.0);
     }
 }
