@@ -510,22 +510,8 @@ fn glow_frame_image(phase: f64, hue: f64) -> egui::ColorImage {
     egui::ColorImage { size: [W, H], pixels, source_size: egui::vec2(W as f32, H as f32) }
 }
 
-/// Seconds between baked aurora frames while the window is focused and motion
-/// is enabled. Slow drift at 2 fps keeps the ambient look while avoiding a
-/// steady 30 fps full-UI repaint loop.
-const GLOW_STEP_SECS: f64 = 0.5;
-
-fn glow_motion_enabled(ui: &egui::Ui, cfg: &Config) -> bool {
-    let motion = cfg.motion.trim().to_ascii_lowercase();
-    if motion == "reduced" || motion == "off" {
-        return false;
-    }
-    // Pause ambient animation when the window is minimized or unfocused.
-    ui.input(|i| {
-        let vp = i.viewport();
-        !vp.minimized.unwrap_or(false) && vp.focused != Some(false)
-    })
-}
+/// Seconds between baked aurora frames: 30 fps when motion is enabled.
+const GLOW_STEP_SECS: f64 = 1.0 / 30.0;
 
 fn draw_glow(ui: &mut egui::Ui, rect: Rect, cfg: &Config) {
     let glow_h = 420.0_f32.min(rect.height());
@@ -533,7 +519,7 @@ fn draw_glow(ui: &mut egui::Ui, rect: Rect, cfg: &Config) {
     let t = ui.input(|i| i.time) as f64;
     let motion = cfg.motion.trim().to_ascii_lowercase();
     let reduced = motion == "reduced" || motion == "off";
-    let animate = glow_motion_enabled(ui, cfg);
+    let animate = !reduced;
     let target_step = if reduced {
         0
     } else {
@@ -571,9 +557,7 @@ fn draw_glow(ui: &mut egui::Ui, rect: Rect, cfg: &Config) {
         Color32::WHITE,
     );
     if animate {
-        let frac = (t / GLOW_STEP_SECS).fract();
-        let wait_ms = (((1.0 - frac) * GLOW_STEP_SECS) * 1000.0).ceil().max(50.0) as u64;
-        ui.ctx().request_repaint_after(std::time::Duration::from_millis(wait_ms));
+        ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(GLOW_STEP_SECS));
     }
 }
 
