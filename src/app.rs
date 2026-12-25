@@ -3617,6 +3617,10 @@ impl App {
         if !self.connected {
             self.draw_welcome(ui, screen, &theme);
         } else {
+            // When the Now Playing overlay fully covers the shell, skip laying
+            // out and painting the page, sidebar and right pane underneath it.
+            let np_opaque = self.ui.np_alpha >= 0.999;
+            if !np_opaque {
             let sidebar_inline = !self.ui.narrow && self.ui.sidebar_open;
             let sidebar_overlay = self.ui.narrow && self.ui.sidebar_open;
             let sidebar_overlay_rect = if sidebar_overlay {
@@ -3695,6 +3699,7 @@ impl App {
                         i.raw_scroll_delta = Vec2::ZERO;
                     });
                 }
+            }
             }
             // Fullscreen Now Playing overlay over shell above player bar.
             if self.ui.np_alpha > 0.001 {

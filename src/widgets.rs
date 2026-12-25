@@ -1,3 +1,6 @@
+use std::borrow::Cow;
+use std::collections::HashMap;
+
 use eframe::egui::{self, Align2, Color32, CornerRadius, FontFamily, FontId, Pos2, Rect, Response, RichText, Sense, Ui, Vec2};
 
 use crate::images::{IconColor, ImageCache};
@@ -8,29 +11,140 @@ pub fn font(size: f32) -> FontId { FontId::new(size, FontFamily::Proportional) }
 pub fn heading_font(size: f32) -> FontId { FontId::new(size, heading_family()) }
 pub fn bold_font(size: f32) -> FontId { FontId::new(size, bold_family()) }
 
+// Text measurement/truncation caches. Text labels are re-measured every frame
+// in immediate mode; caching the results keeps the hot paint paths free of
+// repeated shaping and temporary string allocations. Both maps are bounded and
+// cleared wholesale when they grow past their cap.
+const TEXT_CACHE_CAP: usize = 4096;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct TextKey {
+    family: u64,
+    size_bits: u32,
+    text_hash: u64,
+    text_len: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct TruncKey {
+    text: TextKey,
+    width_bits: u32,
+}
+
+#[derive(Clone, Default)]
+struct TextMetricCache {
+    sizes: HashMap<TextKey, Vec2>,
+    truncated: HashMap<TruncKey, String>,
+}
+
+fn fnv1a_bytes(mut h: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x1000_0000_01b3);
+    }
+    h
+}
+
+fn hash_text(text: &str) -> u64 {
+    fnv1a_bytes(0xcbf2_9ce4_8422_2325, text.as_bytes())
+}
+
+fn font_family_hash(family: &FontFamily) -> u64 {
+    match family {
+        FontFamily::Proportional => 1,
+        FontFamily::Monospace => 2,
+        FontFamily::Name(name) => fnv1a_bytes(0x9e37_79b9_7f4a_7c15, name.as_bytes()),
+    }
+}
+
+fn text_key(text: &str, font_id: &FontId) -> TextKey {
+    TextKey {
+        family: font_family_hash(&font_id.family),
+        size_bits: font_id.size.to_bits(),
+        text_hash: hash_text(text),
+        text_len: text.len() as u64,
+    }
+}
+
+fn cached_text_size(ui: &Ui, text: &str, font_id: &FontId) -> Vec2 {
+    let key = text_key(text, font_id);
+    let hit = ui.ctx().data_mut(|d| {
+        d.get_temp_mut_or_default::<TextMetricCache>(egui::Id::new("aura_text_metric_cache"))
+            .sizes
+            .get(&key)
+            .copied()
+    });
+    if let Some(v) = hit {
+        return v;
+    }
+    let size = ui.fonts(|f| f.layout_no_wrap(text.to_string(), font_id.clone(), Color32::WHITE).size());
+    ui.ctx().data_mut(|d| {
+        let cache = d.get_temp_mut_or_default::<TextMetricCache>(egui::Id::new("aura_text_metric_cache"));
+        if cache.sizes.len() >= TEXT_CACHE_CAP {
+            cache.sizes.clear();
+        }
+        cache.sizes.insert(key, size);
+    });
+    size
+}
+
 pub fn text_size(ui: &Ui, text: &str, font_id: FontId) -> Vec2 {
-    ui.fonts(|f| f.layout_no_wrap(text.to_string(), font_id, Color32::WHITE).size())
+    cached_text_size(ui, text, &font_id)
 }
 
 pub fn truncate_to_width(ui: &Ui, text: &str, font_id: FontId, max_w: f32) -> String {
     if max_w <= 4.0 { return String::new(); }
-    if text_size(ui, text, font_id.clone()).x <= max_w { return text.to_string(); }
-    let chars: Vec<char> = text.chars().collect();
-    let mut lo = 0usize; let mut hi = chars.len();
+    if cached_text_size(ui, text, &font_id).x <= max_w { return text.to_string(); }
+    let tkey = text_key(text, &font_id);
+    let key = TruncKey { text: tkey, width_bits: max_w.to_bits() };
+    if let Some(cached) = ui.ctx().data_mut(|d| {
+        d.get_temp_mut_or_default::<TextMetricCache>(egui::Id::new("aura_text_metric_cache"))
+            .truncated
+            .get(&key)
+            .cloned()
+    }) {
+        return cached;
+    }
+    // Walk UTF-8 character boundaries without allocating a Vec<char> or a
+    // fresh candidate string for every binary-search probe.
+    let mut bounds: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
+    bounds.push(text.len());
+    let count = bounds.len() - 1;
+    let mut lo = 0usize;
+    let mut hi = count;
     while lo < hi {
         let mid = (lo + hi + 1) / 2;
-        let cand: String = chars[..mid.min(chars.len())].iter().collect::<String>() + "…";
-        if text_size(ui, &cand, font_id.clone()).x <= max_w { lo = mid; } else { hi = mid - 1; }
+        let mut cand = String::with_capacity(bounds[mid] + 3);
+        cand.push_str(&text[..bounds[mid]]);
+        cand.push('…');
+        if cached_text_size(ui, &cand, &font_id).x <= max_w { lo = mid; } else { hi = mid - 1; }
     }
-    let mut s: String = chars[..lo.min(chars.len())].iter().collect();
+    let mut s = String::with_capacity(bounds[lo] + 3);
+    s.push_str(&text[..bounds[lo]]);
     s.push('…');
+    ui.ctx().data_mut(|d| {
+        let cache = d.get_temp_mut_or_default::<TextMetricCache>(egui::Id::new("aura_text_metric_cache"));
+        if cache.truncated.len() >= TEXT_CACHE_CAP {
+            cache.truncated.clear();
+        }
+        cache.truncated.insert(key, s.clone());
+    });
     s
+}
+
+pub fn truncate_to_width_cow<'a>(ui: &Ui, text: &'a str, font_id: FontId, max_w: f32) -> Cow<'a, str> {
+    if max_w <= 4.0 { return Cow::Borrowed(""); }
+    if cached_text_size(ui, text, &font_id).x <= max_w {
+        Cow::Borrowed(text)
+    } else {
+        Cow::Owned(truncate_to_width(ui, text, font_id, max_w))
+    }
 }
 
 pub fn paint_text(ui: &Ui, rect: Rect, text: &str, font_id: FontId, color: Color32, align: Align2, truncate: bool) {
     if text.is_empty() || rect.width() <= 1.0 || rect.height() <= 1.0 { return; }
     let painter = ui.painter().with_clip_rect(rect);
-    let shown = if truncate { truncate_to_width(ui, text, font_id.clone(), rect.width()) } else { text.to_string() };
+    let shown: Cow<'_, str> = if truncate { truncate_to_width_cow(ui, text, font_id.clone(), rect.width()) } else { Cow::Borrowed(text) };
     let pos = match (align.x(), align.y()) {
         (egui::Align::Min, egui::Align::Min) => rect.left_top(),
         (egui::Align::Max, egui::Align::Min) => rect.right_top(),
@@ -42,7 +156,7 @@ pub fn paint_text(ui: &Ui, rect: Rect, text: &str, font_id: FontId, color: Color
         (egui::Align::Max, egui::Align::Max) => rect.right_bottom(),
         (egui::Align::Center, egui::Align::Max) => Pos2::new(rect.center().x, rect.bottom()),
     };
-    painter.text(pos, align, shown, font_id, color);
+    painter.text(pos, align, shown.as_ref(), font_id, color);
 }
 
 pub fn paint_text_wrapped(ui: &Ui, rect: Rect, text: &str, font_id: FontId, color: Color32, align: Align2) {
@@ -295,4 +409,26 @@ pub fn in_rect<R>(ui: &mut egui::Ui, rect: Rect, add: impl FnOnce(&mut egui::Ui)
 
 pub fn response_clicked(ui: &mut egui::Ui, rect: Rect) -> bool {
     ui.allocate_rect(rect, Sense::click()).clicked()
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cache_keys_distinguish_text_font_size_and_width() {
+        let a = FontId::proportional(14.0);
+        let b = FontId::proportional(15.0);
+        let c = FontId::new(14.0, bold_family());
+        assert_eq!(text_key("hello", &a), text_key("hello", &a));
+        assert_ne!(text_key("hello", &a), text_key("hellp", &a));
+        assert_ne!(text_key("hello", &a), text_key("hello", &b));
+        assert_ne!(text_key("hello", &a), text_key("hello", &c));
+        let tk = text_key("hello", &a);
+        let k1 = TruncKey { text: tk, width_bits: 100.0f32.to_bits() };
+        let k2 = TruncKey { text: tk, width_bits: 101.0f32.to_bits() };
+        assert_ne!(k1, k2);
+        assert_eq!(k1, TruncKey { text: tk, width_bits: 100.0f32.to_bits() });
+    }
 }

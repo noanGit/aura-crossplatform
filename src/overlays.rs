@@ -16,7 +16,7 @@ use eframe::egui::{
 use crate::i18n;
 use crate::images::{IconColor, ImageCache};
 use crate::model::{
-    Album, Artist, LyricLine, Song, default_cover_colors, format_bytes, format_duration, normalize_stream_quality,
+    Album, Artist, Song, default_cover_colors, format_bytes, format_duration, normalize_stream_quality,
 };
 use crate::state::{App, MenuTarget};
 use crate::theme::{self, PLAYER_H, Theme};
@@ -488,7 +488,6 @@ fn baked_backdrop_texture(
     cover_id: &str,
     w: f32,
     h: f32,
-    opacity: f32,
 ) -> Option<egui::TextureId> {
     if cover_id.is_empty() || w <= 1.0 || h <= 1.0 { return None; }
     let raw_key = Id::new(("aura_np_blur_raw", cover_id));
@@ -499,8 +498,9 @@ fn baked_backdrop_texture(
     }
     let raw = raw?;
     if raw.len() < 384 * 384 { return None; }
-    let op = opacity.clamp(0.0, 1.0);
-    let sig = format!("{}|{}|{}|{}", cover_id, w.round() as i32, h.round() as i32, (op * 100.0).round() as i32);
+    // Bake at full opacity; the fade alpha is applied when the texture is
+    // drawn so fade steps never re-bake or reallocate the backdrop texture.
+    let sig = format!("{}|{}|{}", cover_id, w.round() as i32, h.round() as i32);
     let state_key = Id::new("aura_np_backdrop_baked");
     if let Some((cached_sig, handle)) = ctx.data(|d| d.get_temp::<(String, egui::TextureHandle)>(state_key)) {
         if cached_sig == sig { return Some(handle.id()); }
@@ -519,7 +519,7 @@ fn baked_backdrop_texture(
         let sy = (((y_screen - off_y) / scale).floor() as i32).clamp(0, 383) as usize;
         let rel_y = (y_screen / h).clamp(0.0, 1.0);
         let grad_a = 0x59 as f32 / 255.0 + (0xBF - 0x59) as f32 / 255.0 * rel_y;
-        let factor = 0.55 * (1.0 - grad_a) * op;
+        let factor = 0.55 * (1.0 - grad_a);
         for ox in 0..OUT_W {
             let x_screen = (ox as f32 + 0.5) / OUT_W as f32 * w;
             let sx = (((x_screen - off_x) / scale).floor() as i32).clamp(0, 383) as usize;
@@ -547,6 +547,57 @@ fn baked_backdrop_texture(
     Some(id)
 }
 
+struct NpSongView {
+    title: String,
+    artist: String,
+    cover_title: String,
+    cover_key: String,
+    cover_id: String,
+}
+
+fn np_song_view(ctx: &egui::Context, app: &App) -> Option<Arc<NpSongView>> {
+    let s = app.current_song.as_ref()?;
+    let mut sig = 0xcbf2_9ce4_8422_2325u64;
+    np_sig_str(&mut sig, &s.id);
+    np_sig_str(&mut sig, &s.title);
+    np_sig_str(&mut sig, &s.artist);
+    np_sig_str(&mut sig, &s.album);
+    np_sig_str(&mut sig, &s.album_id);
+    np_sig_str(&mut sig, &s.cover_art);
+    np_sig_str(&mut sig, i18n::lang());
+    let cache_id = Id::new("aura_np_song_view_cache");
+    if let Some((cached_sig, view)) = ctx.data(|d| d.get_temp::<(u64, Arc<NpSongView>)>(cache_id)) {
+        if cached_sig == sig {
+            return Some(view);
+        }
+    }
+    let title = if s.title.trim().is_empty() {
+        i18n::t("Unknown title").to_string()
+    } else {
+        s.title.clone()
+    };
+    let artist = s.artist.clone();
+    let key = if !s.album_id.is_empty() {
+        s.album_id.clone()
+    } else {
+        s.id.clone()
+    };
+    let ctitle = if s.album.trim().is_empty() {
+        title.clone()
+    } else {
+        s.album.clone()
+    };
+    let view = Arc::new(NpSongView {
+        title,
+        artist,
+        cover_title: ctitle,
+        cover_key: key,
+        cover_id: s.cover_id(),
+    });
+    ctx.data_mut(|d| d.insert_temp(cache_id, (sig, view.clone())));
+    Some(view)
+}
+
 /// Draws the fullscreen Now Playing view inside `rect` (the area above the
 /// persistent player bar). The caller animates `app.ui.np_alpha` toward 1 while
 /// `now_playing_open` and toward 0 otherwise.
@@ -563,7 +614,7 @@ pub fn draw_now_playing(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
     ensure_overlay_fonts(&ctx);
     // Now Playing is always rendered with the dark palette (like the Go overlay).
     let theme = app.theme().dark_theme();
-    let song = app.current_song.clone();
+    let song = np_song_view(&ctx, app);
 
     let mut close_clicked = false;
 
@@ -579,11 +630,11 @@ pub fn draw_now_playing(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
 
         // --- Backdrop: blurred cover at 55% over black plus 0x59..0xBF gradient
         painter.rect_filled(area, 0.0, Color32::BLACK);
-        if let Some(ref s) = song {
-            let cover_id = s.cover_id();
-            if let Some(tex) = baked_backdrop_texture(app, &ctx, &cover_id, w, h, opacity) {
+        if let Some(s) = song.as_deref() {
+            if let Some(tex) = baked_backdrop_texture(app, &ctx, &s.cover_id, w, h) {
                 let clipped = painter.with_clip_rect(area);
-                paint_texture_rect(&clipped, tex, area, Color32::WHITE);
+                let tint = Color32::from_white_alpha((opacity.clamp(0.0, 1.0) * 255.0).round() as u8);
+                paint_texture_rect(&clipped, tex, area, tint);
             }
         }
 
@@ -604,7 +655,7 @@ pub fn draw_now_playing(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
             area.min.y,
             cover,
             opacity,
-            song.as_ref(),
+            song.as_deref(),
         );
 
         // --- Right column: lyrics pane ------------------------------------
@@ -667,36 +718,12 @@ fn np_artwork(
     area_top: f32,
     cover: f32,
     opacity: f32,
-    song: Option<&Song>,
+    song: Option<&NpSongView>,
 ) {
     let h = clip.height();
-    let (title, artist, cover_title, cover_key, cover_id) = match song {
-        Some(s) => {
-            let title = if s.title.trim().is_empty() {
-                i18n::t("Unknown title").to_string()
-            } else {
-                s.title.clone()
-            };
-            let artist = s.artist.clone();
-            let key = if !s.album_id.is_empty() {
-                s.album_id.clone()
-            } else {
-                s.id.clone()
-            };
-            let ctitle = if s.album.trim().is_empty() {
-                title.clone()
-            } else {
-                s.album.clone()
-            };
-            (title, artist, ctitle, key, s.cover_id())
-        }
-        None => (
-            i18n::t("Nothing playing").to_string(),
-            String::new(),
-            "Aurora".to_string(),
-            "Aurora".to_string(),
-            String::new(),
-        ),
+    let (title, artist, cover_title, cover_key, cover_id): (&str, &str, &str, &str, &str) = match song {
+        Some(s) => (&s.title, &s.artist, &s.cover_title, &s.cover_key, &s.cover_id),
+        None => (i18n::t("Nothing playing"), "", "Aurora", "Aurora", ""),
     };
 
     let large = cover > 460.0;
@@ -709,7 +736,7 @@ fn np_artwork(
 
     // Title: Vavin, centred, wrap words, max 2 lines with ellipsis.
     let mut title_job = egui::text::LayoutJob::simple(
-        title.clone(),
+        title.to_string(),
         widgets::heading_font(title_size),
         title_color,
         cover.max(1.0),
@@ -726,7 +753,7 @@ fn np_artwork(
         None
     } else {
         let mut job = egui::text::LayoutJob::simple(
-            artist.clone(),
+            artist.to_string(),
             widgets::font(artist_size),
             artist_color,
             cover.max(1.0),
@@ -773,9 +800,9 @@ fn np_artwork(
         &measure,
         ctx,
         cover_rect,
-        &cover_title,
-        &cover_key,
-        &cover_id,
+        cover_title,
+        cover_key,
+        cover_id,
         16.0,
         opacity,
     );
@@ -794,7 +821,7 @@ fn np_artwork(
     let text_top = start_y + cover + gap_cover_text;
 
     // Context menu on right-click over the artwork or the track text.
-    if let Some(s) = song {
+    if song.is_some() {
         let cover_resp = ui.interact(cover_rect, Id::new("aura_np_cover"), Sense::click());
         let text_rect = Rect::from_min_max(
             Pos2::new(cx, text_top),
@@ -802,18 +829,20 @@ fn np_artwork(
         );
         let text_resp = ui.interact(text_rect, Id::new("aura_np_text"), Sense::click());
         if cover_resp.secondary_clicked() || text_resp.secondary_clicked() {
-            let pos = ctx
-                .pointer_interact_pos()
-                .unwrap_or_else(|| cover_rect.center());
-            app.ui.menu_pos = pos;
-            app.ui.menu = Some(MenuTarget::Track(s.clone()));
+            if let Some(song) = app.current_song.clone() {
+                let pos = ctx
+                    .pointer_interact_pos()
+                    .unwrap_or_else(|| cover_rect.center());
+                app.ui.menu_pos = pos;
+                app.ui.menu = Some(MenuTarget::Track(song));
+            }
         }
     }
 }
 
 #[derive(Clone)]
 struct NpLyricState {
-    sig: String,
+    sig: u64,
     initialized: bool,
     prev_active: usize,
     active: usize,
@@ -841,6 +870,161 @@ fn np_lyric_rows(galley: &egui::Galley, text: &str) -> Vec<(String, f32)> {
         out.push((text.to_string(), galley.size().y.max(1.0)));
     }
     out
+}
+
+fn np_sig_mix(h: &mut u64, v: u64) {
+    *h ^= v;
+    *h = h.wrapping_mul(0x1000_0000_01b3);
+}
+
+fn np_sig_str(h: &mut u64, s: &str) {
+    np_sig_mix(h, s.len() as u64);
+    for &b in s.as_bytes() {
+        *h ^= b as u64;
+        *h = h.wrapping_mul(0x1000_0000_01b3);
+    }
+}
+
+fn np_sig_translations(h: &mut u64, map: &std::collections::HashMap<String, String>) {
+    let mut xor = 0u64;
+    let mut sum = 0u64;
+    for (k, v) in map {
+        let mut e = 0xcbf2_9ce4_8422_2325u64;
+        np_sig_str(&mut e, k);
+        np_sig_str(&mut e, v);
+        xor ^= e;
+        sum = sum.wrapping_add(e);
+    }
+    np_sig_mix(h, map.len() as u64);
+    np_sig_mix(h, xor);
+    np_sig_mix(h, sum);
+}
+
+struct NpLyricGroupCache {
+    text: String,
+    height: f32,
+    galley: Arc<egui::Galley>,
+}
+
+struct NpLyricTranslationCache {
+    galley: Arc<egui::Galley>,
+}
+
+struct NpLyricsLayout {
+    sig: u64,
+    rows: Vec<crate::lyrics::DisplayRow>,
+    heights: Vec<f32>,
+    row_heights: Vec<f32>,
+    offsets: Vec<f32>,
+    row_groups: Vec<Vec<NpLyricGroupCache>>,
+    base_galleys: Vec<Option<Arc<egui::Galley>>>,
+    translations: Vec<Option<NpLyricTranslationCache>>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn np_lyrics_layout(
+    ctx: &egui::Context,
+    app: &App,
+    inner_w: f32,
+    line_size: f32,
+    spacing: f32,
+    show_translations: bool,
+) -> Arc<NpLyricsLayout> {
+    let doc = &app.lyrics.doc;
+    let fonts_ready = overlay_fonts_ready(ctx);
+    let mut sig = 0xcbf2_9ce4_8422_2325u64;
+    np_sig_mix(&mut sig, 2);
+    np_sig_str(&mut sig, &app.lyrics.track_key);
+    np_sig_str(&mut sig, &doc.title);
+    np_sig_str(&mut sig, &doc.artist);
+    np_sig_str(&mut sig, i18n::lang());
+    np_sig_mix(&mut sig, doc.lines.len() as u64);
+    np_sig_mix(&mut sig, doc.timed as u64);
+    np_sig_mix(&mut sig, doc.instrumental as u64);
+    for line in &doc.lines {
+        np_sig_mix(&mut sig, line.time.to_bits());
+        np_sig_str(&mut sig, &line.text);
+    }
+    np_sig_mix(&mut sig, inner_w.to_bits() as u64);
+    np_sig_mix(&mut sig, line_size.to_bits() as u64);
+    np_sig_mix(&mut sig, spacing.to_bits() as u64);
+    np_sig_mix(&mut sig, show_translations as u64);
+    np_sig_mix(&mut sig, fonts_ready as u64);
+    np_sig_mix(&mut sig, ctx.pixels_per_point().to_bits() as u64);
+    if show_translations {
+        np_sig_translations(&mut sig, &app.lyrics.translation);
+    }
+    let cache_id = Id::new("aura_np_lyrics_layout_cache");
+    if let Some(cached) = ctx.data(|d| d.get_temp::<Arc<NpLyricsLayout>>(cache_id)) {
+        if cached.sig == sig {
+            return cached;
+        }
+    }
+    let rows = crate::lyrics::display_rows(doc);
+    let n = rows.len();
+    let body_font = overlay_bold(ctx, line_size);
+    let trans_size = (line_size * 0.42).clamp(16.0, 28.0);
+    let trans_font = widgets::font(trans_size);
+    let trans_gap = 10.0_f32;
+    let mut heights = Vec::with_capacity(n);
+    let mut row_heights = Vec::with_capacity(n);
+    let mut row_groups = Vec::with_capacity(n);
+    let mut base_galleys = Vec::with_capacity(n);
+    let mut translations = Vec::with_capacity(n);
+    for row in &rows {
+        let txt = &row.text;
+        let g = ctx.fonts(|f| f.layout(txt.clone(), body_font.clone(), Color32::PLACEHOLDER, inner_w));
+        heights.push(g.size().y.max(line_size));
+        let groups = np_lyric_rows(&g, txt)
+            .into_iter()
+            .map(|(text, height)| {
+                let galley = ctx.fonts(|f| {
+                    f.layout_no_wrap(text.clone(), body_font.clone(), Color32::PLACEHOLDER)
+                });
+                NpLyricGroupCache { text, height, galley }
+            })
+            .collect();
+        row_groups.push(groups);
+        base_galleys.push(Some(g));
+        let trans = if show_translations {
+            app.lyrics
+                .translation
+                .get(txt)
+                .filter(|v| !v.is_empty())
+                .map(|tr| {
+                    let galley = ctx.fonts(|f| {
+                        f.layout(tr.clone(), trans_font.clone(), Color32::PLACEHOLDER, inner_w)
+                    });
+                    NpLyricTranslationCache { galley }
+                })
+        } else {
+            None
+        };
+        let trans_h = trans
+            .as_ref()
+            .map(|t| t.galley.size().y + trans_gap)
+            .unwrap_or(0.0);
+        translations.push(trans);
+        let i = heights.len() - 1;
+        row_heights.push(heights[i] + trans_h);
+    }
+    let mut offsets = Vec::with_capacity(n + 1);
+    offsets.push(0.0_f32);
+    for i in 0..n {
+        offsets.push(offsets[i] + row_heights[i] + spacing);
+    }
+    let layout = Arc::new(NpLyricsLayout {
+        sig,
+        rows,
+        heights,
+        row_heights,
+        offsets,
+        row_groups,
+        base_galleys,
+        translations,
+    });
+    ctx.data_mut(|d| d.insert_temp(cache_id, layout.clone()));
+    layout
 }
 
 fn np_lyrics(
@@ -960,20 +1144,9 @@ fn np_lyrics(
 
     // Synced / plain lyrics sheet.
     app.update_lyrics_active();
-    let lines: Vec<LyricLine> = app.lyrics.doc.lines.clone();
     let timed = app.lyrics.doc.timed;
     let instrumental = app.lyrics.doc.instrumental;
-    let track_key = app.lyrics.track_key.clone();
-    let doc_title = app.lyrics.doc.title.clone();
-    let doc_artist = app.lyrics.doc.artist.clone();
     let lyrics_sec = app.lyrics_time_sec();
-    let rows = crate::lyrics::display_rows(&app.lyrics.doc);
-    let n = rows.len();
-    let active = if timed {
-        crate::lyrics::active_row_index(&rows, lyrics_sec).min(n.saturating_sub(1))
-    } else {
-        0
-    };
 
     let h = right.height();
     let line_size = (h * 0.085).clamp(48.0, 80.0).round();
@@ -983,52 +1156,21 @@ fn np_lyrics(
     let sheet_x = right.min.x + (right.width() - sheet_w) / 2.0;
     let sheet_rect = Rect::from_min_size(Pos2::new(sheet_x, right.min.y), Vec2::new(sheet_w, h));
     let inner_w = (sheet_w - 2.0 * pad_x).max(60.0);
-    let focus = if timed { active.min(n.saturating_sub(1)) } else { 0 };
-
     let show_translations = app.cfg.translate_lyrics;
-    let translations = app.lyrics.translation.clone();
-    let trans_size = (line_size * 0.42).clamp(16.0, 28.0);
-    let trans_font = widgets::font(trans_size);
+    let layout = np_lyrics_layout(ctx, app, inner_w, line_size, spacing, show_translations);
+    let rows = &layout.rows;
+    let n = rows.len();
+    let active = if timed {
+        crate::lyrics::active_row_index(rows, lyrics_sec).min(n.saturating_sub(1))
+    } else {
+        0
+    };
+    let focus = if timed { active.min(n.saturating_sub(1)) } else { 0 };
+    let heights = &layout.heights;
+    let row_heights = &layout.row_heights;
+    let offsets = &layout.offsets;
     let trans_gap = 10.0_f32;
 
-    // Measure every line at the full active size with real Go Bold metrics.
-    // Keep the row breaks so scaling the active line never reflows mid-animation.
-    let body_font = overlay_bold(ctx, line_size);
-    let mut heights = Vec::with_capacity(n);
-    let mut row_heights = Vec::with_capacity(n);
-    let mut row_groups: Vec<Vec<(String, f32)>> = Vec::with_capacity(n);
-    for row in rows.iter() {
-        let txt = row.text.clone();
-        let job = egui::text::LayoutJob::simple(
-            txt.clone(),
-            body_font.clone(),
-            Color32::WHITE,
-            inner_w,
-        );
-        let g = painter.layout_job(job);
-        heights.push(g.size().y.max(line_size));
-        row_groups.push(np_lyric_rows(&g, &txt));
-        let translation = if show_translations {
-            translations.get(&txt).filter(|v| !v.is_empty())
-        } else {
-            None
-        };
-        let trans_h = translation
-            .map(|tr| {
-                painter
-                    .layout(tr.clone(), trans_font.clone(), Color32::WHITE, inner_w)
-                    .size()
-                    .y
-                    + trans_gap
-            })
-            .unwrap_or(0.0);
-        row_heights.push(heights[heights.len() - 1] + trans_h);
-    }
-    let mut offsets = Vec::with_capacity(n + 1);
-    offsets.push(0.0_f32);
-    for i in 0..n {
-        offsets.push(offsets[i] + row_heights[i] + spacing);
-    }
     let top_spacer = h * 0.42;
     let bottom_spacer = h * 0.55;
     let content_h = top_spacer + offsets[n] + bottom_spacer;
@@ -1039,24 +1181,13 @@ fn np_lyrics(
         0.0
     };
 
-    let sig = format!(
-        "{}|{}|{}|{}|{}|{}|{}|{}|{}",
-        track_key,
-        doc_title,
-        doc_artist,
-        n,
-        inner_w.round() as i32,
-        if timed { 1 } else { 0 },
-        if overlay_fonts_ready(ctx) { 1 } else { 0 },
-        if show_translations { 1 } else { 0 },
-        translations.len()
-    );
+    let sig = layout.sig;
     let time = ctx.input(|i| i.time);
     let state_id = Id::new("aura_np_lyric_state");
     let mut st = ui
         .data(|d| d.get_temp::<NpLyricState>(state_id))
         .unwrap_or_else(|| NpLyricState {
-            sig: String::new(),
+            sig: 0,
             initialized: false,
             prev_active: 0,
             active: 0,
@@ -1085,7 +1216,7 @@ fn np_lyrics(
 
     let mut prev_browsing = false;
     if !st.initialized || st.sig != sig {
-        let first = !st.initialized || st.sig.is_empty();
+        let first = !st.initialized;
         st.initialized = true;
         st.sig = sig;
         st.prev_active = active;
@@ -1166,7 +1297,11 @@ fn np_lyrics(
     let sheet_painter = ui.painter().with_clip_rect(sheet_rect);
     let karaoke = app.cfg.beta_karaoke_lyrics;
     let playing = app.playing;
+    let body_font = overlay_bold(ctx, line_size);
+    let doc_lines = &app.lyrics.doc.lines;
+    let track_key = app.lyrics.track_key.as_str();
     let mut cascade_repaint = false;
+    let mut pending_seek: Option<i64> = None;
 
     for i in 0..n {
         let line_top = top_spacer + offsets[i] - offset_used;
@@ -1176,12 +1311,8 @@ fn np_lyrics(
             continue;
         }
         let row = &rows[i];
-        let text = row.text.clone();
-        let trans_txt = if show_translations {
-            translations.get(&text).filter(|v| !v.is_empty()).cloned()
-        } else {
-            None
-        };
+        let text = row.text.as_str();
+        let trans_txt = layout.translations[i].as_ref();
         let cy = line_top + lh / 2.0;
         let edge = edge_fade_mask(cy, h, fade_h);
 
@@ -1220,7 +1351,7 @@ fn np_lyrics(
                         crate::lyrics::RowKind::Lyric { line_idx, .. }
                             if karaoke && !instrumental =>
                         {
-                            let p = crate::lyrics::word_highlights(&text, &lines, line_idx, lyrics_sec);
+                            let p = crate::lyrics::word_highlights(text, doc_lines, line_idx, lyrics_sec);
                             if crate::lyrics::cascade_in_progress(&p) { Some(p) } else { None }
                         }
                         _ => None,
@@ -1237,14 +1368,14 @@ fn np_lyrics(
                             .round()
                             .clamp(0.0, 255.0) as u8,
                     );
-                    let rows = &row_groups[i];
+                    let groups = &layout.row_groups[i];
                     let mut ry = gy;
                     let mut cursor = 0usize;
-                    for (row_text, row_h) in rows {
-                        if !row_text.is_empty() {
+                    for group in groups {
+                        if !group.text.is_empty() {
                             let galley = crate::lyrics::layout_colored_row(
                                 ctx,
-                                row_text,
+                                &group.text,
                                 &body_font,
                                 dim_col,
                                 col,
@@ -1259,41 +1390,32 @@ fn np_lyrics(
                                 scale,
                             );
                         }
-                        ry += row_h * scale;
+                        ry += group.height * scale;
                     }
                     if playing {
                         cascade_repaint = true;
                     }
                 } else if (scale - 1.0).abs() < 0.0005 {
-                    let galley = sheet_painter.layout(
-                        text.clone(),
-                        body_font.clone(),
-                        col,
-                        inner_w,
-                    );
-                    sheet_painter.galley(Pos2::new(gx, gy), galley, col);
+                    if let Some(galley) = layout.base_galleys[i].as_ref() {
+                        sheet_painter.galley(Pos2::new(gx, gy), galley.clone(), col);
+                    }
                 } else {
-                    let rows = &row_groups[i];
+                    let groups = &layout.row_groups[i];
                     let mut ry = gy;
-                    for (row_text, row_h) in rows {
-                        if !row_text.is_empty() {
-                            let galley = sheet_painter.layout_no_wrap(
-                                row_text.clone(),
-                                body_font.clone(),
-                                col,
-                            );
+                    for group in groups {
+                        if !group.text.is_empty() {
                             crate::lyrics::paint_scaled_text(
                                 &sheet_painter,
                                 Pos2::new(gx, ry),
-                                galley,
+                                group.galley.clone(),
                                 col,
                                 scale,
                             );
                         }
-                        ry += row_h * scale;
+                        ry += group.height * scale;
                     }
                 }
-                if let Some(tr) = trans_txt.as_ref() {
+                if let Some(tr) = trans_txt {
                     let trans_op = (op * 0.62).clamp(0.0, 1.0);
                     let tcol = Color32::from_rgba_unmultiplied(
                         255,
@@ -1301,10 +1423,9 @@ fn np_lyrics(
                         255,
                         (trans_op * 255.0).round().clamp(0.0, 255.0) as u8,
                     );
-                    let galley = sheet_painter.layout(tr.clone(), trans_font.clone(), tcol, inner_w);
                     sheet_painter.galley(
                         Pos2::new(gx, screen_top + lh + trans_gap),
-                        galley,
+                        tr.galley.clone(),
                         tcol,
                     );
                 }
@@ -1321,14 +1442,14 @@ fn np_lyrics(
             if drawable && row_rect.max.y > sheet_rect.min.y && row_rect.min.y < sheet_rect.max.y {
                 let resp = ui.interact(
                     row_rect,
-                    Id::new(("aura_np_lyric_click", track_key.clone(), i)),
+                    Id::new(("aura_np_lyric_click", track_key, i)),
                     Sense::click(),
                 );
                 if resp.hovered() {
                     ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
                 }
                 if resp.clicked() {
-                    app.seek_ms((seek_time * 1000.0).round() as i64);
+                    pending_seek = Some((seek_time * 1000.0).round() as i64);
                 }
             }
         } else {
@@ -1336,10 +1457,11 @@ fn np_lyrics(
             if op > 0.01 && !text.trim().is_empty() {
                 let alpha = (op.clamp(0.0, 1.0) * 255.0).round() as u8;
                 let col = Color32::from_rgba_unmultiplied(255, 255, 255, alpha);
-                let galley = sheet_painter.layout(text, overlay_bold(ctx, line_size), col, inner_w);
                 let pos = Pos2::new(sheet_rect.min.x + pad_x, sheet_rect.min.y + line_top);
-                sheet_painter.galley(pos, galley, col);
-                if let Some(tr) = trans_txt.as_ref() {
+                if let Some(galley) = layout.base_galleys[i].as_ref() {
+                    sheet_painter.galley(pos, galley.clone(), col);
+                }
+                if let Some(tr) = trans_txt {
                     let trans_op = (op * 0.62).clamp(0.0, 1.0);
                     let tcol = Color32::from_rgba_unmultiplied(
                         255,
@@ -1347,10 +1469,9 @@ fn np_lyrics(
                         255,
                         (trans_op * 255.0).round().clamp(0.0, 255.0) as u8,
                     );
-                    let galley = sheet_painter.layout(tr.clone(), trans_font.clone(), tcol, inner_w);
                     sheet_painter.galley(
                         Pos2::new(sheet_rect.min.x + pad_x, sheet_rect.min.y + line_top + lh + trans_gap),
-                        galley,
+                        tr.galley.clone(),
                         tcol,
                     );
                 }
@@ -1359,6 +1480,9 @@ fn np_lyrics(
     }
     if cascade_repaint {
         ctx.request_repaint_after(Duration::from_millis(16));
+    }
+    if let Some(ms) = pending_seek {
+        app.seek_ms(ms);
     }
 
     // Reload pill at the bottom-right of the lyrics column.

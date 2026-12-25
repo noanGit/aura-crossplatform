@@ -2,6 +2,8 @@
 //! queue / lyrics pane. The layout and palette mirror the Go + Gio reference
 //! implementation (ui/gioapp/app.go, player.go, menus.go).
 
+use std::borrow::Cow;
+use std::sync::Arc;
 use std::time::Duration;
 
 use eframe::egui::{
@@ -60,17 +62,17 @@ fn paint_text(
     if text.is_empty() || rect.width() <= 1.0 || rect.height() <= 1.0 {
         return;
     }
-    let shown = if truncate {
-        widgets::truncate_to_width(ui, text, font_id.clone(), rect.width())
+    let shown: Cow<'_, str> = if truncate {
+        widgets::truncate_to_width_cow(ui, text, font_id.clone(), rect.width())
     } else {
-        text.to_string()
+        Cow::Borrowed(text)
     };
     let clip = ui.clip_rect().intersect(rect);
     if clip.width() <= 0.5 || clip.height() <= 0.5 {
         return;
     }
     let painter = ui.painter().with_clip_rect(clip);
-    painter.text(text_anchor(rect, align), align, shown, font_id, color);
+    painter.text(text_anchor(rect, align), align, shown.as_ref(), font_id, color);
 }
 
 /// Single-line text placed with the Go `drawTextRow` metrics: the 1.35em
@@ -89,7 +91,7 @@ fn paint_text_row(
     if text.is_empty() || rect.width() <= 1.0 || rect.height() <= 1.0 {
         return;
     }
-    let shown = widgets::truncate_to_width(ui, text, font_id.clone(), rect.width());
+    let shown: Cow<'_, str> = widgets::truncate_to_width_cow(ui, text, font_id.clone(), rect.width());
     if shown.is_empty() {
         return;
     }
@@ -105,7 +107,7 @@ fn paint_text_row(
     }
     let painter = ui.painter().with_clip_rect(clip);
     let align = Align2([align_x, Align::Min]);
-    painter.text(Pos2::new(x, y), align, &shown, font_id, color);
+    painter.text(Pos2::new(x, y), align, shown.as_ref(), font_id, color);
 }
 
 /// Word-wrapped text centred horizontally inside `rect` and anchored at its
@@ -686,22 +688,20 @@ fn draw_sidebar_inner(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
     if app.ui.suggest_hidden {
         app.ui.suggestions.clear();
     } else {
-        let q = app.ui.search_query.trim().to_string();
+        let q = app.ui.search_query.trim();
         if q.is_empty() {
             app.ui.suggestions.clear();
             app.ui.last_suggest_query.clear();
         } else {
-            let lib_sig = format!(
-                "{}/{}/{}",
+            let lib_sig = (
                 app.library_artists.len(),
                 app.library_albums.len(),
-                app.library_songs.len()
+                app.library_songs.len(),
             );
             let sig_id = Id::new("aura_suggest_library_sig");
-            let last_sig = ui
-                .data(|d| d.get_temp::<String>(sig_id))
-                .unwrap_or_default();
-            if q != app.ui.last_suggest_query || lib_sig != last_sig {
+            let last_sig = ui.data(|d| d.get_temp::<(usize, usize, usize)>(sig_id));
+            if q != app.ui.last_suggest_query || last_sig != Some(lib_sig) {
+                let q = q.to_string();
                 app.ui.suggestions = build_suggestions(app, &q, 5);
                 app.ui.last_suggest_query = q;
                 ui.data_mut(|d| d.insert_temp(sig_id, lib_sig));
@@ -728,9 +728,9 @@ fn draw_sidebar_inner(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
         &app.route,
         Route::Detail(..) | Route::Search | Route::Settings
     ) {
-        let sec = app.route.section().to_string();
+        let sec = app.route.section();
         if last_root != sec {
-            last_root = sec;
+            last_root = sec.to_string();
             ui.data_mut(|d| d.insert_temp(last_root_id, last_root.clone()));
         }
     }
@@ -876,17 +876,17 @@ fn draw_sidebar_inner(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
     // then fall back to the server name.
     const NOTIFICATION_TTL: f64 = 10.0;
     let now = ui.input(|i| i.time);
-    let note_now = app.note.clone();
-    if app.ui.last_note_rev != app.ui.note_rev || note_now != app.ui.last_note_seen {
+    if app.ui.last_note_rev != app.ui.note_rev || app.note != app.ui.last_note_seen {
         app.ui.last_note_rev = app.ui.note_rev;
-        app.ui.last_note_seen = note_now.clone();
+        app.ui.last_note_seen = app.note.clone();
         app.ui.note_shown_at = now;
     }
+    let has_note = !app.note.is_empty();
     let pill_hovered = ui.rect_contains_pointer(pill_rect);
-    if pill_hovered && !note_now.is_empty() {
+    if pill_hovered && has_note {
         app.ui.note_shown_at = now;
     }
-    let note_remaining = if !note_now.is_empty() {
+    let note_remaining = if has_note {
         NOTIFICATION_TTL - (now - app.ui.note_shown_at)
     } else {
         0.0
@@ -919,7 +919,7 @@ fn draw_sidebar_inner(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
             NoteLevel::Info,
         )
     } else if note_visible {
-        (note_now, Some(note_remaining), app.note_level)
+        (app.note.clone(), Some(note_remaining), app.note_level)
     } else {
         (String::new(), None, NoteLevel::Info)
     };
@@ -1315,6 +1315,101 @@ fn wheel_steps(ui: &Ui) -> f32 {
     })
 }
 
+struct PlayerBarInfo {
+    has_song: bool,
+    title: String,
+    artist: String,
+    artist_display: String,
+    cover_title: String,
+    cover_key: String,
+    cover_id: String,
+    refs: Vec<ArtistRef>,
+    starred: bool,
+}
+
+fn player_bar_info(ctx: &egui::Context, app: &App) -> Arc<PlayerBarInfo> {
+    let mut sig = 0xcbf2_9ce4_8422_2325u64;
+    sig_mix(&mut sig, 7);
+    sig_str(&mut sig, i18n::lang());
+    sig_mix(&mut sig, app.library_rev as u64);
+    sig_mix(&mut sig, app.library_artists.len() as u64);
+    if let Some(s) = app.current_song.as_ref() {
+        sig_mix(&mut sig, 1);
+        sig_str(&mut sig, &s.id);
+        sig_str(&mut sig, &s.title);
+        sig_str(&mut sig, &s.artist);
+        sig_str(&mut sig, &s.artist_id);
+        sig_str(&mut sig, &s.album);
+        sig_str(&mut sig, &s.album_id);
+        sig_str(&mut sig, &s.cover_art);
+        sig_mix(&mut sig, (s.artists.len() as u64) << 1 | if app.is_song_starred(s) { 1 } else { 0 });
+        for a in &s.artists {
+            sig_str(&mut sig, &a.id);
+            sig_str(&mut sig, &a.name);
+        }
+    }
+    let cache_id = Id::new("aura_player_bar_info_cache");
+    if let Some((cached_sig, info)) = ctx.data(|d| d.get_temp::<(u64, Arc<PlayerBarInfo>)>(cache_id)) {
+        if cached_sig == sig {
+            return info;
+        }
+    }
+    let info = match app.current_song.as_ref() {
+        Some(s) => {
+            let title = if s.title.is_empty() {
+                i18n::t("Unknown title").to_string()
+            } else {
+                s.title.clone()
+            };
+            let refs = app.song_artist_refs(s);
+            let display = if !refs.is_empty() && refs.iter().any(|r| !r.name.is_empty()) {
+                let mut out = String::new();
+                for r in refs.iter().filter(|r| !r.name.is_empty()) {
+                    if !out.is_empty() { out.push_str("; "); }
+                    out.push_str(&r.name);
+                }
+                out
+            } else if !s.artist.is_empty() {
+                s.artist.clone()
+            } else {
+                i18n::t("Unknown artist").to_string()
+            };
+            let artist = if display.is_empty() {
+                i18n::t("Unknown artist").to_string()
+            } else {
+                display.clone()
+            };
+            let cover_title = if s.album.is_empty() { title.clone() } else { s.album.clone() };
+            let cover_key = if s.album_id.is_empty() { s.id.clone() } else { s.album_id.clone() };
+            PlayerBarInfo {
+                has_song: true,
+                title,
+                artist,
+                artist_display: display,
+                cover_title,
+                cover_key,
+                cover_id: s.cover_id(),
+                refs,
+                starred: app.is_song_starred(s),
+            }
+        }
+        None => PlayerBarInfo {
+            has_song: false,
+            title: i18n::t("Nothing playing").to_string(),
+            artist: i18n::t("Pick a track to start listening").to_string(),
+            artist_display: String::new(),
+            cover_title: APP_NAME.to_string(),
+            cover_key: APP_NAME.to_string(),
+            cover_id: String::new(),
+            refs: Vec::new(),
+            starred: false,
+        },
+    };
+    let info = Arc::new(info);
+    ctx.data_mut(|d| d.insert_temp(cache_id, (sig, info.clone())));
+    info
+}
+
 pub fn draw_player_bar(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
     // The player bar follows the active appearance: dark #111 in dark mode,
     // #E5E5E5 in light mode, with matching foreground colours.
@@ -1377,54 +1472,13 @@ pub fn draw_player_bar(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
         }
         let info_w = left_w;
         let info_left = rect.left() + pad;
-        let song = app.current_song.clone();
-
-        let (title, artist, artist_display, cover_title, cover_key, cover_id) = match &song {
-            Some(s) => {
-                let t = if s.title.is_empty() {
-                    i18n::t("Unknown title").to_string()
-                } else {
-                    s.title.clone()
-                };
-                let refs = app.song_artist_refs(s);
-                let names: Vec<String> = refs
-                    .iter()
-                    .filter(|r| !r.name.is_empty())
-                    .map(|r| r.name.clone())
-                    .collect();
-                let display = if !names.is_empty() {
-                    names.join("; ")
-                } else if !s.artist.is_empty() {
-                    s.artist.clone()
-                } else {
-                    i18n::t("Unknown artist").to_string()
-                };
-                let artist = if display.is_empty() {
-                    i18n::t("Unknown artist").to_string()
-                } else {
-                    display.clone()
-                };
-                let ct = if s.album.is_empty() {
-                    t.clone()
-                } else {
-                    s.album.clone()
-                };
-                let ck = if s.album_id.is_empty() {
-                    s.id.clone()
-                } else {
-                    s.album_id.clone()
-                };
-                (t, artist, display, ct, ck, s.cover_id())
-            }
-            None => (
-                i18n::t("Nothing playing").to_string(),
-                i18n::t("Pick a track to start listening").to_string(),
-                String::new(),
-                APP_NAME.to_string(),
-                APP_NAME.to_string(),
-                String::new(),
-            ),
-        };
+        let info = player_bar_info(ui.ctx(), app);
+        let title = &info.title;
+        let artist = &info.artist;
+        let artist_display = &info.artist_display;
+        let cover_title = &info.cover_title;
+        let cover_key = &info.cover_key;
+        let cover_id = &info.cover_id;
 
         let cover_x = info_left;
         let cy = rect.top() + (h - cover_size) / 2.0;
@@ -1442,13 +1496,13 @@ pub fn draw_player_bar(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
 
             // Interaction for the cover is registered before painting the cover.
             let mut cover_clicked = false;
-            let mut cover_menu: Option<(Song, Pos2)> = None;
-            if let Some(s) = &song {
+            let mut cover_menu: Option<Pos2> = None;
+            if info.has_song {
                 let resp = ui
                     .allocate_rect(cover_rect, Sense::click())
                     .on_hover_cursor(CursorIcon::PointingHand);
                 if resp.secondary_clicked() {
-                    cover_menu = Some((s.clone(), pointer_pos_or(ui, cover_rect.center())));
+                    cover_menu = Some(pointer_pos_or(ui, cover_rect.center()));
                 } else if resp.clicked() {
                     cover_clicked = true;
                 }
@@ -1467,8 +1521,10 @@ pub fn draw_player_bar(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
             if cover_clicked {
                 app.toggle_now_playing();
             }
-            if let Some((s, pos)) = cover_menu {
-                open_track_menu(app, s, pos);
+            if let Some(pos) = cover_menu {
+                if let Some(song) = app.current_song.clone() {
+                    open_track_menu(app, song, pos);
+                }
             }
         }
         let content_x = if show_cover {
@@ -1477,7 +1533,7 @@ pub fn draw_player_bar(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
             info_left
         };
 
-        if let Some(s) = &song {
+        if info.has_song {
             // Title / artist block.
             if show_text {
                 let tx = content_x;
@@ -1511,9 +1567,13 @@ pub fn draw_player_bar(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
                     .allocate_rect(title_rect, Sense::click())
                     .on_hover_cursor(CursorIcon::PointingHand);
                 if title_resp.secondary_clicked() {
-                    open_track_menu(app, s.clone(), pointer_pos_or(ui, title_rect.center()));
+                    if let Some(song) = app.current_song.clone() {
+                        open_track_menu(app, song, pointer_pos_or(ui, title_rect.center()));
+                    }
                 } else if title_resp.clicked() {
-                    open_song_album_or_artist(app, s);
+                    if let Some(song) = app.current_song.clone() {
+                        open_song_album_or_artist(app, &song);
+                    }
                 }
                 let ht = theme::animate_hover(ui.ctx(), title_resp.id, title_resp.hovered() || title_resp.is_pointer_button_down_on());
                 let title_col = theme::lerp_color(theme.text, theme.accent, ht);
@@ -1532,12 +1592,11 @@ pub fn draw_player_bar(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
                     Pos2::new(tx, text_center_y),
                     Pos2::new(tx + text_w, text_center_y + 18.0),
                 );
-                let refs = app.song_artist_refs(s);
                 let _ = artist_line(
                     app,
                     ui,
                     artist_rect,
-                    &refs,
+                    &info.refs,
                     13.0,
                     theme.text_dim,
                     theme.accent,
@@ -1553,7 +1612,7 @@ pub fn draw_player_bar(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
                         Pos2::new(hx, rect.center().y - heart_size / 2.0),
                         Vec2::splat(heart_size),
                     );
-                    let starred = app.is_song_starred(s);
+                    let starred = info.starred;
                     let tint = if starred { theme.accent } else { theme.text_dim };
                     let h_resp = ui
                         .allocate_rect(heart_rect, Sense::click())
@@ -1580,8 +1639,12 @@ pub fn draw_player_bar(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
                             IconColor::Custom(tint),
                         );
                     }
-                    if h_resp.clicked() && !s.id.is_empty() {
-                        app.toggle_favorite(s);
+                    if h_resp.clicked() {
+                        if let Some(song) = app.current_song.clone() {
+                            if !song.id.is_empty() {
+                                app.toggle_favorite(&song);
+                            }
+                        }
                     }
                 }
             }
@@ -2134,6 +2197,10 @@ pub fn draw_queue_view(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
             .data(|d| d.get_temp::<f32>(queue_scroll_id))
             .unwrap_or(0.0);
 
+        // Move the queue out while drawing so rows can borrow songs directly
+        // instead of cloning every visible entry each frame. Restore it before
+        // handling any click actions below.
+        let queue = std::mem::take(&mut app.queue);
         let queue_out = ScrollArea::vertical()
             .id_salt("aura_queue_scroll")
             .auto_shrink([false, false])
@@ -2154,14 +2221,9 @@ pub fn draw_queue_view(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
                     return;
                 }
 
-                let visible_songs: Vec<(usize, Song)> = (first..end)
-                    .map(|row| {
-                        let orig = (pos + row) % n;
-                        (orig, app.queue[orig].clone())
-                    })
-                    .collect();
-
-                for (row, (orig, song)) in visible_songs.into_iter().enumerate() {
+                for row in first..end {
+                    let orig = (pos + row) % n;
+                    let song = &queue[orig];
                     let row_idx = first + row;
                     let y = origin.y + top_pad + row_idx as f32 * row_h;
                     let row_rect = Rect::from_min_size(
@@ -2187,18 +2249,25 @@ pub fn draw_queue_view(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
                         Pos2::new(row_rect.left() + 4.0, row_rect.center().y - thumb / 2.0),
                         Vec2::splat(thumb),
                     );
-                    let title = if song.title.is_empty() {
-                        i18n::t("Unknown title").to_string()
+                    let title: &str = if song.title.is_empty() {
+                        i18n::t("Unknown title")
                     } else {
-                        song.title.clone()
+                        song.title.as_str()
+                    };
+                    let cover_id: &str = if !song.cover_art.is_empty() {
+                        song.cover_art.as_str()
+                    } else if !song.album_id.is_empty() {
+                        song.album_id.as_str()
+                    } else {
+                        song.id.as_str()
                     };
                     widgets::paint_cover(
                         ui,
                         &mut app.images,
                         cover_rect,
-                        &title,
+                        title,
                         &song.id,
-                        &song.cover_id(),
+                        cover_id,
                         6.0,
                         if resp.hovered() { 1.0 } else { 0.0 },
                     );
@@ -2217,14 +2286,14 @@ pub fn draw_queue_view(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
                             Pos2::new(tx, row_rect.center().y - 19.0),
                             Pos2::new(text_right, row_rect.center().y - 1.0),
                         ),
-                        &title,
+                        title,
                         widgets::font(15.0),
                         15.0,
                         title_color,
                         Align::Min,
                         0.0,
                     );
-                    let refs = app.song_artist_refs(&song);
+                    let refs = app.song_artist_refs(song);
                     let artist_rect = Rect::from_min_max(
                         Pos2::new(tx, row_rect.center().y + 1.0),
                         Pos2::new(text_right, row_rect.center().y + 19.0),
@@ -2253,12 +2322,13 @@ pub fn draw_queue_view(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
                     );
 
                     if resp.secondary_clicked() {
-                        right_menu = Some((song, pointer_pos_or(ui, row_rect.center())));
+                        right_menu = Some((song.clone(), pointer_pos_or(ui, row_rect.center())));
                     } else if resp.clicked() && !artist_clicked {
                         clicked_idx = Some(orig as i32);
                     }
                 }
             });
+        app.queue = queue;
         ui.data_mut(|d| d.insert_temp(queue_scroll_id, queue_out.state.offset.y));
 
         if let Some(idx) = clicked_idx {
@@ -2323,6 +2393,174 @@ fn lyric_row_groups(galley: &egui::Galley, text: &str) -> Vec<(String, f32)> {
     out
 }
 
+fn sig_mix(h: &mut u64, v: u64) {
+    *h ^= v;
+    *h = h.wrapping_mul(0x1000_0000_01b3);
+}
+
+fn sig_str(h: &mut u64, s: &str) {
+    sig_mix(h, s.len() as u64);
+    for &b in s.as_bytes() {
+        *h ^= b as u64;
+        *h = h.wrapping_mul(0x1000_0000_01b3);
+    }
+}
+
+fn sig_translations(h: &mut u64, map: &std::collections::HashMap<String, String>) {
+    let mut xor = 0u64;
+    let mut sum = 0u64;
+    for (k, v) in map {
+        let mut e = 0xcbf2_9ce4_8422_2325u64;
+        sig_str(&mut e, k);
+        sig_str(&mut e, v);
+        xor ^= e;
+        sum = sum.wrapping_add(e);
+    }
+    sig_mix(h, map.len() as u64);
+    sig_mix(h, xor);
+    sig_mix(h, sum);
+}
+
+struct LyricGroupCache {
+    text: String,
+    height: f32,
+    galley: Arc<egui::Galley>,
+}
+
+struct LyricTranslationCache {
+    galley: Arc<egui::Galley>,
+}
+
+struct LyricsLayoutCache {
+    sig: u64,
+    rows: Vec<crate::lyrics::DisplayRow>,
+    heights: Vec<f32>,
+    row_heights: Vec<f32>,
+    offsets: Vec<f32>,
+    row_groups: Vec<Vec<LyricGroupCache>>,
+    base_galleys: Vec<Option<Arc<egui::Galley>>>,
+    translations: Vec<Option<LyricTranslationCache>>,
+    visible_translation_count: usize,
+}
+
+fn lyrics_view_layout(
+    ui: &egui::Ui,
+    app: &App,
+    key: &str,
+    inner_w: f32,
+    active_size: f32,
+    spacing: f32,
+    show_translations: bool,
+) -> Arc<LyricsLayoutCache> {
+    let doc = &app.lyrics.doc;
+    let mut sig = 0xcbf2_9ce4_8422_2325u64;
+    sig_mix(&mut sig, 1);
+    sig_str(&mut sig, key);
+    sig_str(&mut sig, &app.lyrics.track_key);
+    sig_str(&mut sig, &doc.title);
+    sig_str(&mut sig, &doc.artist);
+    sig_str(&mut sig, i18n::lang());
+    sig_mix(&mut sig, doc.lines.len() as u64);
+    sig_mix(&mut sig, doc.timed as u64);
+    sig_mix(&mut sig, doc.instrumental as u64);
+    for line in &doc.lines {
+        sig_mix(&mut sig, line.time.to_bits());
+        sig_str(&mut sig, &line.text);
+    }
+    sig_mix(&mut sig, inner_w.to_bits() as u64);
+    sig_mix(&mut sig, active_size.to_bits() as u64);
+    sig_mix(&mut sig, spacing.to_bits() as u64);
+    sig_mix(&mut sig, show_translations as u64);
+    sig_mix(&mut sig, ui.ctx().pixels_per_point().to_bits() as u64);
+    if show_translations {
+        sig_translations(&mut sig, &app.lyrics.translation);
+    }
+    let cache_id = Id::new("aura_lyrics_view_layout_cache");
+    if let Some(cached) = ui.ctx().data(|d| d.get_temp::<Arc<LyricsLayoutCache>>(cache_id)) {
+        if cached.sig == sig {
+            return cached;
+        }
+    }
+    let rows = crate::lyrics::display_rows(doc);
+    let n = rows.len();
+    let base_font = widgets::bold_font(active_size);
+    let trans_size = (active_size * 0.62).clamp(12.0, 17.0);
+    let trans_font = widgets::font(trans_size);
+    let trans_gap = 4.0_f32;
+    let mut heights: Vec<f32> = Vec::with_capacity(n);
+    let mut row_heights: Vec<f32> = Vec::with_capacity(n);
+    let mut row_groups: Vec<Vec<LyricGroupCache>> = Vec::with_capacity(n);
+    let mut base_galleys: Vec<Option<Arc<egui::Galley>>> = Vec::with_capacity(n);
+    let mut translations: Vec<Option<LyricTranslationCache>> = Vec::with_capacity(n);
+    let mut offsets: Vec<f32> = Vec::with_capacity(n + 1);
+    offsets.push(0.0);
+    let mut running = 0.0_f32;
+    let mut visible_translation_count = 0usize;
+    for row in &rows {
+        let txt = &row.text;
+        if txt.trim().is_empty() {
+            heights.push(active_size);
+            row_groups.push(Vec::new());
+            base_galleys.push(None);
+        } else {
+            let galley = ui.fonts(|f| {
+                f.layout(txt.clone(), base_font.clone(), Color32::PLACEHOLDER, inner_w)
+            });
+            heights.push(galley.size().y.max(active_size));
+            let groups = lyric_row_groups(&galley, txt)
+                .into_iter()
+                .map(|(text, height)| {
+                    let g = ui.fonts(|f| {
+                        f.layout_no_wrap(text.clone(), base_font.clone(), Color32::PLACEHOLDER)
+                    });
+                    LyricGroupCache { text, height, galley: g }
+                })
+                .collect();
+            row_groups.push(groups);
+            base_galleys.push(Some(galley));
+        }
+        let trans = if show_translations {
+            app.lyrics
+                .translation
+                .get(txt)
+                .filter(|v| !v.is_empty())
+                .map(|tr| {
+                    let g = ui.fonts(|f| {
+                        f.layout(tr.clone(), trans_font.clone(), Color32::PLACEHOLDER, inner_w)
+                    });
+                    LyricTranslationCache { galley: g }
+                })
+        } else {
+            None
+        };
+        let trans_h = trans
+            .as_ref()
+            .map(|t| t.galley.size().y + trans_gap)
+            .unwrap_or(0.0);
+        if trans.is_some() {
+            visible_translation_count += 1;
+        }
+        translations.push(trans);
+        let row_h = heights[heights.len() - 1] + trans_h;
+        row_heights.push(row_h);
+        running += row_h + spacing;
+        offsets.push(running);
+    }
+    let layout = Arc::new(LyricsLayoutCache {
+        sig,
+        rows,
+        heights,
+        row_heights,
+        offsets,
+        row_groups,
+        base_galleys,
+        translations,
+        visible_translation_count,
+    });
+    ui.ctx().data_mut(|d| d.insert_temp(cache_id, layout.clone()));
+    layout
+}
+
 pub fn draw_lyrics_view(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect, key: &str) {
     if rect.width() <= 1.0 || rect.height() <= 1.0 {
         return;
@@ -2344,34 +2582,30 @@ pub fn draw_lyrics_view(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect, key:
     }
 
     stable_scope(ui, rect, "aura_lyrics_view", |ui| {
-        let doc = app.lyrics.doc.clone();
         let loading = app.lyrics.loading;
-        let track_key = app.lyrics.track_key.clone();
-        let show_translations = app.cfg.translate_lyrics;
-        let translations: std::collections::HashMap<String, String> =
-            if app.lyrics.translation.is_empty() {
-                Default::default()
-            } else {
-                app.lyrics.translation.clone()
-            };
         let translation_loading = app.lyrics.translation_loading;
+        let has_translation = app
+            .lyrics
+            .translation
+            .values()
+            .any(|v| !v.is_empty());
         let translation_active = app.cfg.translate_lyrics
-            && (translations.values().any(|v| !v.is_empty()) || translation_loading);
+            && (has_translation || translation_loading);
 
-        if doc.lines.is_empty() {
+        if app.lyrics.doc.lines.is_empty() {
             // Go's lyricsView shows snapshot Lyrics.Message (the controller
             // sets "Loading lyrics..." while fetching, or the error/empty
             // message) centred in a 4-line block, with no retry button here.
-            let message = if loading {
+            let message: std::borrow::Cow<'_, str> = if loading {
                 if app.lyrics.message.trim().is_empty() {
-                    i18n::t("Loading lyrics...").to_string()
+                    std::borrow::Cow::Borrowed(i18n::t("Loading lyrics..."))
                 } else {
-                    i18n::t(&app.lyrics.message).to_string()
+                    std::borrow::Cow::Borrowed(i18n::t(&app.lyrics.message))
                 }
             } else if app.lyrics.message.trim().is_empty() {
-                i18n::t("Play a track to load lyrics.").to_string()
+                std::borrow::Cow::Borrowed(i18n::t("Play a track to load lyrics."))
             } else {
-                i18n::t(&app.lyrics.message).to_string()
+                std::borrow::Cow::Borrowed(i18n::t(&app.lyrics.message))
             };
             let msg_h = (15.0_f32 * 4.0).min((rect.height() - 8.0).max(20.0));
             let y = ((rect.height() - msg_h) / 2.0).max(0.0);
@@ -2403,79 +2637,44 @@ pub fn draw_lyrics_view(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect, key:
         let inner_w = (w - 2.0 * pad_x).max(60.0);
         let top_spacer = h * 0.30;
         let bottom_spacer = h * 0.35;
-        let timed = doc.timed;
-        let rows = crate::lyrics::display_rows(&doc);
-        let n = rows.len();
-
-        // Measure all lines at the base (active) font size so the layout does
-        // not reflow when the active line changes. Use the same real Go Bold
-        // face as the fullscreen lyrics instead of faux-bolding the regular
-        // face by painting it twice.
-        let base_font = widgets::bold_font(active_size);
-        let trans_size = (active_size * 0.62).clamp(12.0, 17.0);
-        let trans_font = widgets::font(trans_size);
+        let show_translations = app.cfg.translate_lyrics;
+        let timed = app.lyrics.doc.timed;
+        let instrumental = app.lyrics.doc.instrumental;
+        let layout = lyrics_view_layout(
+            ui,
+            app,
+            key,
+            inner_w,
+            active_size,
+            spacing,
+            show_translations,
+        );
         let trans_gap = 4.0_f32;
-        let mut heights: Vec<f32> = Vec::with_capacity(n);
-        let mut row_heights: Vec<f32> = Vec::with_capacity(n);
-        let mut row_groups: Vec<Vec<(String, f32)>> = Vec::with_capacity(n);
-        let mut offsets: Vec<f32> = Vec::with_capacity(n + 1);
-        offsets.push(0.0);
-        let mut running = 0.0_f32;
-        for i in 0..n {
-            let txt = rows[i].text.clone();
-            if txt.trim().is_empty() {
-                heights.push(active_size);
-                row_groups.push(Vec::new());
-            } else {
-                let galley = ui.fonts(|f| {
-                    f.layout(txt.clone(), base_font.clone(), Color32::WHITE, inner_w)
-                });
-                heights.push(galley.size().y.max(active_size));
-                row_groups.push(lyric_row_groups(&galley, &txt));
-            }
-            let translation = if show_translations {
-                translations.get(&txt).filter(|v| !v.is_empty())
-            } else {
-                None
-            };
-            let trans_h = translation
-                .map(|tr| {
-                    ui.fonts(|f| {
-                        f.layout(tr.clone(), trans_font.clone(), Color32::WHITE, inner_w)
-                            .size()
-                            .y
-                    }) + trans_gap
-                })
-                .unwrap_or(0.0);
-            let row_h = heights[i] + trans_h;
-            row_heights.push(row_h);
-            running += row_h + spacing;
-            offsets.push(running);
-        }
-        let content_h = top_spacer + offsets[n] + bottom_spacer;
+        let n = layout.rows.len();
+        let heights = &layout.heights;
+        let row_heights = &layout.row_heights;
+        let offsets = &layout.offsets;
 
         let active: Option<usize> = if timed {
-            Some(crate::lyrics::active_row_index(&rows, lyrics_sec).min(n.saturating_sub(1)))
+            Some(crate::lyrics::active_row_index(&layout.rows, lyrics_sec).min(n.saturating_sub(1)))
         } else {
             None
         };
+        let content_h = top_spacer + offsets[n] + bottom_spacer;
+        let base_font = widgets::bold_font(active_size);
 
         let sid = Id::new((
             "aura_lyrics_scroll_state",
             key,
-            doc.title.clone(),
-            doc.artist.clone(),
+            app.lyrics.doc.title.as_str(),
+            app.lyrics.doc.artist.as_str(),
             n,
-            track_key.clone(),
+            app.lyrics.track_key.as_str(),
         ));
         let mut st = ui
             .data(|d| d.get_temp::<LyricsScrollState>(sid))
             .unwrap_or_default();
-        let visible_translation_count = if show_translations {
-            translations.values().filter(|v| !v.is_empty()).count()
-        } else {
-            0
-        };
+        let visible_translation_count = layout.visible_translation_count;
         if st.translation_seen != visible_translation_count {
             st.translation_seen = visible_translation_count;
             if let Some(a) = active {
@@ -2560,6 +2759,7 @@ pub fn draw_lyrics_view(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect, key:
             .auto_shrink([false, false])
             .scroll_bar_visibility(egui::containers::scroll_area::ScrollBarVisibility::AlwaysHidden)
             .vertical_scroll_offset(st.offset);
+        let doc_lines = &app.lyrics.doc.lines;
         let lyrics_out = sa.show_viewport(ui, |ui, viewport| {
             let origin = ui.max_rect().min;
             ui.set_height(content_h);
@@ -2579,8 +2779,8 @@ pub fn draw_lyrics_view(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect, key:
 
             let content_left = rect.left() + pad_x;
             for i in start..end {
-                let row = &rows[i];
-                let txt = row.text.clone();
+                let row = &layout.rows[i];
+                let txt = row.text.as_str();
                 if txt.trim().is_empty() {
                     continue;
                 }
@@ -2591,11 +2791,6 @@ pub fn draw_lyrics_view(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect, key:
                     Pos2::new(content_left, y),
                     Vec2::new(inner_w, row_h),
                 );
-                let trans_txt = if show_translations {
-                    translations.get(&txt).filter(|v| !v.is_empty()).cloned()
-                } else {
-                    None
-                };
 
                 let (op, scale) = if timed {
                     let a = active_for_anim;
@@ -2649,9 +2844,9 @@ pub fn draw_lyrics_view(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect, key:
                             if crate::lyrics::cascade_in_progress(&p) { Some(p) } else { None }
                         }
                         crate::lyrics::RowKind::Lyric { line_idx, .. }
-                            if karaoke && !doc.instrumental =>
+                            if karaoke && !instrumental =>
                         {
-                            let p = crate::lyrics::word_highlights(&txt, &doc.lines, line_idx, lyrics_sec);
+                            let p = crate::lyrics::word_highlights(txt, doc_lines, line_idx, lyrics_sec);
                             if crate::lyrics::cascade_in_progress(&p) { Some(p) } else { None }
                         }
                         _ => None,
@@ -2667,16 +2862,16 @@ pub fn draw_lyrics_view(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect, key:
                             .round()
                             .clamp(0.0, 255.0) as u8,
                     );
-                    let visual_rows = &row_groups[i];
-                    let total_h: f32 = visual_rows.iter().map(|(_, rh)| rh * scale).sum::<f32>().max(active_size * scale);
+                    let visual_rows = &layout.row_groups[i];
+                    let total_h: f32 = visual_rows.iter().map(|g| g.height * scale).sum::<f32>().max(active_size * scale);
                     let gy = y + (lh - total_h) * 0.5;
                     let mut ry = gy;
                     let mut cursor = 0usize;
-                    for (row_text, row_h) in visual_rows {
-                        if !row_text.is_empty() {
+                    for group in visual_rows {
+                        if !group.text.is_empty() {
                             let galley = crate::lyrics::layout_colored_row(
                                 ui.ctx(),
-                                row_text,
+                                &group.text,
                                 &base_font,
                                 dim_col,
                                 full_col,
@@ -2691,46 +2886,41 @@ pub fn draw_lyrics_view(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect, key:
                                 scale,
                             );
                         }
-                        ry += row_h * scale;
+                        ry += group.height * scale;
                     }
                 } else if (scale - 1.0).abs() < 0.0005 {
-                    let galley = ui.fonts(|f| f.layout(txt.clone(), base_font.clone(), full_col, inner_w));
-                    let gh = galley.size().y;
-                    let gy = y + (lh - gh) * 0.5;
-                    painter.galley(Pos2::new(content_left, gy), galley, full_col);
+                    if let Some(galley) = layout.base_galleys[i].as_ref() {
+                        let gh = galley.size().y;
+                        let gy = y + (lh - gh) * 0.5;
+                        painter.galley(Pos2::new(content_left, gy), galley.clone(), full_col);
+                    }
                 } else {
-                    let visual_rows = &row_groups[i];
-                    let total_h: f32 = visual_rows.iter().map(|(_, rh)| rh * scale).sum::<f32>().max(active_size * scale);
+                    let visual_rows = &layout.row_groups[i];
+                    let total_h: f32 = visual_rows.iter().map(|g| g.height * scale).sum::<f32>().max(active_size * scale);
                     let gy = y + (lh - total_h) * 0.5;
                     let mut ry = gy;
-                    for (row_text, row_h) in visual_rows {
-                        if !row_text.is_empty() {
-                            let galley = ui.fonts(|f| {
-                                f.layout_no_wrap(row_text.clone(), base_font.clone(), full_col)
-                            });
+                    for group in visual_rows {
+                        if !group.text.is_empty() {
                             crate::lyrics::paint_scaled_text(
                                 &painter,
                                 Pos2::new(content_left, ry),
-                                galley,
+                                group.galley.clone(),
                                 full_col,
                                 scale,
                             );
                         }
-                        ry += row_h * scale;
+                        ry += group.height * scale;
                     }
                 }
-                if let Some(tr) = trans_txt {
+                if let Some(tr) = layout.translations[i].as_ref() {
                     let trans_op = (effective_op * 0.66).clamp(0.0, 1.0);
                     let trans_col = theme::with_alpha(
                         ink,
                         (trans_op * 255.0).round().clamp(0.0, 255.0) as u8,
                     );
-                    let galley = ui.fonts(|f| {
-                        f.layout(tr, trans_font.clone(), trans_col, inner_w)
-                    });
                     painter.galley(
                         Pos2::new(content_left, y + lh + trans_gap),
-                        galley,
+                        tr.galley.clone(),
                         trans_col,
                     );
                 }

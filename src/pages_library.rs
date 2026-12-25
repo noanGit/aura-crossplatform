@@ -1,3 +1,8 @@
+use std::borrow::Cow;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
+
 use eframe::egui::{
     self, Align, Align2, Color32, Painter, Pos2, Rect, Sense, Stroke, Ui, Vec2, pos2, vec2,
 };
@@ -17,13 +22,13 @@ const ALBUMS_PAGE_SIZE: usize = 30;
 const ARTISTS_PAGE_SIZE: usize = 30;
 const FAVORITES_PAGE_SIZE: usize = 100;
 
-enum ShelfData {
-    Albums(Vec<Album>),
-    Artists(Vec<Artist>),
-    Songs(Vec<Song>),
+enum ShelfData<'a> {
+    Albums(&'a [Album]),
+    Artists(&'a [Artist]),
+    Songs(&'a [Song]),
 }
 
-impl ShelfData {
+impl ShelfData<'_> {
     fn len(&self) -> usize {
         match self {
             ShelfData::Albums(v) => v.len(),
@@ -31,6 +36,229 @@ impl ShelfData {
             ShelfData::Songs(v) => v.len(),
         }
     }
+}
+
+fn cached_snapshot<T: Send + Sync + 'static>(
+    ctx: &egui::Context,
+    id: egui::Id,
+    sig: u64,
+    build: impl FnOnce() -> T,
+) -> Arc<T> {
+    if let Some((cached_sig, value)) = ctx.data(|d| d.get_temp::<(u64, Arc<T>)>(id)) {
+        if cached_sig == sig {
+            return value;
+        }
+    }
+    let value = Arc::new(build());
+    ctx.data_mut(|d| d.insert_temp(id, (sig, value.clone())));
+    value
+}
+
+fn hash_artist_refs(h: &mut DefaultHasher, refs: &[ArtistRef]) {
+    refs.len().hash(h);
+    for a in refs {
+        a.id.hash(h);
+        a.name.hash(h);
+    }
+}
+
+fn hash_song(h: &mut DefaultHasher, s: &Song) {
+    s.id.hash(h);
+    s.title.hash(h);
+    s.album.hash(h);
+    s.album_id.hash(h);
+    s.artist.hash(h);
+    s.artist_id.hash(h);
+    hash_artist_refs(h, &s.artists);
+    s.cover_art.hash(h);
+    s.duration.hash(h);
+    s.user_rating.hash(h);
+    s.starred.hash(h);
+}
+
+fn hash_album(h: &mut DefaultHasher, a: &Album) {
+    a.id.hash(h);
+    a.name.hash(h);
+    a.artist.hash(h);
+    a.artist_id.hash(h);
+    hash_artist_refs(h, &a.artists);
+    a.cover_art.hash(h);
+    a.song_count.hash(h);
+    a.year.hash(h);
+    a.starred.hash(h);
+    a.play_count.hash(h);
+}
+
+fn hash_artist(h: &mut DefaultHasher, a: &Artist) {
+    a.id.hash(h);
+    a.name.hash(h);
+    a.cover_art.hash(h);
+    a.album_count.hash(h);
+    a.starred.hash(h);
+    a.play_count.hash(h);
+}
+
+struct HomeSnapshot {
+    newest: Vec<Album>,
+    recent: Vec<Album>,
+    frequent: Vec<Album>,
+    random: Vec<Album>,
+    fav_artists: Vec<Artist>,
+    fav_songs: Vec<Song>,
+    order: Vec<String>,
+    error: String,
+}
+
+fn home_snapshot(ctx: &egui::Context, app: &App) -> Arc<HomeSnapshot> {
+    let mut h = DefaultHasher::new();
+    for list in [&app.home.newest, &app.home.recent, &app.home.frequent, &app.home.random] {
+        list.len().hash(&mut h);
+        for a in list { hash_album(&mut h, a); }
+    }
+    app.home.error.hash(&mut h);
+    app.starred.artists.len().hash(&mut h);
+    for a in &app.starred.artists { hash_artist(&mut h, a); }
+    app.starred.songs.len().hash(&mut h);
+    for s in &app.starred.songs { hash_song(&mut h, s); }
+    app.cfg.home_section_order.hash(&mut h);
+    let sig = h.finish();
+    cached_snapshot(ctx, egui::Id::new("aura_home_snapshot"), sig, || HomeSnapshot {
+        newest: app.home.newest.clone(),
+        recent: app.home.recent.clone(),
+        frequent: app.home.frequent.clone(),
+        random: app.home.random.clone(),
+        fav_artists: app.starred.artists.clone(),
+        fav_songs: app.starred.songs.clone(),
+        order: app.cfg.home_section_order.clone(),
+        error: app.home.error.clone(),
+    })
+}
+
+struct MadeSnapshot {
+    mixes: Vec<Mix>,
+}
+
+fn made_snapshot(ctx: &egui::Context, app: &App) -> Arc<MadeSnapshot> {
+    let mut h = DefaultHasher::new();
+    app.mixes_nonce.hash(&mut h);
+    app.mixes_ready.hash(&mut h);
+    app.mixes.len().hash(&mut h);
+    for m in &app.mixes {
+        m.id.hash(&mut h);
+        m.kind.hash(&mut h);
+        m.title.hash(&mut h);
+        m.subtitle.hash(&mut h);
+        m.category.hash(&mut h);
+        m.template_seed.hash(&mut h);
+        m.duration_seconds.hash(&mut h);
+        m.cover_ids.hash(&mut h);
+        m.palette.hash(&mut h);
+        m.accent.hash(&mut h);
+        m.songs.len().hash(&mut h);
+        if let Some(first) = m.songs.first() { first.id.hash(&mut h); }
+        if let Some(last) = m.songs.last() { last.id.hash(&mut h); }
+    }
+    let sig = h.finish();
+    cached_snapshot(ctx, egui::Id::new("aura_made_snapshot"), sig, || MadeSnapshot {
+        mixes: app.mixes.clone(),
+    })
+}
+
+struct WrappedSnapshot {
+    state: WrappedState,
+    songs: Vec<WrappedSong>,
+    artists: Vec<WrappedArtist>,
+    albums: Vec<WrappedAlbum>,
+    genres: Vec<WrappedGenre>,
+}
+
+fn wrapped_snapshot(ctx: &egui::Context, app: &App) -> Arc<WrappedSnapshot> {
+    let w = &app.wrapped;
+    let mut h = DefaultHasher::new();
+    w.kind.hash(&mut h);
+    w.year.hash(&mut h);
+    w.month.hash(&mut h);
+    w.total_plays.hash(&mut h);
+    w.total_minutes.hash(&mut h);
+    w.total_duration_seconds.hash(&mut h);
+    w.has_data.hash(&mut h);
+    w.unique_songs.hash(&mut h);
+    w.unique_artists.hash(&mut h);
+    w.unique_albums.hash(&mut h);
+    w.unique_genres.hash(&mut h);
+    w.favorite_genre.hash(&mut h);
+    w.favorite_artist.hash(&mut h);
+    w.personality.hash(&mut h);
+    w.top_songs.hash(&mut h);
+    w.top_artists.hash(&mut h);
+    w.top_albums.hash(&mut h);
+    w.top_genres.hash(&mut h);
+    for x in &w.top_songs_detail {
+        x.id.hash(&mut h); x.name.hash(&mut h); x.artist.hash(&mut h); x.artist_id.hash(&mut h);
+        x.cover_art.hash(&mut h); x.plays.hash(&mut h); x.seconds.hash(&mut h);
+    }
+    for x in &w.top_artists_detail {
+        x.id.hash(&mut h); x.name.hash(&mut h); x.cover_art.hash(&mut h); x.plays.hash(&mut h); x.seconds.hash(&mut h);
+    }
+    for x in &w.top_albums_detail {
+        x.id.hash(&mut h); x.name.hash(&mut h); x.artist.hash(&mut h); x.artist_id.hash(&mut h);
+        x.cover_art.hash(&mut h); x.plays.hash(&mut h); x.seconds.hash(&mut h);
+    }
+    for x in &w.top_genres_detail {
+        x.id.hash(&mut h); x.name.hash(&mut h); x.plays.hash(&mut h); x.seconds.hash(&mut h);
+    }
+    let sig = h.finish();
+    cached_snapshot(ctx, egui::Id::new("aura_wrapped_snapshot"), sig, || {
+        let state = app.wrapped.clone();
+        let songs = if !state.top_songs_detail.is_empty() {
+            state.top_songs_detail.clone()
+        } else {
+            state.top_songs.iter().map(|(name, artist, plays)| WrappedSong {
+                name: name.clone(), artist: artist.clone(), plays: *plays, ..Default::default()
+            }).collect()
+        };
+        let artists = if !state.top_artists_detail.is_empty() {
+            state.top_artists_detail.clone()
+        } else {
+            state.top_artists.iter().map(|(name, plays)| WrappedArtist {
+                name: name.clone(), plays: *plays, ..Default::default()
+            }).collect()
+        };
+        let albums = if !state.top_albums_detail.is_empty() {
+            state.top_albums_detail.clone()
+        } else {
+            state.top_albums.iter().map(|(name, artist, plays)| WrappedAlbum {
+                name: name.clone(), artist: artist.clone(), plays: *plays, ..Default::default()
+            }).collect()
+        };
+        let genres = if !state.top_genres_detail.is_empty() {
+            state.top_genres_detail.clone()
+        } else {
+            state.top_genres.iter().map(|(name, plays)| WrappedGenre {
+                name: name.clone(), plays: *plays, ..Default::default()
+            }).collect()
+        };
+        WrappedSnapshot { state, songs, artists, albums, genres }
+    })
+}
+
+struct RadarSnapshot {
+    releases: Vec<RadarRelease>,
+}
+
+fn radar_snapshot(ctx: &egui::Context, app: &App) -> Arc<RadarSnapshot> {
+    let mut h = DefaultHasher::new();
+    app.radar_releases.len().hash(&mut h);
+    for r in &app.radar_releases {
+        r.id.hash(&mut h); r.title.hash(&mut h); r.artist_name.hash(&mut h);
+        r.artist_id.hash(&mut h); r.released.hash(&mut h); r.kind.hash(&mut h);
+        r.cover.hash(&mut h); r.link.hash(&mut h); r.in_library.hash(&mut h);
+        r.lacking.hash(&mut h);
+    }
+    let sig = h.finish();
+    cached_snapshot(ctx, egui::Id::new("aura_radar_snapshot"), sig, || RadarSnapshot {
+        releases: app.radar_releases.clone(),
+    })
 }
 
 enum ShelfAction {
@@ -228,10 +456,10 @@ fn draw_row_text(
         return;
     }
     let font = if bold { widgets::bold_font(size) } else { widgets::font(size) };
-    let shown = if truncate {
-        widgets::truncate_to_width(ui, text, font.clone(), rect.width())
+    let shown: Cow<'_, str> = if truncate {
+        widgets::truncate_to_width_cow(ui, text, font.clone(), rect.width())
     } else {
-        text.to_string()
+        Cow::Borrowed(text)
     };
     if shown.is_empty() {
         return;
@@ -252,7 +480,7 @@ fn draw_row_text(
     }
     let painter = ui.painter().with_clip_rect(clip);
     let pos = pos2(x, y);
-    painter.text(pos, align, &shown, font, color);
+    painter.text(pos, align, shown.as_ref(), font, color);
 }
 
 /// Top-aligned single-line text (used where Gio uses `drawTextCentered`).
@@ -270,10 +498,10 @@ fn draw_top_text(
         return;
     }
     let font = if bold { widgets::bold_font(size) } else { widgets::font(size) };
-    let shown = if truncate {
-        widgets::truncate_to_width(ui, text, font.clone(), rect.width())
+    let shown: Cow<'_, str> = if truncate {
+        widgets::truncate_to_width_cow(ui, text, font.clone(), rect.width())
     } else {
-        text.to_string()
+        Cow::Borrowed(text)
     };
     if shown.is_empty() {
         return;
@@ -293,7 +521,7 @@ fn draw_top_text(
     }
     let painter = ui.painter().with_clip_rect(clip);
     let pos = pos2(x, rect.top());
-    painter.text(pos, align, &shown, font, color);
+    painter.text(pos, align, shown.as_ref(), font, color);
 }
 
 fn draw_top_heading(ui: &Ui, rect: Rect, text: &str, size: f32, color: Color32, ax: Align) {
@@ -1070,7 +1298,7 @@ fn page_scroll(
     );
     let jump = app.ui.scroll_to_top;
     let mut sa = egui::ScrollArea::vertical()
-        .id_salt(("library-page", key.to_string()))
+        .id_salt(("library-page", key))
         .auto_shrink([false, false]);
     if jump {
         sa = sa.vertical_scroll_offset(0.0);
@@ -1109,7 +1337,7 @@ fn page_scroll_core(
     );
     let jump = app.ui.scroll_to_top;
     let mut sa = egui::ScrollArea::vertical()
-        .id_salt(("library-page", key.to_string()))
+        .id_salt(("library-page", key))
         .auto_shrink([false, false]);
     if jump {
         sa = sa.vertical_scroll_offset(0.0);
@@ -1149,7 +1377,7 @@ fn paged_scroll(
     );
     let jump = app.ui.scroll_to_top;
     let mut sa = egui::ScrollArea::vertical()
-        .id_salt(("library-paged", key.to_string()))
+        .id_salt(("library-paged", key))
         .auto_shrink([false, false]);
     if jump {
         sa = sa.vertical_scroll_offset(0.0);
@@ -2262,7 +2490,7 @@ fn draw_shelf(
     w: f32,
     title: &str,
     key: &str,
-    data: &ShelfData,
+    data: &ShelfData<'_>,
 ) -> f32 {
     let cover = app.cover_size().shelf_dp();
     let gap = 22.0;
@@ -2444,6 +2672,8 @@ fn draw_shelf(
 }
 
 fn draw_home(app: &mut App, ui: &mut Ui, rect: Rect, th: &Theme, sc: f32) {
+    let snap = home_snapshot(ui.ctx(), app);
+    let wrapped_on_home = app.cfg.wrapped_show_on_home;
     page_scroll_core(ui, app, rect, 92.0 * sc, "home", |app, ui, origin, w| {
         let x = origin.x;
         let mut y = origin.y;
@@ -2469,14 +2699,13 @@ fn draw_home(app: &mut App, ui: &mut Ui, rect: Rect, th: &Theme, sc: f32) {
         }
         y = stats_y + stats_h + 12.0 + 22.0;
 
-        let empty_home = app.home.newest.is_empty()
-            && app.home.recent.is_empty()
-            && app.home.frequent.is_empty()
-            && app.home.random.is_empty();
+        let empty_home = snap.newest.is_empty()
+            && snap.recent.is_empty()
+            && snap.frequent.is_empty()
+            && snap.random.is_empty();
         if !app.home.loaded || (app.home.loading && empty_home) {
-            if !app.home.error.is_empty() && !app.home.loading {
-                let err = app.home.error.clone();
-                let retry = draw_error_banner(app, ui, th, pos2(x, y), w, &err, "Try again");
+            if !snap.error.is_empty() && !app.home.loading {
+                let retry = draw_error_banner(app, ui, th, pos2(x, y), w, &snap.error, "Try again");
                 if retry {
                     app.load_home();
                 }
@@ -2485,16 +2714,15 @@ fn draw_home(app: &mut App, ui: &mut Ui, rect: Rect, th: &Theme, sc: f32) {
             let h = draw_empty_msg(ui, x, y, w, "Loading recently added albums...", th);
             return y + h - origin.y;
         }
-        if !app.home.error.is_empty() {
-            let err = app.home.error.clone();
-            let retry = draw_error_banner(app, ui, th, pos2(x, y), w, &err, "Try again");
+        if !snap.error.is_empty() {
+            let retry = draw_error_banner(app, ui, th, pos2(x, y), w, &snap.error, "Try again");
             if retry {
                 app.load_home();
             }
             y += 66.0 + 20.0;
         }
 
-        if app.cfg.wrapped_show_on_home {
+        if wrapped_on_home {
             let card_rect = Rect::from_min_size(pos2(x, y), vec2(w, 86.0));
             let clicked = abs_ui(ui, card_rect, |ui| {
                 home_wrapped_card(app, ui, th, card_rect)
@@ -2506,114 +2734,85 @@ fn draw_home(app: &mut App, ui: &mut Ui, rect: Rect, th: &Theme, sc: f32) {
             y += 86.0 + 22.0;
         }
 
-        let mut recent = if app.home.recent.is_empty() {
-            app.home.newest.clone()
+        let recent: &[Album] = if snap.recent.is_empty() {
+            &snap.newest
         } else {
-            app.home.recent.clone()
+            &snap.recent
         };
-        if recent.len() > 6 {
-            recent.truncate(6);
-        }
+        let recent = &recent[..recent.len().min(6)];
         let has_quick = !recent.is_empty();
         if has_quick {
-            y += quick_picks_at(app, ui, th, pos2(x, y), w, &recent);
+            y += quick_picks_at(app, ui, th, pos2(x, y), w, recent);
             y += 34.0;
         }
 
-        let mut order = app.cfg.home_section_order.clone();
-        if order.is_empty() {
-            order = vec![
-                "favoriteArtists".to_string(),
-                "favoriteSongs".to_string(),
-                "recentlyAdded".to_string(),
-                "recentlyPlayed".to_string(),
-                "frequentlyPlayed".to_string(),
-                "randomAlbums".to_string(),
-            ];
-        }
+        const DEFAULT_ORDER: [&str; 6] = [
+            "favoriteArtists",
+            "favoriteSongs",
+            "recentlyAdded",
+            "recentlyPlayed",
+            "frequentlyPlayed",
+            "randomAlbums",
+        ];
+        let order_len = if snap.order.is_empty() { DEFAULT_ORDER.len() } else { snap.order.len() };
         let mut added = 0usize;
-        for id in order {
-            let shelf_opt: Option<(&str, String, ShelfData)> = match id.as_str() {
+        for oi in 0..order_len {
+            let id: &str = if snap.order.is_empty() {
+                DEFAULT_ORDER[oi]
+            } else {
+                snap.order[oi].as_str()
+            };
+            let shelf_opt: Option<(&str, &str, ShelfData<'_>)> = match id {
                 "favoriteArtists" => {
-                    let items = app.starred.artists.clone();
-                    if items.is_empty() {
+                    if snap.fav_artists.is_empty() {
                         None
                     } else {
-                        Some((
-                            "Favorite Artists",
-                            "home:favArtists".to_string(),
-                            ShelfData::Artists(items),
-                        ))
+                        Some(("Favorite Artists", "home:favArtists", ShelfData::Artists(&snap.fav_artists)))
                     }
                 }
                 "favoriteSongs" => {
-                    let items = app.starred.songs.clone();
-                    if items.is_empty() {
+                    if snap.fav_songs.is_empty() {
                         None
                     } else {
-                        Some((
-                            "Favorite Songs",
-                            "home:favSongs".to_string(),
-                            ShelfData::Songs(items),
-                        ))
+                        Some(("Favorite Songs", "home:favSongs", ShelfData::Songs(&snap.fav_songs)))
                     }
                 }
                 "recentlyAdded" => {
-                    let items = app.home.newest.clone();
-                    if items.is_empty() {
+                    if snap.newest.is_empty() {
                         None
                     } else {
-                        Some((
-                            "Recently added",
-                            "home:newest".to_string(),
-                            ShelfData::Albums(items),
-                        ))
+                        Some(("Recently added", "home:newest", ShelfData::Albums(&snap.newest)))
                     }
                 }
                 "recentlyPlayed" => {
-                    let items = app.home.recent.clone();
-                    if items.is_empty() {
+                    if snap.recent.is_empty() {
                         None
                     } else {
-                        Some((
-                            "Recently played",
-                            "home:recent".to_string(),
-                            ShelfData::Albums(items),
-                        ))
+                        Some(("Recently played", "home:recent", ShelfData::Albums(&snap.recent)))
                     }
                 }
                 "frequentlyPlayed" => {
-                    let items = app.home.frequent.clone();
-                    if items.is_empty() {
+                    if snap.frequent.is_empty() {
                         None
                     } else {
-                        Some((
-                            "Frequently played",
-                            "home:freq".to_string(),
-                            ShelfData::Albums(items),
-                        ))
+                        Some(("Frequently played", "home:freq", ShelfData::Albums(&snap.frequent)))
                     }
                 }
                 "randomAlbums" => {
-                    let items = app.home.random.clone();
-                    if items.is_empty() {
+                    if snap.random.is_empty() {
                         None
                     } else {
-                        Some((
-                            "Random Albums",
-                            "home:random".to_string(),
-                            ShelfData::Albums(items),
-                        ))
+                        Some(("Random Albums", "home:random", ShelfData::Albums(&snap.random)))
                     }
                 }
                 _ => None,
             };
             if let Some((title, key, data)) = shelf_opt {
-                y += draw_shelf(app, ui, th, pos2(x, y), w, title, &key, &data);
+                y += draw_shelf(app, ui, th, pos2(x, y), w, title, key, &data);
                 added += 1;
             }
         }
-        if !has_quick && added == 0 && !app.cfg.wrapped_show_on_home {
+        if !has_quick && added == 0 && !wrapped_on_home {
             y += draw_empty_msg(
                 ui,
                 x,
@@ -4600,10 +4799,10 @@ fn draw_row_heading(
         return;
     }
     let font = widgets::heading_font(size);
-    let shown = if truncate {
-        widgets::truncate_to_width(ui, text, font.clone(), rect.width())
+    let shown: Cow<'_, str> = if truncate {
+        widgets::truncate_to_width_cow(ui, text, font.clone(), rect.width())
     } else {
-        text.to_string()
+        Cow::Borrowed(text)
     };
     if shown.is_empty() {
         return;
@@ -4623,7 +4822,7 @@ fn draw_row_heading(
         return;
     }
     let painter = ui.painter().with_clip_rect(clip);
-    painter.text(pos2(x, y), align, &shown, font, color);
+    painter.text(pos2(x, y), align, shown.as_ref(), font, color);
 }
 
 fn wrapped_text_lines(ui: &Ui, text: &str, size: f32, heading: bool, max_w: f32) -> usize {
@@ -5876,29 +6075,30 @@ fn mix_detail_view(app: &mut App, ui: &mut Ui, th: &Theme, origin: Pos2, w: f32,
 }
 
 fn draw_made(app: &mut App, ui: &mut Ui, rect: Rect, th: &Theme, sc: f32) {
-    let mixes = app.mixes.clone();
+    let snap = made_snapshot(ui.ctx(), app);
+    let mixes = &snap.mixes;
     let mixes_ready = app.mixes_ready;
     let mixes_loading = app.mixes_loading;
     let songs_loaded = app.songs_loaded;
-    let selected = app.ui.selected_mix_id.clone();
-    let sel_mix = if selected.is_empty() || !mixes_ready {
+    let selected_nonempty = !app.ui.selected_mix_id.is_empty();
+    let sel_idx = if !selected_nonempty || !mixes_ready {
         None
     } else {
-        mixes.iter().find(|m| m.id == selected).cloned()
+        mixes.iter().position(|m| m.id == app.ui.selected_mix_id)
     };
-    if !selected.is_empty() && sel_mix.is_none() {
+    if selected_nonempty && sel_idx.is_none() {
         app.ui.selected_mix_id.clear();
     }
-    let key = match &sel_mix {
-        Some(m) => format!("made:mix:{}", m.id),
+    let key = match sel_idx {
+        Some(i) => format!("made:mix:{}", mixes[i].id),
         None => "made:list".to_string(),
     };
     page_scroll(ui, app, rect, 92.0 * sc, &key, |app, ui, w| {
         let origin = ui.cursor().min;
-        let h = if let Some(mix) = sel_mix.as_ref() {
-            mix_detail_view(app, ui, th, origin, w, mix)
+        let h = if let Some(i) = sel_idx {
+            mix_detail_view(app, ui, th, origin, w, &mixes[i])
         } else {
-            made_list_body(app, ui, th, origin, w, &mixes, mixes_ready, mixes_loading, songs_loaded)
+            made_list_body(app, ui, th, origin, w, mixes, mixes_ready, mixes_loading, songs_loaded)
         };
         ui.add_space(h.max(0.0));
     });
@@ -6388,22 +6588,6 @@ fn wrapped_top_songs_panel(
     let ix = panel.left() + pad;
     let iw = w - 2.0 * pad;
     let painter = ui.painter().clone();
-    let mut songs: Vec<Song> = Vec::with_capacity(n);
-    for item in items {
-        let found = if !item.id.is_empty() {
-            app.library_songs.iter().find(|s| s.id == item.id).cloned()
-        } else {
-            None
-        };
-        songs.push(found.unwrap_or_else(|| Song {
-            id: item.id.clone(),
-            title: item.name.clone(),
-            artist: item.artist.clone(),
-            artist_id: item.artist_id.clone(),
-            cover_art: item.cover_art.clone(),
-            ..Default::default()
-        }));
-    }
     let mut clicked_idx: Option<usize> = None;
     for (idx, item) in items.iter().enumerate() {
         let row_top = panel.top() + pad + idx as f32 * row_h;
@@ -6506,6 +6690,24 @@ fn wrapped_top_songs_panel(
         }
     }
     if let Some(idx) = clicked_idx {
+        let songs: Vec<Song> = items
+            .iter()
+            .map(|item| {
+                if !item.id.is_empty() {
+                    if let Some(found) = app.library_songs.iter().find(|s| s.id == item.id) {
+                        return found.clone();
+                    }
+                }
+                Song {
+                    id: item.id.clone(),
+                    title: item.name.clone(),
+                    artist: item.artist.clone(),
+                    artist_id: item.artist_id.clone(),
+                    cover_art: item.cover_art.clone(),
+                    ..Default::default()
+                }
+            })
+            .collect();
         if idx < songs.len() {
             app.play_list(&songs, idx, false);
         }
@@ -6556,21 +6758,13 @@ fn wrapped_top_artists_panel(
         let cover_size = 36.0;
         let cover_x = rank_w;
         let cover_y = (row_h - cover_size) / 2.0;
-        let name = if item.name.trim().is_empty() {
-            i18n::t("Unknown artist").to_string()
+        let name: &str = if item.name.trim().is_empty() {
+            i18n::t("Unknown artist")
         } else {
-            item.name.trim().to_string()
+            item.name.trim()
         };
-        let cover_key = if item.id.is_empty() {
-            name.clone()
-        } else {
-            item.id.clone()
-        };
-        let cover_id = if item.cover_art.is_empty() {
-            cover_key.clone()
-        } else {
-            item.cover_art.clone()
-        };
+        let cover_key: &str = if item.id.is_empty() { name } else { item.id.as_str() };
+        let cover_id: &str = if item.cover_art.is_empty() { cover_key } else { item.cover_art.as_str() };
         let cover_rect = Rect::from_min_size(
             pos2(ix + cover_x, row_top + cover_y),
             Vec2::splat(cover_size),
@@ -6579,9 +6773,9 @@ fn wrapped_top_artists_panel(
             ui,
             &mut app.images,
             cover_rect,
-            &name,
-            &cover_key,
-            &cover_id,
+            name,
+            cover_key,
+            cover_id,
             18.0,
             if hovered { 1.0 } else { 0.0 },
         );
@@ -6605,7 +6799,7 @@ fn wrapped_top_artists_panel(
         draw_row_text(
             ui,
             Rect::from_min_max(pos2(name_x, row_top), pos2(name_right, row_top + row_h)),
-            &name,
+            name,
             14.0,
             th.text,
             Align::Min,
@@ -6693,26 +6887,18 @@ fn wrapped_top_albums_panel(
         let cover_size = 38.0;
         let cover_x = rank_w;
         let cover_y = (row_h - cover_size) / 2.0;
-        let name = if item.name.trim().is_empty() {
-            i18n::t("Unknown album").to_string()
+        let name: &str = if item.name.trim().is_empty() {
+            i18n::t("Unknown album")
         } else {
-            item.name.trim().to_string()
+            item.name.trim()
         };
-        let artist = if item.artist.trim().is_empty() {
-            i18n::t("Unknown artist").to_string()
+        let artist: &str = if item.artist.trim().is_empty() {
+            i18n::t("Unknown artist")
         } else {
-            item.artist.trim().to_string()
+            item.artist.trim()
         };
-        let cover_key = if item.id.is_empty() {
-            name.clone()
-        } else {
-            item.id.clone()
-        };
-        let cover_id = if item.cover_art.is_empty() {
-            cover_key.clone()
-        } else {
-            item.cover_art.clone()
-        };
+        let cover_key: &str = if item.id.is_empty() { name } else { item.id.as_str() };
+        let cover_id: &str = if item.cover_art.is_empty() { cover_key } else { item.cover_art.as_str() };
         let cover_rect = Rect::from_min_size(
             pos2(ix + cover_x, row_top + cover_y),
             Vec2::splat(cover_size),
@@ -6721,9 +6907,9 @@ fn wrapped_top_albums_panel(
             ui,
             &mut app.images,
             cover_rect,
-            &name,
-            &cover_key,
-            &cover_id,
+            name,
+            cover_key,
+            cover_id,
             5.0,
             if hovered { 1.0 } else { 0.0 },
         );
@@ -6750,7 +6936,7 @@ fn wrapped_top_albums_panel(
                 pos2(text_x, row_top + row_h / 2.0 - 22.0),
                 pos2(text_right, row_top + row_h / 2.0 - 1.0),
             ),
-            &name,
+            name,
             14.0,
             th.text,
             Align::Min,
@@ -6763,7 +6949,7 @@ fn wrapped_top_albums_panel(
                 pos2(text_x, row_top + row_h / 2.0 + 1.0),
                 pos2(text_right, row_top + row_h / 2.0 + 22.0),
             ),
-            &artist,
+            artist,
             12.0,
             th.text_dim,
             Align::Min,
@@ -6924,12 +7110,14 @@ fn wrapped_empty_card(ui: &mut Ui, th: &Theme, origin: Pos2, w: f32) -> f32 {
 }
 
 fn draw_wrapped(app: &mut App, ui: &mut Ui, rect: Rect, th: &Theme, sc: f32) {
-    let wrapped = app.wrapped.clone();
+    let wrapped = wrapped_snapshot(ui.ctx(), app);
     page_scroll(ui, app, rect, 92.0 * sc, "wrapped", |app, ui, w| {
+        let wv = wrapped.as_ref();
+        let state = &wv.state;
         let x = ui.cursor().min.x;
         let start_y = ui.cursor().min.y;
         let mut y = start_y;
-        let kind_month = wrapped.kind == "month";
+        let kind_month = state.kind == "month";
         let subtitle = if kind_month {
             i18n::t("Your listening month in review")
         } else {
@@ -6937,97 +7125,51 @@ fn draw_wrapped(app: &mut App, ui: &mut Ui, rect: Rect, th: &Theme, sc: f32) {
         };
         let header_h = draw_page_header(ui, x, y, w, "Wrapped", subtitle, th);
         y += header_h + 16.0;
-        let label = wrapped_period_label(&wrapped, kind_month);
+        let label = wrapped_period_label(state, kind_month);
         let controls_h = wrapped_controls(app, ui, th, pos2(x, y), w, kind_month, &label);
         y += controls_h + 16.0;
-        let has_data = wrapped.has_data
-            || wrapped.total_plays > 0
-            || !wrapped.top_songs_detail.is_empty()
-            || !wrapped.top_songs.is_empty()
-            || !wrapped.top_artists_detail.is_empty()
-            || !wrapped.top_artists.is_empty()
-            || !wrapped.top_albums_detail.is_empty()
-            || !wrapped.top_albums.is_empty()
-            || !wrapped.top_genres_detail.is_empty()
-            || !wrapped.top_genres.is_empty();
+        let has_data = state.has_data
+            || state.total_plays > 0
+            || !state.top_songs_detail.is_empty()
+            || !state.top_songs.is_empty()
+            || !state.top_artists_detail.is_empty()
+            || !state.top_artists.is_empty()
+            || !state.top_albums_detail.is_empty()
+            || !state.top_albums.is_empty()
+            || !state.top_genres_detail.is_empty()
+            || !state.top_genres.is_empty();
         if !has_data {
             let h = wrapped_empty_card(ui, th, pos2(x, y), w);
             y += h;
             ui.add_space((y - start_y).max(0.0));
             return;
         }
-        let hero_h = wrapped_hero_panel(ui, th, pos2(x, y), w, &wrapped);
+        let hero_h = wrapped_hero_panel(ui, th, pos2(x, y), w, state);
         y += hero_h + 16.0;
-        let minutes = if wrapped.total_minutes <= 0 && wrapped.total_duration_seconds > 0 {
-            wrapped.total_duration_seconds / 60
+        let minutes = if state.total_minutes <= 0 && state.total_duration_seconds > 0 {
+            state.total_duration_seconds / 60
         } else {
-            wrapped.total_minutes
+            state.total_minutes
         };
         let stats_items: [(&str, String); 6] = [
-            ("Total plays", format!("{}", wrapped.total_plays)),
+            ("Total plays", format!("{}", state.total_plays)),
             ("Listening time", wrapped_listening_time(minutes)),
-            ("Unique songs", format!("{}", wrapped.unique_songs)),
-            ("Unique artists", format!("{}", wrapped.unique_artists)),
-            ("Unique albums", format!("{}", wrapped.unique_albums)),
-            ("Unique genres", format!("{}", wrapped.unique_genres)),
+            ("Unique songs", format!("{}", state.unique_songs)),
+            ("Unique artists", format!("{}", state.unique_artists)),
+            ("Unique albums", format!("{}", state.unique_albums)),
+            ("Unique genres", format!("{}", state.unique_genres)),
         ];
         let stats_h = wrapped_stats_tiles(ui, th, pos2(x, y), w, &stats_items);
         y += stats_h;
 
         let key_prefix = format!(
             "wrapped:{}:{}:{}",
-            wrapped.kind, wrapped.year, wrapped.month
+            state.kind, state.year, state.month
         );
-        let mut songs_list = wrapped.top_songs_detail.clone();
-        if songs_list.is_empty() && !wrapped.top_songs.is_empty() {
-            songs_list = wrapped
-                .top_songs
-                .iter()
-                .map(|(name, artist, plays)| WrappedSong {
-                    name: name.clone(),
-                    artist: artist.clone(),
-                    plays: *plays,
-                    ..Default::default()
-                })
-                .collect();
-        }
-        let mut artists_list = wrapped.top_artists_detail.clone();
-        if artists_list.is_empty() && !wrapped.top_artists.is_empty() {
-            artists_list = wrapped
-                .top_artists
-                .iter()
-                .map(|(name, plays)| WrappedArtist {
-                    name: name.clone(),
-                    plays: *plays,
-                    ..Default::default()
-                })
-                .collect();
-        }
-        let mut albums_list = wrapped.top_albums_detail.clone();
-        if albums_list.is_empty() && !wrapped.top_albums.is_empty() {
-            albums_list = wrapped
-                .top_albums
-                .iter()
-                .map(|(name, artist, plays)| WrappedAlbum {
-                    name: name.clone(),
-                    artist: artist.clone(),
-                    plays: *plays,
-                    ..Default::default()
-                })
-                .collect();
-        }
-        let mut genres_list = wrapped.top_genres_detail.clone();
-        if genres_list.is_empty() && !wrapped.top_genres.is_empty() {
-            genres_list = wrapped
-                .top_genres
-                .iter()
-                .map(|(name, plays)| WrappedGenre {
-                    name: name.clone(),
-                    plays: *plays,
-                    ..Default::default()
-                })
-                .collect();
-        }
+        let songs_list = &wv.songs;
+        let artists_list = &wv.artists;
+        let albums_list = &wv.albums;
+        let genres_list = &wv.genres;
         if !songs_list.is_empty() {
             y += 16.0;
             let title_h = vavin_line_h(52.0);
@@ -7040,7 +7182,7 @@ fn draw_wrapped(app: &mut App, ui: &mut Ui, rect: Rect, th: &Theme, sc: f32) {
                 Align::Min,
             );
             y += title_h + 16.0;
-            let h = wrapped_top_songs_panel(app, ui, th, pos2(x, y), w, &songs_list, &key_prefix);
+            let h = wrapped_top_songs_panel(app, ui, th, pos2(x, y), w, songs_list, &key_prefix);
             y += h;
         }
         if !artists_list.is_empty() {
@@ -7056,7 +7198,7 @@ fn draw_wrapped(app: &mut App, ui: &mut Ui, rect: Rect, th: &Theme, sc: f32) {
             );
             y += title_h + 16.0;
             let h =
-                wrapped_top_artists_panel(app, ui, th, pos2(x, y), w, &artists_list, &key_prefix);
+                wrapped_top_artists_panel(app, ui, th, pos2(x, y), w, artists_list, &key_prefix);
             y += h;
         }
         if !albums_list.is_empty() {
@@ -7071,7 +7213,7 @@ fn draw_wrapped(app: &mut App, ui: &mut Ui, rect: Rect, th: &Theme, sc: f32) {
                 Align::Min,
             );
             y += title_h + 16.0;
-            let h = wrapped_top_albums_panel(app, ui, th, pos2(x, y), w, &albums_list, &key_prefix);
+            let h = wrapped_top_albums_panel(app, ui, th, pos2(x, y), w, albums_list, &key_prefix);
             y += h;
         }
         if !genres_list.is_empty() {
@@ -7086,7 +7228,7 @@ fn draw_wrapped(app: &mut App, ui: &mut Ui, rect: Rect, th: &Theme, sc: f32) {
                 Align::Min,
             );
             y += title_h + 16.0;
-            let h = wrapped_top_genres_panel(ui, th, pos2(x, y), w, &genres_list);
+            let h = wrapped_top_genres_panel(ui, th, pos2(x, y), w, genres_list);
             y += h;
         }
         ui.add_space((y - start_y).max(0.0));
@@ -8005,21 +8147,21 @@ fn radar_release_body(
 fn draw_radar(app: &mut App, ui: &mut Ui, rect: Rect, th: &Theme, sc: f32) {
     app.maybe_auto_refresh_radar();
     let enabled = app.cfg.radar_enabled;
-    let releases = app.radar_releases.clone();
-    if !enabled {
-        app.ui.radar_release_id.clear();
-    } else if !app.ui.radar_release_id.is_empty()
-        && !releases.iter().any(|r| r.id == app.ui.radar_release_id)
-    {
-        app.ui.radar_release_id.clear();
-    }
-    let selected = app.ui.radar_release_id.clone();
-    let sel_release = if selected.is_empty() {
+    let snap = radar_snapshot(ui.ctx(), app);
+    let releases = &snap.releases;
+    let mut sel_idx = if app.ui.radar_release_id.is_empty() {
         None
     } else {
-        releases.iter().find(|r| r.id == selected).cloned()
+        releases.iter().position(|r| r.id == app.ui.radar_release_id)
     };
-    if let Some(rel) = &sel_release {
+    if !enabled {
+        app.ui.radar_release_id.clear();
+        sel_idx = None;
+    } else if sel_idx.is_none() && !app.ui.radar_release_id.is_empty() {
+        app.ui.radar_release_id.clear();
+    }
+    let sel_release = sel_idx.map(|i| &releases[i]);
+    if let Some(rel) = sel_release {
         if !app.radar_track_lists.contains_key(&rel.id)
             && !app.radar_track_loading.contains(&rel.id)
             && !app.radar_track_errors.contains_key(&rel.id)
@@ -8027,7 +8169,7 @@ fn draw_radar(app: &mut App, ui: &mut Ui, rect: Rect, th: &Theme, sc: f32) {
             app.ensure_radar_tracks(&rel.id);
         }
     }
-    let key = match &sel_release {
+    let key = match sel_release {
         Some(rel) => format!("radar:{}", rel.id),
         None => "radar".to_string(),
     };
@@ -8035,10 +8177,10 @@ fn draw_radar(app: &mut App, ui: &mut Ui, rect: Rect, th: &Theme, sc: f32) {
         let origin = ui.cursor().min;
         let h = if !enabled {
             radar_off_body(app, ui, th, origin, w)
-        } else if let Some(rel) = sel_release.as_ref() {
+        } else if let Some(rel) = sel_release {
             radar_release_body(app, ui, th, origin, w, rel)
         } else {
-            radar_list_body(app, ui, th, origin, w, &releases)
+            radar_list_body(app, ui, th, origin, w, releases)
         };
         ui.add_space(h.max(0.0));
     });

@@ -154,10 +154,36 @@ impl Theme {
     pub fn accent_alpha(&self, a: u8) -> Color32 { with_alpha(self.accent, a) }
     pub fn accent_alpha_theme(&self, a: u8) -> Color32 { with_alpha(self.accent, a) }
     pub fn dark_theme(&self) -> Theme {
-        let mut c = Config::default();
-        c.accent = format!("#{:02X}{:02X}{:02X}", self.accent.r(), self.accent.g(), self.accent.b());
-        c.appearance = "dark".into();
-        Theme::from_config(&c)
+        let accent = self.accent;
+        let accent_r = accent.r() as f32 / 255.0;
+        let accent_g = accent.g() as f32 / 255.0;
+        let accent_b = accent.b() as f32 / 255.0;
+        let lum = 0.2126 * accent_r + 0.7152 * accent_g + 0.0722 * accent_b;
+        let accent_fg = if lum > 0.58 {
+            Color32::from_rgb(0x1A, 0x15, 0x18)
+        } else {
+            Color32::from_rgb(0xF2, 0xF2, 0xF4)
+        };
+        Theme {
+            dark: true,
+            accent,
+            accent_fg,
+            accent_r,
+            accent_g,
+            accent_b,
+            base: Color32::from_rgb(0x12, 0x12, 0x12),
+            base_deep: Color32::BLACK,
+            text: Color32::from_rgb(0xF2, 0xF2, 0xF4),
+            text_dim: Color32::from_rgb(0xA9, 0xA9, 0xB2),
+            muted: Color32::from_rgb(0x7C, 0x7C, 0x84),
+            faint: Color32::from_rgb(0x56, 0x56, 0x5D),
+            glass_top: Color32::from_rgba_unmultiplied(0x2B, 0x2B, 0x2E, 0xF2),
+            glass_bot: Color32::from_rgba_unmultiplied(0x1F, 0x1F, 0x22, 0xF6),
+            glass_hi: white_alpha(0x22),
+            glass_edge: white_alpha(0x14),
+            glass_base: Color32::from_rgba_unmultiplied(0x15, 0x14, 0x1A, 0xEE),
+            track_bg: white_alpha(0x30),
+        }
     }
 }
 
@@ -484,19 +510,46 @@ fn glow_frame_image(phase: f64, hue: f64) -> egui::ColorImage {
     egui::ColorImage { size: [W, H], pixels, source_size: egui::vec2(W as f32, H as f32) }
 }
 
-fn draw_glow(ui: &mut egui::Ui, rect: Rect) {
+/// Seconds between baked aurora frames while the window is focused and motion
+/// is enabled. Slow drift at 2 fps keeps the ambient look while avoiding a
+/// steady 30 fps full-UI repaint loop.
+const GLOW_STEP_SECS: f64 = 0.5;
+
+fn glow_motion_enabled(ui: &egui::Ui, cfg: &Config) -> bool {
+    let motion = cfg.motion.trim().to_ascii_lowercase();
+    if motion == "reduced" || motion == "off" {
+        return false;
+    }
+    // Pause ambient animation when the window is minimized or unfocused.
+    ui.input(|i| {
+        let vp = i.viewport();
+        !vp.minimized.unwrap_or(false) && vp.focused != Some(false)
+    })
+}
+
+fn draw_glow(ui: &mut egui::Ui, rect: Rect, cfg: &Config) {
     let glow_h = 420.0_f32.min(rect.height());
     if glow_h <= 0.0 { return; }
     let t = ui.input(|i| i.time) as f64;
-    // The aurora drifts very slowly; regenerate the baked mesh at ~8 fps and
-    // reuse the cached texture for the intervening frames.
-    let step = (t / 0.12).floor() as i64;
+    let motion = cfg.motion.trim().to_ascii_lowercase();
+    let reduced = motion == "reduced" || motion == "off";
+    let animate = glow_motion_enabled(ui, cfg);
+    let target_step = if reduced {
+        0
+    } else {
+        (t / GLOW_STEP_SECS).floor() as i64
+    };
     let id = egui::Id::new("aura_glow_texture");
     let cached = ui.ctx().data(|d| d.get_temp::<(i64, egui::TextureHandle)>(id));
+    // While paused, keep showing the last baked frame without regenerating.
+    let step = match (&cached, animate) {
+        (Some((cached_step, _)), false) => *cached_step,
+        _ => target_step,
+    };
     let tex = match cached {
         Some((cached_step, handle)) if cached_step == step => handle,
         other => {
-            let phase = ((step as f64 * 0.12) / 18.0) * std::f64::consts::TAU;
+            let phase = ((step as f64 * GLOW_STEP_SECS) / 18.0) * std::f64::consts::TAU;
             let hue = day_hue();
             let image = glow_frame_image(phase, hue);
             let handle = if let Some((_, mut h)) = other {
@@ -517,31 +570,85 @@ fn draw_glow(ui: &mut egui::Ui, rect: Rect) {
         Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)),
         Color32::WHITE,
     );
+    if animate {
+        let frac = (t / GLOW_STEP_SECS).fract();
+        let wait_ms = (((1.0 - frac) * GLOW_STEP_SECS) * 1000.0).ceil().max(50.0) as u64;
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(wait_ms));
+    }
 }
 
-fn draw_grid(ui: &egui::Ui, rect: Rect) {
-    let cell = 16.0_f32;
-    if rect.width() <= 0.0 || rect.height() <= 0.0 { return; }
-    let painter = ui.painter().with_clip_rect(rect);
-    let (fine, firm) = if ui.ctx().style().visuals.dark_mode {
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct GridMeshKey {
+    min_x: u32,
+    min_y: u32,
+    max_x: u32,
+    max_y: u32,
+    dark: bool,
+}
+
+fn push_quad(mesh: &mut Mesh, r: Rect, color: Color32) {
+    let base = mesh.vertices.len() as u32;
+    let uv = egui::epaint::WHITE_UV;
+    mesh.vertices.push(egui::epaint::Vertex { pos: r.min, uv, color });
+    mesh.vertices.push(egui::epaint::Vertex { pos: Pos2::new(r.max.x, r.min.y), uv, color });
+    mesh.vertices.push(egui::epaint::Vertex { pos: r.max, uv, color });
+    mesh.vertices.push(egui::epaint::Vertex { pos: Pos2::new(r.min.x, r.max.y), uv, color });
+    mesh.indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+}
+
+fn grid_mesh(rect: Rect, dark: bool) -> Mesh {
+    const CELL: f32 = 16.0;
+    let (fine, firm) = if dark {
         (Color32::from_rgba_unmultiplied(255, 255, 255, 1), Color32::from_rgba_unmultiplied(255, 255, 255, 2))
     } else {
         (Color32::from_rgba_unmultiplied(0, 0, 0, 8), Color32::from_rgba_unmultiplied(0, 0, 0, 18))
     };
-    let mut n = 0;
+    let nx = ((rect.max.x - rect.min.x) / CELL).floor() as usize + 1;
+    let ny = ((rect.max.y - rect.min.y) / CELL).floor() as usize + 1;
+    let mut mesh = Mesh::default();
+    mesh.vertices.reserve((nx + ny) * 4);
+    mesh.indices.reserve((nx + ny) * 6);
+    let mut n = 0usize;
     let mut x = rect.min.x;
     while x <= rect.max.x {
         let col = if n % 5 == 0 { firm } else { fine };
-        painter.rect_filled(Rect::from_min_max(Pos2::new(x, rect.min.y), Pos2::new(x + 1.0, rect.max.y)), 0.0, col);
-        x += cell; n += 1;
+        push_quad(&mut mesh, Rect::from_min_max(Pos2::new(x, rect.min.y), Pos2::new(x + 1.0, rect.max.y)), col);
+        x += CELL;
+        n += 1;
     }
-    let mut n = 0;
+    let mut n = 0usize;
     let mut y = rect.min.y;
     while y <= rect.max.y {
         let col = if n % 5 == 0 { firm } else { fine };
-        painter.rect_filled(Rect::from_min_max(Pos2::new(rect.min.x, y), Pos2::new(rect.max.x, y + 1.0)), 0.0, col);
-        y += cell; n += 1;
+        push_quad(&mut mesh, Rect::from_min_max(Pos2::new(rect.min.x, y), Pos2::new(rect.max.x, y + 1.0)), col);
+        y += CELL;
+        n += 1;
     }
+    mesh
+}
+
+fn draw_grid(ui: &egui::Ui, rect: Rect) {
+    if rect.width() <= 0.0 || rect.height() <= 0.0 { return; }
+    let dark = ui.ctx().style().visuals.dark_mode;
+    let key = GridMeshKey {
+        min_x: rect.min.x.to_bits(),
+        min_y: rect.min.y.to_bits(),
+        max_x: rect.max.x.to_bits(),
+        max_y: rect.max.y.to_bits(),
+        dark,
+    };
+    let cache_id = egui::Id::new("aura_bg_grid_mesh");
+    let cached = ui.ctx().data(|d| d.get_temp::<(GridMeshKey, Arc<Mesh>)>(cache_id));
+    let mesh = match cached {
+        Some((k, mesh)) if k == key => mesh,
+        _ => {
+            let mesh = Arc::new(grid_mesh(rect, dark));
+            ui.ctx().data_mut(|d| d.insert_temp(cache_id, (key, mesh.clone())));
+            mesh
+        }
+    };
+    let painter = ui.painter().with_clip_rect(rect);
+    painter.add(egui::Shape::Mesh(mesh));
 }
 
 fn rgb_to_hsv(r: f64, g: f64, b: f64) -> (f64, f64, f64) {
@@ -637,15 +744,28 @@ pub fn draw_background_with_tint(ui: &mut egui::Ui, theme: &Theme, cfg: &Config,
         if let Some(t) = tint {
             draw_tint_canvas(ui, rect, t);
         } else {
-            draw_glow(ui, rect);
+            draw_glow(ui, rect, cfg);
         }
     }
     draw_grid(ui, rect);
-    if theme.dark && tint.is_none() && cfg.motion != "reduced" && cfg.motion != "off" {
-        ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
-    }
 }
 
 pub fn draw_background(ui: &mut egui::Ui, theme: &Theme, cfg: &Config) {
     draw_background_with_tint(ui, theme, cfg, None);
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grid_mesh_batches_lines_into_one_mesh() {
+        let rect = Rect::from_min_size(Pos2::new(0.0, 0.0), Vec2::new(80.0, 48.0));
+        let mesh = grid_mesh(rect, true);
+        // 6 vertical + 4 horizontal lines, four vertices / six indices each.
+        assert_eq!(mesh.vertices.len(), 10 * 4);
+        assert_eq!(mesh.indices.len(), 10 * 6);
+        assert_eq!(mesh.texture_id, egui::TextureId::default());
+    }
 }
