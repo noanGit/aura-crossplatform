@@ -717,7 +717,7 @@ impl App {
             images, audio, ui, tx, rx, connect_started: false, initial_connect_done: false, startup_time: Instant::now(), last_save: Instant::now(), config_dirty: false,
             cover_ready_seq: 0, pending_cover_size: CoverSize::Large, is_light: false, theme_synced: false,
             update_release: None, update_downloading: false, update_progress: 0, update_error: String::new(), update_quit_requested: false, tick_last: Instant::now(),
-            listen_elapsed: 0.0, listen_last_tick: None, listen_song_id: String::new(), listen_recorded_index: None, listen_recorded_secs: 0, last_eq: [0.0; 5], last_audio_vol: 1.0, bg_tint_cache: HashMap::new(), bg_tint_pending: HashSet::new(), mpris: None, mpris_state: crate::mpris::MprisState::default(), mpris_state_valid: false, mpris_art_key: String::new(), mpris_art_url: String::new(), mpris_pos_ms: 0, mpris_pos_sync_at: Instant::now(), discord: None, last_discord_enabled: false, discord_art_key: String::new(), discord_art_url: String::new(), crossfade_next: false, splash: crate::splash::SplashState::default(),
+            listen_elapsed: 0.0, listen_last_tick: None, listen_song_id: String::new(), listen_recorded_index: None, listen_recorded_secs: 0, last_eq: [0.0; 5], last_audio_vol: 1.0, bg_tint_cache: HashMap::new(), bg_tint_pending: HashSet::new(), mpris: None, discord: None, last_discord_enabled: false, discord_art_key: String::new(), discord_art_url: String::new(), crossfade_next: false, splash: crate::splash::SplashState::default(),
         };
         app.last_audio_vol = app.cfg.volume as f32;
         app.ui.narrow = narrow;
@@ -1950,8 +1950,6 @@ impl App {
             }
         }
         self.images.clear_cover_memory();
-        self.mpris_art_key.clear();
-        self.mpris_art_url.clear();
         self.set_note_success(i18n::t("Cache cleared."));
     }
     pub fn cache_size_bytes(&self) -> i64 {
@@ -3186,79 +3184,6 @@ impl App {
         }
     }
 
-    fn sync_mpris_state(&mut self) {
-        if self.mpris.is_none() { return; }
-        let song = self.current_song.as_ref();
-        let has_song = song.is_some();
-        let playing = self.playing;
-        let stopped = !has_song || (!playing && !self.track_loaded);
-        let dur = if self.duration_ms > 0 { self.duration_ms } else { song.map(|s| s.duration as i64 * 1000).unwrap_or(0) };
-        let volume = self.cfg.volume.clamp(0.0, 1.0).cbrt();
-        let loop_status = match self.repeat.as_str() { "one" => "Track", "all" => "Playlist", _ => "None" };
-        let pos = self.audio_position_ms().max(0);
-        let cover_id = song.map(cover_id_ref).unwrap_or("");
-        let mut structural = !self.mpris_state_valid;
-        if self.mpris_art_key != cover_id {
-            self.mpris_art_key.clear();
-            self.mpris_art_key.push_str(cover_id);
-            self.mpris_art_url = if cover_id.is_empty() {
-                String::new()
-            } else {
-                crate::mpris::find_art_url(&self.paths.cover_dir, cover_id)
-            };
-            structural = true;
-        }
-        {
-            let st = &mut self.mpris_state;
-            if st.playing != playing { st.playing = playing; structural = true; }
-            if st.stopped != stopped { st.stopped = stopped; structural = true; }
-            if st.has_song != has_song { st.has_song = has_song; structural = true; }
-            if has_song {
-                let s = song.unwrap();
-                if st.song_id != s.id { st.song_id.clone_from(&s.id); structural = true; }
-                if st.title != s.title { st.title.clone_from(&s.title); structural = true; }
-                if st.artist != s.artist { st.artist.clone_from(&s.artist); structural = true; }
-                if st.album != s.album { st.album.clone_from(&s.album); structural = true; }
-            } else if !st.song_id.is_empty() || !st.title.is_empty() || !st.artist.is_empty() || !st.album.is_empty() {
-                st.song_id.clear(); st.title.clear(); st.artist.clear(); st.album.clear();
-                structural = true;
-            }
-            if st.duration_ms != dur { st.duration_ms = dur; structural = true; }
-            if (st.volume_percent - volume).abs() > 1e-6 { st.volume_percent = volume; structural = true; }
-            if st.shuffle != self.shuffle { st.shuffle = self.shuffle; structural = true; }
-            if st.loop_status != loop_status {
-                st.loop_status.clear();
-                st.loop_status.push_str(loop_status);
-                structural = true;
-            }
-            if st.art_url != self.mpris_art_url {
-                st.art_url.clone_from(&self.mpris_art_url);
-                structural = true;
-            }
-        }
-        if structural {
-            self.mpris_state.position_ms = pos;
-            self.mpris_pos_ms = pos;
-            self.mpris_pos_sync_at = Instant::now();
-            self.mpris_state_valid = true;
-            if let Some(m) = &self.mpris { m.sync(&self.mpris_state); }
-            return;
-        }
-        // Position-only changes: propagate on seek/drift or once per second
-        // while playing, avoiding a lock/state clone every frame.
-        let elapsed = self.mpris_pos_sync_at.elapsed();
-        let expected = self.mpris_pos_ms + if playing { elapsed.as_millis() as i64 } else { 0 };
-        let jumped = playing && (pos - expected).abs() > 750;
-        let periodic = playing && elapsed >= Duration::from_secs(1);
-        let paused_moved = !playing && pos != self.mpris_pos_ms;
-        if jumped || periodic || paused_moved {
-            self.mpris_state.position_ms = pos;
-            self.mpris_pos_ms = pos;
-            self.mpris_pos_sync_at = Instant::now();
-            if let Some(m) = &self.mpris { m.sync_position(pos); }
-        }
-    }
-
     fn update_misc(&mut self, ctx: &egui::Context) {
         // Now Playing transition alpha.
         let now = ctx.input(|i| i.time);
@@ -3376,7 +3301,29 @@ impl App {
                 }
             }
         }
-        self.sync_mpris_state();
+        if let Some(m) = &self.mpris {
+            let song = self.current_song.clone();
+            let cover_id = song.as_ref().map(|s| s.cover_id()).unwrap_or_default();
+            let dur = if self.duration_ms > 0 { self.duration_ms } else { song.as_ref().map(|s| s.duration as i64 * 1000).unwrap_or(0) };
+            let pos = self.audio_position_ms();
+            let stopped = song.is_none() || (!self.playing && !self.track_loaded);
+            let mstate = crate::mpris::MprisState {
+                playing: self.playing,
+                stopped,
+                has_song: song.is_some(),
+                song_id: song.as_ref().map(|s| s.id.clone()).unwrap_or_default(),
+                title: song.as_ref().map(|s| s.title.clone()).unwrap_or_default(),
+                artist: song.as_ref().map(|s| s.artist.clone()).unwrap_or_default(),
+                album: song.as_ref().map(|s| s.album.clone()).unwrap_or_default(),
+                duration_ms: dur,
+                position_ms: pos,
+                volume_percent: self.cfg.volume.clamp(0.0, 1.0).cbrt(),
+                shuffle: self.shuffle,
+                loop_status: match self.repeat.as_str() { "one" => "Track", "all" => "Playlist", _ => "None" }.to_string(),
+                art_url: crate::mpris::find_art_url(&self.paths.cover_dir, &cover_id),
+            };
+            m.sync(mstate);
+        }
 
         // Audio events and position.
         let events = self.audio.poll();

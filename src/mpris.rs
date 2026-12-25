@@ -50,50 +50,9 @@ pub fn find_art_url(cover_dir: &Path, cover_id: &str) -> String {
     String::new()
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct MprisDiff {
-    pub status: bool,
-    pub metadata: bool,
-    pub position: bool,
-    pub volume: bool,
-    pub shuffle: bool,
-    pub loop_status: bool,
-}
-
-impl MprisDiff {
-    pub fn any(self) -> bool {
-        self.status || self.metadata || self.position || self.volume || self.shuffle || self.loop_status
-    }
-}
-
-fn playback_status_for(st: &MprisState) -> &'static str {
-    if st.stopped || !st.has_song { "Stopped" } else if st.playing { "Playing" } else { "Paused" }
-}
-
-/// Compare old/new by reference so callers can avoid cloning the whole state
-/// (and avoid emitting any D-Bus signals) when nothing relevant changed.
-pub fn diff_mpris(old: &MprisState, next: &MprisState) -> MprisDiff {
-    let old_status = playback_status_for(old);
-    let new_status = playback_status_for(next);
-    let play_changed = (old.stopped || !old.has_song) != (next.stopped || !next.has_song)
-        || (old.has_song && old.playing != next.playing)
-        || old.stopped != next.stopped;
-    let metadata = old.song_id != next.song_id || old.has_song != next.has_song
-        || old.title != next.title || old.artist != next.artist || old.album != next.album
-        || old.duration_ms != next.duration_ms || old.art_url != next.art_url;
-    MprisDiff {
-        status: old_status != new_status || play_changed,
-        metadata,
-        position: old.position_ms != next.position_ms,
-        volume: (old.volume_percent - next.volume_percent).abs() > 1e-6,
-        shuffle: old.shuffle != next.shuffle,
-        loop_status: old.loop_status != next.loop_status,
-    }
-}
-
 #[cfg(target_os = "linux")]
 mod linux {
-    use super::{diff_mpris, MprisAction, MprisState};
+    use super::{MprisAction, MprisState};
     use std::collections::HashMap;
     use std::sync::mpsc::{channel, Receiver, Sender};
     use std::sync::{Arc, Mutex};
@@ -301,55 +260,36 @@ mod linux {
             out
         }
 
-        pub fn sync(&self, next: &MprisState) {
-            let diff = {
-                let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-                let diff = diff_mpris(&st, next);
-                if !diff.any() {
-                    // No observable property changed; still keep position fresh
-                    // if a caller supplied one, without cloning any strings.
-                    if st.position_ms != next.position_ms {
-                        st.position_ms = next.position_ms;
-                    }
-                    return;
-                }
-                // Apply only changed fields so unchanged strings never allocate.
-                if st.playing != next.playing { st.playing = next.playing; }
-                if st.stopped != next.stopped { st.stopped = next.stopped; }
-                if st.has_song != next.has_song { st.has_song = next.has_song; }
-                if diff.metadata {
-                    if st.song_id != next.song_id { st.song_id.clone_from(&next.song_id); }
-                    if st.title != next.title { st.title.clone_from(&next.title); }
-                    if st.artist != next.artist { st.artist.clone_from(&next.artist); }
-                    if st.album != next.album { st.album.clone_from(&next.album); }
-                    if st.duration_ms != next.duration_ms { st.duration_ms = next.duration_ms; }
-                    if st.art_url != next.art_url { st.art_url.clone_from(&next.art_url); }
-                }
-                st.position_ms = next.position_ms;
-                if diff.volume { st.volume_percent = next.volume_percent; }
-                if diff.shuffle { st.shuffle = next.shuffle; }
-                if diff.loop_status { st.loop_status.clone_from(&next.loop_status); }
-                diff
+        pub fn sync(&self, next: MprisState) {
+            let old = {
+                let mut st = self.shared.state.lock().unwrap();
+                let old = st.clone();
+                *st = next.clone();
+                old
             };
-            if !(diff.status || diff.metadata || diff.volume || diff.shuffle || diff.loop_status) {
+            let play_changed = (old.stopped || !old.has_song) != (next.stopped || !next.has_song)
+                || (old.has_song && old.playing != next.playing)
+                || old.stopped != next.stopped;
+            let old_status = if old.stopped || !old.has_song { "Stopped" } else if old.playing { "Playing" } else { "Paused" };
+            let new_status = if next.stopped || !next.has_song { "Stopped" } else if next.playing { "Playing" } else { "Paused" };
+            let status_changed = old_status != new_status || play_changed;
+            let meta_changed = old.song_id != next.song_id || old.has_song != next.has_song
+                || old.title != next.title || old.artist != next.artist || old.album != next.album
+                || old.duration_ms != next.duration_ms || old.art_url != next.art_url;
+            let vol_changed = (old.volume_percent - next.volume_percent).abs() > 1e-6;
+            let shuffle_changed = old.shuffle != next.shuffle;
+            let loop_changed = old.loop_status != next.loop_status;
+            if !(status_changed || meta_changed || vol_changed || shuffle_changed || loop_changed) {
                 return;
             }
             if let Ok(iref) = self.conn.object_server().interface::<_, PlayerIface>(ROOT_PATH) {
                 let iface = iref.get();
                 let emit = iref.signal_emitter();
-                if diff.status { let _ = zbus::block_on(iface.playback_status_changed(emit)); }
-                if diff.metadata { let _ = zbus::block_on(iface.metadata_changed(emit)); }
-                if diff.volume { let _ = zbus::block_on(iface.volume_changed(emit)); }
-                if diff.shuffle { let _ = zbus::block_on(iface.shuffle_changed(emit)); }
-                if diff.loop_status { let _ = zbus::block_on(iface.loop_status_changed(emit)); }
-            }
-        }
-
-        pub fn sync_position(&self, position_ms: i64) {
-            let pos = position_ms.max(0);
-            let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-            if st.position_ms != pos {
-                st.position_ms = pos;
+                if status_changed { let _ = zbus::block_on(iface.playback_status_changed(emit)); }
+                if meta_changed { let _ = zbus::block_on(iface.metadata_changed(emit)); }
+                if vol_changed { let _ = zbus::block_on(iface.volume_changed(emit)); }
+                if shuffle_changed { let _ = zbus::block_on(iface.shuffle_changed(emit)); }
+                if loop_changed { let _ = zbus::block_on(iface.loop_status_changed(emit)); }
             }
         }
     }
@@ -371,65 +311,5 @@ impl MprisServer {
         Vec::new()
     }
 
-    pub fn sync(&self, _next: &MprisState) {}
-
-    pub fn sync_position(&self, _position_ms: i64) {}
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn base() -> MprisState {
-        MprisState {
-            playing: true,
-            stopped: false,
-            has_song: true,
-            song_id: "s1".into(),
-            title: "Title".into(),
-            artist: "Artist".into(),
-            album: "Album".into(),
-            duration_ms: 180_000,
-            position_ms: 1_000,
-            volume_percent: 0.8,
-            shuffle: false,
-            loop_status: "None".into(),
-            art_url: "file:///cover.jpg".into(),
-        }
-    }
-
-    #[test]
-    fn diff_ignores_unchanged_state_and_position_only() {
-        let a = base();
-        let mut b = a.clone();
-        assert!(!diff_mpris(&a, &b).any());
-        b.position_ms = 5_000;
-        let d = diff_mpris(&a, &b);
-        assert!(d.position);
-        assert!(!d.status && !d.metadata && !d.volume && !d.shuffle && !d.loop_status);
-    }
-
-    #[test]
-    fn diff_detects_metadata_status_volume_shuffle_and_loop() {
-        let a = base();
-        let mut b = a.clone();
-        b.title = "Other".into();
-        assert!(diff_mpris(&a, &b).metadata);
-
-        let mut b = a.clone();
-        b.playing = false;
-        assert!(diff_mpris(&a, &b).status);
-
-        let mut b = a.clone();
-        b.volume_percent = 0.5;
-        assert!(diff_mpris(&a, &b).volume);
-
-        let mut b = a.clone();
-        b.shuffle = true;
-        assert!(diff_mpris(&a, &b).shuffle);
-
-        let mut b = a.clone();
-        b.loop_status = "Track".into();
-        assert!(diff_mpris(&a, &b).loop_status);
-    }
+    pub fn sync(&self, _next: MprisState) {}
 }
