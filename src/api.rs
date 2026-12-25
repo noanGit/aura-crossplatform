@@ -2,7 +2,8 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -1045,6 +1046,9 @@ struct LyricsCacheData {
     synced_lyrics: String,
     #[serde(default)]
     instrumental: bool,
+    /// Whether Musixmatch was already consulted for this cached result.
+    #[serde(default)]
+    musixmatch_checked: bool,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -1067,24 +1071,265 @@ fn lyrics_cache_key(song: &Song) -> String {
     )
 }
 
-pub fn fetch_lyrics_sync(song: &Song, lyrics_dir: &Path) -> Result<LyricsDocument, String> {
-    let key = lyrics_cache_key(song);
-    let sum = md5::compute(key.as_bytes());
-    let cache_path = lyrics_dir.join(format!("lyrics-{:x}.json", sum));
+const MUSIXMATCH_BASE_URL: &str = "https://apic-appmobile.musixmatch.com/ws/1.1/";
+const MUSIXMATCH_APP_ID: &str = "mac-ios-v2.0";
+const MUSIXMATCH_USER_AGENT: &str =
+    "Musixmatch/2025120901 CFNetwork/3860.300.31 Darwin/25.2.0";
+const MUSIXMATCH_TOKEN_TTL_SECS: u64 = 6 * 60 * 60;
 
-    if let Ok(raw) = fs::read(&cache_path) {
-        if let Ok(data) = serde_json::from_slice::<LyricsCacheData>(&raw) {
-            let doc = build_lyrics_document(&data, &song.title, &song.artist);
-            if !doc.lines.is_empty() {
-                return Ok(doc);
+static MUSIXMATCH_TOKEN: OnceLock<Mutex<Option<(String, Instant)>>> = OnceLock::new();
+
+#[derive(Clone, Debug, Default, Deserialize)]
+struct MxmTrack {
+    #[serde(default)]
+    track_id: u64,
+    #[serde(default)]
+    track_name: String,
+    #[serde(default)]
+    artist_name: String,
+    #[serde(default)]
+    album_name: String,
+    #[serde(default)]
+    track_length: i64,
+    #[serde(default)]
+    has_lyrics: i32,
+    #[serde(default)]
+    has_subtitles: i32,
+    #[serde(default)]
+    instrumental: i32,
+}
+
+fn lyrics_rank(data: &LyricsCacheData) -> u8 {
+    if !parse_lrc_lines(&data.synced_lyrics).is_empty() {
+        return 3;
+    }
+    if data.instrumental && data.synced_lyrics.is_empty() && data.plain_lyrics.is_empty() {
+        return 2;
+    }
+    if !plain_lyric_lines(&data.plain_lyrics).is_empty() {
+        return 2;
+    }
+    if !plain_lyric_lines(&remove_lrc_marks(&data.synced_lyrics)).is_empty() {
+        return 2;
+    }
+    0
+}
+
+fn pick_better_lyrics(
+    best: Option<LyricsCacheData>,
+    candidate: Option<LyricsCacheData>,
+) -> Option<LyricsCacheData> {
+    let Some(candidate) = candidate else {
+        return best;
+    };
+    let candidate_rank = lyrics_rank(&candidate);
+    if candidate_rank == 0 {
+        return best;
+    }
+    match best {
+        Some(current) if lyrics_rank(&current) >= candidate_rank => Some(current),
+        _ => Some(candidate),
+    }
+}
+
+fn fold_lyrics_match(text: &str) -> String {
+    text.chars()
+        .flat_map(|ch| ch.to_lowercase())
+        .filter(|ch| ch.is_alphanumeric())
+        .collect()
+}
+
+fn musixmatch_track_score(track: &MxmTrack, song: &Song) -> Option<i32> {
+    let want_title = fold_lyrics_match(&song.title);
+    let track_title = fold_lyrics_match(&track.track_name);
+    if want_title.is_empty() || track_title.is_empty() {
+        return None;
+    }
+    if !(track_title == want_title
+        || track_title.contains(&want_title)
+        || want_title.contains(&track_title))
+    {
+        return None;
+    }
+    let mut score = if track_title == want_title { 100 } else { 50 };
+    let want_artist = fold_lyrics_match(&song.artist);
+    let track_artist = fold_lyrics_match(&track.artist_name);
+    if !want_artist.is_empty() && !track_artist.is_empty() {
+        if want_artist == track_artist {
+            score += 60;
+        } else if track_artist.contains(&want_artist) || want_artist.contains(&track_artist) {
+            score += 25;
+        } else {
+            score -= 40;
+        }
+    }
+    if !song.album.trim().is_empty()
+        && !track.album_name.trim().is_empty()
+        && fold_lyrics_match(&song.album) == fold_lyrics_match(&track.album_name)
+    {
+        score += 15;
+    }
+    if song.duration > 0 && track.track_length > 0 {
+        let diff = (song.duration as i64 - track.track_length).abs();
+        if diff <= 2 {
+            score += 40;
+        } else if diff <= 8 {
+            score += 20;
+        } else if diff <= 20 {
+            score += 5;
+        } else if diff > 45 {
+            score -= 50;
+        } else {
+            score -= 20;
+        }
+    }
+    if track.has_subtitles == 1 {
+        score += 2;
+    }
+    let lower_track = track.track_name.to_lowercase();
+    let lower_want = song.title.to_lowercase();
+    for variant in ["live", "remix", "karaoke", "instrumental", "cover", "acoustic"] {
+        if lower_track.contains(variant) && !lower_want.contains(variant) {
+            score -= 60;
+        }
+    }
+    Some(score)
+}
+
+fn pick_musixmatch_track(tracks: &[MxmTrack], song: &Song) -> Option<MxmTrack> {
+    let mut best: Option<(i32, &MxmTrack)> = None;
+    for track in tracks {
+        if track.track_id == 0
+            || (track.has_lyrics == 0 && track.has_subtitles == 0 && track.instrumental != 1)
+        {
+            continue;
+        }
+        let Some(score) = musixmatch_track_score(track, song) else {
+            continue;
+        };
+        if best.map_or(true, |(best_score, _)| score > best_score) {
+            best = Some((score, track));
+        }
+    }
+    best.filter(|(score, _)| *score >= 20)
+        .map(|(_, track)| track.clone())
+}
+
+fn musixmatch_request(
+    client: &reqwest::blocking::Client,
+    endpoint: &str,
+    params: &[(&str, String)],
+    token: Option<&str>,
+) -> Result<Value, String> {
+    let mut url = reqwest::Url::parse(&format!("{MUSIXMATCH_BASE_URL}{endpoint}"))
+        .map_err(|e| e.to_string())?;
+    {
+        let mut query = url.query_pairs_mut();
+        query.append_pair("format", "json");
+        query.append_pair("app_id", MUSIXMATCH_APP_ID);
+        for (key, value) in params {
+            query.append_pair(key, value);
+        }
+        if let Some(token) = token {
+            query.append_pair("usertoken", token);
+        }
+    }
+    let cookie = match token {
+        Some(token) => format!("x-mxm-token-guid={token}"),
+        None => "x-mxm-token-guid=".to_string(),
+    };
+    let response = client
+        .get(url.as_str())
+        .header(reqwest::header::USER_AGENT, MUSIXMATCH_USER_AGENT)
+        .header("X-User-Agent", MUSIXMATCH_USER_AGENT)
+        .header("X-Cookie", cookie)
+        .header("x-mxm-app-version", "10.1.1")
+        .header("Accept-Language", "en-US,en;q=0.9")
+        .header(reqwest::header::ACCEPT, "application/json")
+        .send()
+        .map_err(|e| e.to_string())?;
+    if !response.status().is_success() {
+        return Err(format!("HTTP {}", response.status().as_u16()));
+    }
+    response.json::<Value>().map_err(|e| e.to_string())
+}
+
+fn musixmatch_status(value: &Value) -> i64 {
+    value
+        .pointer("/message/header/status_code")
+        .and_then(Value::as_i64)
+        .unwrap_or(0)
+}
+
+fn invalidate_musixmatch_token() {
+    if let Some(cache) = MUSIXMATCH_TOKEN.get() {
+        if let Ok(mut guard) = cache.lock() {
+            *guard = None;
+        }
+    }
+}
+
+fn musixmatch_token(client: &reqwest::blocking::Client) -> Result<String, String> {
+    let cache = MUSIXMATCH_TOKEN.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
+        if let Some((token, at)) = guard.as_ref() {
+            if !token.is_empty()
+                && at.elapsed() < Duration::from_secs(MUSIXMATCH_TOKEN_TTL_SECS)
+            {
+                return Ok(token.clone());
             }
         }
     }
-
-    if song.title.trim().is_empty() {
-        return Err("No lyrics found".into());
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0)
+        .to_string();
+    let value = musixmatch_request(client, "token.get", &[("t", stamp)], None)?;
+    let code = musixmatch_status(&value);
+    if code != 200 {
+        return Err(format!("Musixmatch token status {code}"));
     }
+    let token = value
+        .pointer("/message/body/user_token")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    if token.is_empty() || token.starts_with("UpgradeOnly") || token.chars().all(|c| c == '0') {
+        return Err("Musixmatch token unavailable".into());
+    }
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((token.clone(), Instant::now()));
+    }
+    Ok(token)
+}
 
+fn musixmatch_api_get(
+    client: &reqwest::blocking::Client,
+    endpoint: &str,
+    params: &[(&str, String)],
+    allow_not_found: bool,
+) -> Result<Option<Value>, String> {
+    let mut token = musixmatch_token(client)?;
+    for attempt in 0..2 {
+        let value = musixmatch_request(client, endpoint, params, Some(&token))?;
+        match musixmatch_status(&value) {
+            200 => return Ok(Some(value)),
+            404 if allow_not_found => return Ok(None),
+            401 if attempt == 0 => {
+                invalidate_musixmatch_token();
+                token = musixmatch_token(client)?;
+            }
+            code => return Err(format!("Musixmatch status {code}")),
+        }
+    }
+    Err("Musixmatch request failed".into())
+}
+
+fn fetch_lrclib_lyrics(song: &Song) -> Result<Option<LyricsCacheData>, String> {
+    if song.title.trim().is_empty() {
+        return Ok(None);
+    }
     let mut url = reqwest::Url::parse("https://lrclib.net/api/search")
         .map_err(|_| "No lyrics found".to_string())?;
     {
@@ -1115,25 +1360,180 @@ pub fn fetch_lyrics_sync(song: &Song, lyrics_dir: &Path) -> Result<LyricsDocumen
             || !item.plain_lyrics.is_empty()
             || item.instrumental
     }) else {
-        return Err("No lyrics found".into());
+        return Ok(None);
     };
-
-    let data = LyricsCacheData {
+    Ok(Some(LyricsCacheData {
         plain_lyrics: item.plain_lyrics,
         synced_lyrics: item.synced_lyrics,
         instrumental: item.instrumental,
+        musixmatch_checked: false,
+    }))
+}
+
+fn fetch_musixmatch_lyrics(song: &Song) -> Result<Option<LyricsCacheData>, String> {
+    if song.title.trim().is_empty() {
+        return Ok(None);
+    }
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let mut search_params: Vec<(&str, String)> = vec![
+        ("q_track", song.title.trim().to_string()),
+        ("page_size", "5".to_string()),
+        ("page", "1".to_string()),
+        ("s_track_rating", "desc".to_string()),
+    ];
+    if !song.artist.trim().is_empty() {
+        search_params.push(("q_artist", song.artist.trim().to_string()));
+    }
+    let Some(search) =
+        musixmatch_api_get(&client, "track.search", &search_params, false)?
+    else {
+        return Ok(None);
+    };
+    let tracks: Vec<MxmTrack> = search
+        .pointer("/message/body/track_list")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.get("track").cloned())
+                .filter_map(|value| serde_json::from_value::<MxmTrack>(value).ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    let Some(track) = pick_musixmatch_track(&tracks, song) else {
+        return Ok(None);
+    };
+    let track_id = track.track_id.to_string();
+    let mut synced = String::new();
+    let mut plain = String::new();
+    let mut instrumental = track.instrumental == 1;
+    if track.has_subtitles != 0 {
+        match musixmatch_api_get(
+            &client,
+            "track.subtitle.get",
+            &[
+                ("track_id", track_id.clone()),
+                ("subtitle_format", "lrc".to_string()),
+            ],
+            true,
+        )? {
+            Some(subtitle) => {
+                if subtitle
+                    .pointer("/message/header/instrumental")
+                    .and_then(Value::as_i64)
+                    == Some(1)
+                {
+                    instrumental = true;
+                }
+                if let Some(body) = subtitle
+                    .pointer("/message/body/subtitle/subtitle_body")
+                    .and_then(Value::as_str)
+                {
+                    if !body.trim().is_empty() {
+                        synced = body.trim().to_string();
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+    let need_plain = synced.is_empty() || parse_lrc_lines(&synced).is_empty();
+    if track.has_lyrics != 0 && need_plain {
+        if let Some(lyrics) = musixmatch_api_get(
+            &client,
+            "track.lyrics.get",
+            &[("track_id", track_id)],
+            true,
+        )? {
+            if lyrics
+                .pointer("/message/body/lyrics/instrumental")
+                .and_then(Value::as_i64)
+                == Some(1)
+            {
+                instrumental = true;
+            }
+            if let Some(body) = lyrics
+                .pointer("/message/body/lyrics/lyrics_body")
+                .and_then(Value::as_str)
+            {
+                if !body.trim().is_empty() {
+                    plain = body.trim().to_string();
+                }
+            }
+        }
+    }
+    if synced.is_empty() && plain.is_empty() && !instrumental {
+        return Ok(None);
+    }
+    Ok(Some(LyricsCacheData {
+        plain_lyrics: plain,
+        synced_lyrics: synced,
+        instrumental,
+        musixmatch_checked: true,
+    }))
+}
+
+pub fn fetch_lyrics_sync(song: &Song, lyrics_dir: &Path) -> Result<LyricsDocument, String> {
+    let key = lyrics_cache_key(song);
+    let sum = md5::compute(key.as_bytes());
+    let cache_path = lyrics_dir.join(format!("lyrics-{:x}.json", sum));
+
+    let cached = fs::read(&cache_path)
+        .ok()
+        .and_then(|raw| serde_json::from_slice::<LyricsCacheData>(&raw).ok())
+        .filter(|data| lyrics_rank(data) > 0);
+    let from_cache = cached.is_some();
+    let mut best = if let Some(data) = cached {
+        if lyrics_rank(&data) >= 3 || data.musixmatch_checked {
+            return Ok(build_lyrics_document(&data, &song.title, &song.artist));
+        }
+        Some(data)
+    } else {
+        None
+    };
+
+    if !from_cache {
+        if let Ok(Some(lrclib)) = fetch_lrclib_lyrics(song) {
+            best = pick_better_lyrics(best, Some(lrclib));
+        }
+    }
+
+    let mut musixmatch_checked = best
+        .as_ref()
+        .map(|data| data.musixmatch_checked)
+        .unwrap_or(false);
+    if best.as_ref().map(lyrics_rank).unwrap_or(0) < 3 {
+        match fetch_musixmatch_lyrics(song) {
+            Ok(Some(mm)) => {
+                musixmatch_checked = true;
+                best = pick_better_lyrics(best, Some(mm));
+            }
+            Ok(None) => {
+                musixmatch_checked = true;
+            }
+            Err(_) => {}
+        }
+    }
+
+    let Some(mut data) = best else {
+        return Err("No lyrics found".into());
     };
     let doc = build_lyrics_document(&data, &song.title, &song.artist);
     if doc.lines.is_empty() {
         return Err("No lyrics found".into());
     }
-    let _ = fs::create_dir_all(lyrics_dir);
-    if let Ok(encoded) = serde_json::to_vec(&data) {
-        let _ = write_bytes_atomic(&cache_path, &encoded);
+    data.musixmatch_checked = doc.timed || musixmatch_checked;
+    if !from_cache || data.musixmatch_checked {
+        let _ = fs::create_dir_all(lyrics_dir);
+        if let Ok(encoded) = serde_json::to_vec(&data) {
+            let _ = write_bytes_atomic(&cache_path, &encoded);
+        }
     }
     Ok(doc)
 }
-
 fn build_lyrics_document(data: &LyricsCacheData, title: &str, artist: &str) -> LyricsDocument {
     let mut doc = LyricsDocument {
         lines: Vec::new(),
@@ -1537,4 +1937,58 @@ fn unix_to_rfc3339(t: f64) -> String {
         "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
         year, month, day, hour, minute, second
     )
+}
+
+#[cfg(test)]
+mod lyrics_tests {
+    use super::*;
+
+    #[test]
+    fn lyrics_priority_and_musixmatch_track_selection() {
+        let plain = LyricsCacheData {
+            plain_lyrics: "hello\nworld".into(),
+            ..Default::default()
+        };
+        let synced = LyricsCacheData {
+            synced_lyrics: "[00:01.00]hello\n[00:02.00]world".into(),
+            ..Default::default()
+        };
+        let empty = LyricsCacheData::default();
+        assert_eq!(lyrics_rank(&plain), 2);
+        assert_eq!(lyrics_rank(&synced), 3);
+        assert_eq!(lyrics_rank(&empty), 0);
+        let chosen = pick_better_lyrics(Some(plain.clone()), Some(synced)).unwrap();
+        assert_eq!(lyrics_rank(&chosen), 3);
+        let kept = pick_better_lyrics(Some(plain), Some(empty)).unwrap();
+        assert_eq!(lyrics_rank(&kept), 2);
+
+        let song = Song {
+            title: "Bohemian Rhapsody".into(),
+            artist: "Queen".into(),
+            duration: 355,
+            ..Default::default()
+        };
+        let tracks = vec![
+            MxmTrack {
+                track_id: 1,
+                track_name: "Bohemian Rhapsody - Live".into(),
+                artist_name: "Queen".into(),
+                track_length: 420,
+                has_lyrics: 1,
+                has_subtitles: 1,
+                ..Default::default()
+            },
+            MxmTrack {
+                track_id: 2,
+                track_name: "Bohemian Rhapsody".into(),
+                artist_name: "Queen".into(),
+                track_length: 355,
+                has_lyrics: 1,
+                has_subtitles: 1,
+                ..Default::default()
+            },
+        ];
+        assert_eq!(pick_musixmatch_track(&tracks, &song).unwrap().track_id, 2);
+    }
+
 }
