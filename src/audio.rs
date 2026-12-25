@@ -175,7 +175,7 @@ impl AudioEngine {
     }
 
     pub fn set_volume(&mut self, v: f32) {
-        let _ = self.tx.send(Cmd::SetVolume(v));
+        let _ = self.tx.send(Cmd::SetVolume(v.clamp(0.0, 1.0)));
     }
 
     pub fn seek_ms(&mut self, ms: i64) {
@@ -575,18 +575,30 @@ impl ThreadState {
                 self.pos.store(0, Ordering::Relaxed);
             }
             Cmd::SetVolume(v) => {
+                let v = v.clamp(0.0, 1.0);
+                let old_volume = self.volume;
                 self.volume = v;
-                if self.pending_switch {
-                    // Keep the old track at its own level while the incoming
-                    // track is being prepared; the new level applies to the
-                    // new player when it starts.
-                } else if let Some(player) = &self.player {
+                if let Some(player) = &self.player {
                     if self.fade_in_remaining > 0.0 && self.fade_in_total > 0.0 {
                         let pos = (self.fade_in_total - self.fade_in_remaining) / self.fade_in_total;
                         player.set_volume(v * smoothstep01(pos));
                     } else {
                         player.set_volume(v);
                     }
+                }
+                if let Some((old, base, elapsed, total)) = self.fade_out.take() {
+                    let new_base = if old_volume > 1.0e-6 {
+                        base * (v / old_volume)
+                    } else {
+                        v
+                    };
+                    let e = if total > 0.0 {
+                        smoothstep01((elapsed / total).clamp(0.0, 1.0))
+                    } else {
+                        1.0
+                    };
+                    old.set_volume(new_base * (1.0 - e));
+                    self.fade_out = Some((old, new_base, elapsed, total));
                 }
             }
             Cmd::Seek(ms) => {

@@ -332,10 +332,28 @@ pub fn shadow_rrect(painter: &Painter, r: Rect, radius: f32, spread: f32, alpha:
     }
 }
 
-/// Build all shapes for a Go-style liquid glass panel (shadow, base, smooth
-/// gradient, rounded top sheen and inner/outer strokes). Returning shapes lets
-/// pages insert the panel *behind* content via a shape placeholder.
+/// Subtle neutral translucent card surface matching the quick-pick cards.
+/// No colour tint and no extra gradient: the Aurora background shows through.
+pub fn card_fill(theme: &Theme, hover: f32) -> Color32 {
+    let alpha = (0x12 as f32 + (0x1E - 0x12) as f32 * hover.clamp(0.0, 1.0)).round() as u8;
+    hover_alpha(theme, alpha)
+}
+
+/// Content-card glass panel (soft translucent surface). Dialogs and popup
+/// menus use `dialog_panel_shapes` instead so their text stays readable over
+/// arbitrary content underneath.
 pub fn glass_panel_shapes(r: Rect, radius: f32, theme: &Theme) -> Vec<egui::Shape> {
+    if r.width() <= 0.0 || r.height() <= 0.0 { return Vec::new(); }
+    vec![egui::Shape::rect_filled(
+        r,
+        CornerRadius::same(radius.clamp(0.0, 255.0) as u8),
+        card_fill(theme, 0.0),
+    )]
+}
+
+/// Build all shapes for a Go-style liquid glass dialog/popup panel (shadow,
+/// base, smooth gradient, rounded top sheen and inner/outer strokes).
+pub fn dialog_panel_shapes(r: Rect, radius: f32, theme: &Theme) -> Vec<egui::Shape> {
     if r.width() <= 0.0 || r.height() <= 0.0 { return Vec::new(); }
     let mut shapes: Vec<egui::Shape> = Vec::new();
     // 3-pass soft shadow.
@@ -371,6 +389,12 @@ pub fn glass_panel_shapes(r: Rect, radius: f32, theme: &Theme) -> Vec<egui::Shap
 
 pub fn glass_panel(painter: &Painter, r: Rect, radius: f32, theme: &Theme) {
     for shape in glass_panel_shapes(r, radius, theme) {
+        painter.add(shape);
+    }
+}
+
+pub fn dialog_panel(painter: &Painter, r: Rect, radius: f32, theme: &Theme) {
+    for shape in dialog_panel_shapes(r, radius, theme) {
         painter.add(shape);
     }
 }

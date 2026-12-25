@@ -1588,7 +1588,7 @@ fn popup_menu(
                 backdrop_clicked = true;
             }
             let _panel_resp = ui.allocate_rect(panel_rect, Sense::click());
-            theme::glass_panel(ui.painter(), panel_rect, 14.0, theme);
+            theme::dialog_panel(ui.painter(), panel_rect, 14.0, theme);
 
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner_rect));
             child.set_clip_rect(inner_rect);
@@ -2396,7 +2396,7 @@ fn server_menu_overlay(
                 dismiss = true;
             }
             let _panel_resp = ui.allocate_rect(panel, Sense::click());
-            theme::glass_panel(ui.painter(), panel, 14.0, theme);
+            theme::dialog_panel(ui.painter(), panel, 14.0, theme);
             let row_w = pw - 12.0;
             let px = panel.min.x + 6.0;
 
@@ -2660,7 +2660,7 @@ fn modal_shell(
                 dismiss = true;
             }
             let _panel_resp = ui.allocate_rect(panel, Sense::click());
-            theme::glass_panel(ui.painter(), panel, 16.0, theme);
+            theme::dialog_panel(ui.painter(), panel, 16.0, theme);
             if body(app, ui, panel, theme) {
                 dismiss = true;
             }
@@ -4333,7 +4333,7 @@ fn tuner_popup(
                 closed = true;
             }
             let _panel_resp = ui.allocate_rect(panel, Sense::click());
-            theme::glass_panel(ui.painter(), panel, 14.0, theme);
+            theme::dialog_panel(ui.painter(), panel, 14.0, theme);
 
             let pad = 16.0_f32;
             let pw = panel.width();
@@ -4510,7 +4510,7 @@ pub fn draw_update_modal(app: &mut App, ui: &mut egui::Ui, rect: Rect) {
                 outside_clicked = true;
             }
             let _panel_resp = ui.allocate_rect(panel, Sense::click());
-            theme::glass_panel(ui.painter(), panel, 16.0, &theme);
+            theme::dialog_panel(ui.painter(), panel, 16.0, &theme);
 
             let pad = 24.0_f32;
             let btn_h = 36.0_f32;

@@ -1777,11 +1777,8 @@ fn home_wrapped_card(app: &mut App, ui: &mut Ui, th: &Theme, rect: Rect) -> bool
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     let painter = ui.painter().clone();
-    theme::glass_panel(&painter, rect, 14.0, th);
     let ht = theme::animate_hover(ui.ctx(), resp.id, hovered);
-    if ht > 0.001 {
-        theme::fill_rrect(&painter, rect, 14.0, theme::hover_alpha(th, (0x0A as f32 * ht).round() as u8));
-    }
+    theme::fill_rrect(&painter, rect, 14.0, theme::card_fill(th, ht));
     let cover = 64.0;
     let cover_rect = Rect::from_min_size(
         pos2(rect.left() + 14.0, rect.center().y - cover * 0.5),
@@ -1876,8 +1873,7 @@ fn quick_pick_card_in(app: &mut App, ui: &mut Ui, th: &Theme, rect: Rect, al: &A
     }
     let painter = ui.painter().clone();
     let ht = theme::animate_hover(ui.ctx(), parent.id, hovered);
-    let alpha = (0x12 as f32 + (0x1E - 0x12) as f32 * ht).round() as u8;
-    theme::fill_rrect(&painter, rect, 9.0, theme::hover_alpha(th, alpha));
+    theme::fill_rrect(&painter, rect, 9.0, theme::card_fill(th, ht));
     let cover = 70.0f32.min(rect.height());
     let cover_rect = Rect::from_min_size(rect.min, Vec2::splat(cover));
     let title = if al.name.is_empty() {
@@ -6248,16 +6244,14 @@ fn wrapped_stats_tiles(ui: &Ui, th: &Theme, origin: Pos2, w: f32, items: &[(&str
     let tile_h = 86.0f32;
     let rows = (items.len() + cols - 1) / cols;
     let total_h = rows as f32 * tile_h + rows.saturating_sub(1) as f32 * gap;
-    let top = Color32::from_rgba_unmultiplied(0x22, 0x20, 0x29, 0xC8);
-    let bot = Color32::from_rgba_unmultiplied(0x15, 0x14, 0x1A, 0xD8);
     let painter = ui.painter().clone();
     for (i, (label, value)) in items.iter().enumerate() {
         let x = (i % cols) as f32 * (tile_w + gap);
         let y = (i / cols) as f32 * (tile_h + gap);
         let tile = Rect::from_min_size(pos2(origin.x + x, origin.y + y), vec2(tile_w, tile_h));
-        theme::gradient_rrect(&painter, tile, 14.0, top, bot);
-        theme::stroke_rrect(&painter, tile.shrink(0.5), 14.0, 1.0, th.glass_hi);
-        theme::stroke_rrect(&painter, tile.shrink(1.5), 14.0, 1.0, th.glass_edge);
+        // Use the theme's glass panel instead of a fixed dark gradient so the
+        // tiles stay legible and consistent in both light and dark themes.
+        theme::glass_panel(&painter, tile, 14.0, th);
         let pad = 16.0;
         draw_row_text(
             ui,

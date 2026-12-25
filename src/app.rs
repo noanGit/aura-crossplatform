@@ -1446,7 +1446,7 @@ impl App {
     }
     fn apply_audio_volume(&mut self) {
         let target = (self.cfg.volume as f32 * self.replay_gain_factor()).clamp(0.0, 1.0);
-        if (target - self.last_audio_vol).abs() > 0.0005 {
+        if target != self.last_audio_vol {
             self.last_audio_vol = target;
             self.audio.set_volume(target);
         }

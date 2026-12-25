@@ -83,7 +83,7 @@ fn paint_text_row(
     size: f32,
     color: Color32,
     align_x: Align,
-    weight: f32,
+    _weight: f32,
 ) {
     if text.is_empty() || rect.width() <= 1.0 || rect.height() <= 1.0 {
         return;
@@ -104,17 +104,7 @@ fn paint_text_row(
     }
     let painter = ui.painter().with_clip_rect(clip);
     let align = Align2([align_x, Align::Min]);
-    let pos = Pos2::new(x, y);
-    painter.text(pos, align, &shown, font_id.clone(), color);
-    if weight > 0.001 {
-        painter.text(
-            pos + Vec2::new(weight, 0.0),
-            align,
-            &shown,
-            font_id,
-            color,
-        );
-    }
+    painter.text(Pos2::new(x, y), align, &shown, font_id, color);
 }
 
 /// Word-wrapped text centred horizontally inside `rect` and anchored at its
@@ -1056,7 +1046,7 @@ fn draw_sidebar_inner(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
         );
         {
             let painter = ui.painter().with_clip_rect(rect);
-            theme::glass_panel(&painter, drop_rect, 12.0, &theme);
+            theme::dialog_panel(&painter, drop_rect, 12.0, &theme);
         }
         let mut clicked_suggestion: Option<String> = None;
         for (i, sug) in suggestions.iter().enumerate() {
@@ -1180,11 +1170,11 @@ pub fn draw_topbar(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
             ui,
             title_rect,
             title,
-            widgets::font(14.0),
+            widgets::bold_font(14.0),
             14.0,
             theme.text,
             Align::Min,
-            0.4,
+            0.0,
         );
 
         if !app.note.is_empty() {
@@ -1512,7 +1502,7 @@ pub fn draw_player_bar(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
                 if max_text_w < 0.0 {
                     max_text_w = 0.0;
                 }
-                let title_font = widgets::font(15.0);
+                let title_font = widgets::bold_font(15.0);
                 let artist_font = widgets::font(13.0);
                 let title_w = widgets::text_size(ui, &title, title_font.clone())
                     .x
@@ -1547,7 +1537,7 @@ pub fn draw_player_bar(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
                     15.0,
                     title_col,
                     Align::Min,
-                    0.4,
+                    0.0,
                 );
 
                 let artist_rect = Rect::from_min_max(
@@ -1622,11 +1612,11 @@ pub fn draw_player_bar(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
                 ui,
                 title_rect,
                 &title,
-                widgets::font(15.0),
+                widgets::bold_font(15.0),
                 15.0,
                 theme.text,
                 Align::Min,
-                0.4,
+                0.0,
             );
             let artist_rect = Rect::from_min_max(
                 Pos2::new(tx, text_center_y),
