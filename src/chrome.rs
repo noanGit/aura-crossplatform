@@ -1321,6 +1321,22 @@ fn artist_line(
     clicked
 }
 
+fn wheel_steps(ui: &Ui) -> f32 {
+    ui.input(|i| {
+        let mut steps = 0.0f32;
+        for event in &i.raw.events {
+            if let egui::Event::MouseWheel { unit, delta, .. } = event {
+                steps += match unit {
+                    egui::MouseWheelUnit::Line => delta.y,
+                    egui::MouseWheelUnit::Page => delta.y * 3.0,
+                    egui::MouseWheelUnit::Point => delta.y / 48.0,
+                };
+            }
+        }
+        steps
+    })
+}
+
 pub fn draw_player_bar(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
     // The player bar follows the active appearance: dark #111 in dark mode,
     // #E5E5E5 in light mode, with matching foreground colours.
@@ -1913,7 +1929,22 @@ pub fn draw_player_bar(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
             );
             // Go stores volume as linear gain and displays the perceptual
             // (cubic-root) percentage on the slider.
-            let val = (app.cfg.volume as f32).clamp(0.0, 1.0).cbrt();
+            let mut val = (app.cfg.volume as f32).clamp(0.0, 1.0).cbrt();
+            if ui.rect_contains_pointer(vol_slider_rect) {
+                let steps = wheel_steps(ui);
+                if steps.abs() > 0.001 {
+                    let old_val = val;
+                    val = (val + steps * 0.05).clamp(0.0, 1.0);
+                    if (val - old_val).abs() > 0.0001 {
+                        app.set_volume(val * val * val);
+                    }
+                    // Keep the wheel from scrolling anything behind the bar.
+                    ui.ctx().input_mut(|i| {
+                        i.raw_scroll_delta = Vec2::ZERO;
+                        i.smooth_scroll_delta = Vec2::ZERO;
+                    });
+                }
+            }
             if let Some(v) = widgets::draw_slider(ui, vol_slider_rect, val, &theme, true) {
                 app.set_volume(v * v * v);
             }

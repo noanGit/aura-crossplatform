@@ -49,6 +49,7 @@ pub struct AudioEngine {
     tx: Sender<Cmd>,
     events: Receiver<AudioEvent>,
     pos: Arc<AtomicI64>,
+    seek_pending: Arc<AtomicI64>,
     playing: Arc<AtomicBool>,
     desired_generation: Arc<AtomicU64>,
     eq: Arc<Mutex<[f64; 5]>>,
@@ -60,6 +61,7 @@ impl AudioEngine {
         let (tx, cmd_rx) = mpsc::channel::<Cmd>();
         let (event_tx, event_rx) = mpsc::channel::<AudioEvent>();
         let pos = Arc::new(AtomicI64::new(0));
+        let seek_pending = Arc::new(AtomicI64::new(-1));
         let playing = Arc::new(AtomicBool::new(false));
         let desired_generation = Arc::new(AtomicU64::new(0));
         let eq = Arc::new(Mutex::new([0.0f64; 5]));
@@ -76,6 +78,7 @@ impl AudioEngine {
             ended: true,
             current_generation: 0,
             pos: pos.clone(),
+            seek_pending: seek_pending.clone(),
             playing_flag: playing.clone(),
             desired_generation: desired_generation.clone(),
             event_tx,
@@ -97,6 +100,7 @@ impl AudioEngine {
             tx,
             events: event_rx,
             pos,
+            seek_pending,
             playing,
             desired_generation,
             eq,
@@ -137,6 +141,7 @@ impl AudioEngine {
         // Reset shared position immediately so the UI does not show stale progress
         // while a request is pending.
         self.pos.store(0, Ordering::Relaxed);
+        self.seek_pending.store(-1, Ordering::Relaxed);
         self.playing.store(false, Ordering::Relaxed);
         let _ = self.tx.send(Cmd::PlayUrl {
             generation,
@@ -164,6 +169,7 @@ impl AudioEngine {
     pub fn stop(&mut self) {
         let generation = self.bump_generation();
         self.pos.store(0, Ordering::Relaxed);
+        self.seek_pending.store(-1, Ordering::Relaxed);
         self.playing.store(false, Ordering::Relaxed);
         let _ = self.tx.send(Cmd::Stop { generation });
     }
@@ -173,11 +179,20 @@ impl AudioEngine {
     }
 
     pub fn seek_ms(&mut self, ms: i64) {
+        let ms = ms.max(0);
+        // Show the requested target immediately instead of flashing the old
+        // playback position for a frame or two while the audio thread seeks.
+        self.seek_pending.store(ms, Ordering::Relaxed);
         let _ = self.tx.send(Cmd::Seek(ms));
     }
 
     pub fn position_ms(&self) -> i64 {
-        self.pos.load(Ordering::Relaxed)
+        let pending = self.seek_pending.load(Ordering::Relaxed);
+        if pending >= 0 {
+            pending
+        } else {
+            self.pos.load(Ordering::Relaxed)
+        }
     }
 
     pub fn set_eq(&mut self, gains: [f64; 5]) {
@@ -221,6 +236,7 @@ struct ThreadState {
     ended: bool,
     current_generation: u64,
     pos: Arc<AtomicI64>,
+    seek_pending: Arc<AtomicI64>,
     playing_flag: Arc<AtomicBool>,
     desired_generation: Arc<AtomicU64>,
     event_tx: Sender<AudioEvent>,
@@ -260,6 +276,7 @@ impl ThreadState {
         self.fade_in_total = 0.0;
         self.pending_switch = false;
         self.pos.store(0, Ordering::Relaxed);
+        self.seek_pending.store(-1, Ordering::Relaxed);
         self.set_playing(false);
         self.ended = true;
     }
@@ -390,6 +407,7 @@ impl ThreadState {
         self.player_rate = Some(rate);
         self.ended = false;
         self.pos.store(0, Ordering::Relaxed);
+        self.seek_pending.store(-1, Ordering::Relaxed);
         self.set_playing(true);
         self.emit(AudioEvent::Loaded { duration_ms });
     }
@@ -582,6 +600,13 @@ impl ThreadState {
                         self.pos.store(ms, Ordering::Relaxed);
                     }
                 }
+                // Only clear the pending target if no newer seek replaced it.
+                let _ = self.seek_pending.compare_exchange(
+                    ms,
+                    -1,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                );
             }
             Cmd::SetEq(gains) => {
                 if let Ok(mut g) = self.eq.lock() { *g = gains; }
