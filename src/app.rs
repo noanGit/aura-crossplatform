@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use crate::api::{fetch_lyrics_sync, load_play_history, save_play_history, SubsonicClient};
 use crate::audio::{AudioEngine, AudioEvent};
 use crate::config::{apply_secret, load_secrets, save_config, save_secrets};
+use crate::i18n;
 use crate::images::ImageCache;
 use crate::model::*;
 use crate::state::*;
@@ -634,7 +635,7 @@ fn fetch_radar_releases(
             }
         }
         if answered == 0 {
-            return Err("Deezer couldn't be reached".into());
+            return Err(i18n::t("Deezer couldn't be reached").to_string());
         }
     }
     releases.sort_by(|a, b| {
@@ -671,6 +672,7 @@ fn urlencode_query(s: &str) -> String {
 
 impl App {
     pub fn new(paths: Paths, cfg: Config) -> Self {
+        crate::i18n::init(&cfg.language);
         let (tx, rx) = mpsc::channel();
         let images = ImageCache::new(paths.clone());
         let mut audio = AudioEngine::new();
@@ -917,7 +919,7 @@ impl App {
         if let Some(client) = self.client.clone() {
             client.clear_api_cache();
         }
-        self.set_note("Refreshing server...".into());
+        self.set_note(i18n::t("Refreshing server...").into());
         self.load_home();
         self.start_prefetch();
     }
@@ -1349,6 +1351,7 @@ impl App {
         self.playing = true; self.track_loaded = false; self.position_ms = 0;
         self.duration_ms = song.duration as i64 * 1000;
         self.lyrics = LyricsState::default();
+        self.load_translation_cache_if_needed();
         self.cfg.last_queue = self.queue.clone();
         self.cfg.last_track = self.queue_pos;
         self.config_dirty = true;
@@ -1370,7 +1373,7 @@ impl App {
         } else if let Some(path) = local_opt {
             self.audio.play_url_with_fade(String::new(), vec![], Some(path), self.duration_ms, fade_in_ms, keep_old);
         } else if self.cfg.offline_mode {
-            self.set_note("Offline mode: song is not downloaded".into());
+            self.set_note(i18n::t("Offline mode: song is not downloaded").into());
             self.playing = false;
             self.audio.stop();
         } else if let Some(client) = &self.client {
@@ -1380,7 +1383,7 @@ impl App {
                     let headers: Vec<(String, String)> = client.server().headers.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
                     self.audio.play_url_with_fade(url, headers, None, self.duration_ms, fade_in_ms, keep_old);
                 }
-                Err(e) => { self.set_note(format!("Playback error: {}", e)); self.playing = false; }
+                Err(e) => { self.set_note(i18n::tf("Playback error: {}", &[&e])); self.playing = false; }
             }
         } else { self.playing = false; }
         self.apply_audio_volume();
@@ -1487,8 +1490,137 @@ impl App {
         if let Some(client) = self.client.clone() { let id = artist.id.clone(); let tx = self.tx.clone(); std::thread::spawn(move || { let res = if target { client.star(&id, "artist") } else { client.unstar(&id, "artist") }; let _ = tx.send(BackendMsg::FavoriteDone { kind: "artist".into(), id, starred: target, result: res }); }); }
     }
 
+    fn gemini_api_key(&self) -> Option<String> {
+        self.secrets
+            .get("_app")
+            .map(|sec| sec.gemini_api_key.trim().to_string())
+            .filter(|key| !key.is_empty())
+    }
+
+    fn load_translation_cache_if_needed(&mut self) {
+        let Some(song) = self.current_song.clone() else { return; };
+        let (target_code, _) = crate::translation::target_language();
+        let key = format!(
+            "{}|{}|{}|{}|{}|{}",
+            song.id, song.title, song.artist, song.album, song.duration, target_code
+        );
+        if self.lyrics.translation_cache_key == key {
+            return;
+        }
+        self.lyrics.translation_cache_key = key;
+        self.lyrics.translation_seq = self.lyrics.translation_seq.wrapping_add(1);
+        self.lyrics.translation_loading = false;
+        self.lyrics.translation_error.clear();
+        self.lyrics.translation = crate::translation::load_cached(
+            &self.paths.cache_dir,
+            &song.id,
+            &song.title,
+            &song.artist,
+            &song.album,
+            song.duration,
+            &target_code,
+        );
+    }
+
+    /// Re-evaluate cached translations after the interface language changed.
+    /// Invalidates any in-flight request for the previous target language.
+    pub fn on_language_changed(&mut self) {
+        self.lyrics.translation_cache_key.clear();
+        self.lyrics.translation_seq = self.lyrics.translation_seq.wrapping_add(1);
+        if self.current_song.is_some() {
+            self.load_translation_cache_if_needed();
+        } else {
+            self.lyrics.translation.clear();
+            self.lyrics.translation_loading = false;
+            self.lyrics.translation_error.clear();
+        }
+    }
+
+    pub fn toggle_translate_lyrics(&mut self) {
+        let has_translation = self.lyrics.translation.values().any(|v| !v.is_empty());
+        let on = self.cfg.translate_lyrics
+            && (has_translation || self.lyrics.translation_loading);
+        if on {
+            self.cfg.translate_lyrics = false;
+            self.persist_config();
+            return;
+        }
+        if self.gemini_api_key().is_none() {
+            if has_translation {
+                // Cached translations do not need a key: let the reader turn
+                // them on/off offline, only new lines need Gemini.
+                self.cfg.translate_lyrics = true;
+                self.persist_config();
+                return;
+            }
+            self.set_note(i18n::t("Gemini API key is required. Add it in Settings → Lyrics Translation.").into());
+            return;
+        }
+        if !self.cfg.translate_lyrics {
+            self.cfg.translate_lyrics = true;
+            self.persist_config();
+        }
+        self.request_translation();
+    }
+
+    pub fn request_translation(&mut self) {
+        self.load_translation_cache_if_needed();
+        if self.lyrics.translation_loading {
+            return;
+        }
+        if self.lyrics.doc.lines.is_empty() {
+            self.set_note(i18n::t("Lyrics are not loaded yet.").into());
+            return;
+        }
+        let Some(key) = self.gemini_api_key() else {
+            self.set_note(i18n::t("Gemini API key is required. Add it in Settings → Lyrics Translation.").into());
+            return;
+        };
+        let Some(song) = self.current_song.clone() else { return; };
+        let (target_code, target_name) = crate::translation::target_language();
+        let mut seen = std::collections::HashSet::new();
+        let mut missing = Vec::new();
+        for line in &self.lyrics.doc.lines {
+            let text = line.text.as_str();
+            if text.trim().is_empty() || !text.chars().any(|c| c.is_alphabetic()) {
+                continue;
+            }
+            if self.lyrics.translation.contains_key(text) {
+                continue;
+            }
+            if seen.insert(text.to_string()) {
+                missing.push(text.to_string());
+            }
+        }
+        if missing.is_empty() {
+            return;
+        }
+        self.lyrics.translation_seq = self.lyrics.translation_seq.wrapping_add(1);
+        let seq = self.lyrics.translation_seq;
+        let track_key = self.lyrics.track_key.clone();
+        self.lyrics.translation_loading = true;
+        self.lyrics.translation_error.clear();
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let result = crate::translation::translate_lines(
+                &key,
+                &song.title,
+                &song.artist,
+                &missing,
+                &target_code,
+                &target_name,
+            );
+            let _ = tx.send(BackendMsg::LyricsTranslationDone {
+                track_key,
+                seq,
+                result,
+            });
+        });
+    }
+
     pub fn ensure_lyrics(&mut self) {
         let Some(song) = self.current_song.clone() else { return; };
+        self.load_translation_cache_if_needed();
         let key = format!("{}|{}|{}|{}", song.title.trim().to_lowercase(), song.artist.trim().to_lowercase(), song.album.trim().to_lowercase(), song.duration);
         if self.lyrics.loading || (self.lyrics.track_key == key && !self.lyrics.doc.lines.is_empty()) { return; }
         self.lyrics_loading_seq += 1;
@@ -1537,7 +1669,7 @@ impl App {
         let pass = pass.into();
         let friendly = friendly.into();
         let url = url.trim().to_string();
-        if url.is_empty() || user.trim().is_empty() { self.set_note("Server URL and username are required.".into()); return; }
+        if url.is_empty() || user.trim().is_empty() { self.set_note(i18n::t("Server URL and username are required.").into()); return; }
         let url = if url.starts_with("http://") || url.starts_with("https://") { url } else { format!("http://{}", url) };
         let id = make_id();
         let srv = Server { id: id.clone(), url: url.clone(), local_url: String::new(), username: user.trim().to_string(), friendly_name: friendly.trim().to_string(), password: String::new(), api_key: String::new(), headers: HashMap::new() };
@@ -1550,9 +1682,9 @@ impl App {
     pub fn update_server(&mut self, id: &str, friendly: &str, url: &str, user: &str, pass: Option<&str>) -> Result<(), String> {
         let url = url.trim();
         let user = user.trim();
-        if url.is_empty() || user.is_empty() { return Err("Server URL and username are required.".into()); }
+        if url.is_empty() || user.is_empty() { return Err(i18n::t("Server URL and username are required.").into()); }
         let url = if url.starts_with("http://") || url.starts_with("https://") { url.to_string() } else { format!("http://{}", url) };
-        let Some(idx) = self.cfg.servers.iter().position(|s| s.id == id) else { return Err("Server not found.".into()); };
+        let Some(idx) = self.cfg.servers.iter().position(|s| s.id == id) else { return Err(i18n::t("Server not found.").into()); };
         self.cfg.servers[idx].friendly_name = friendly.trim().to_string();
         self.cfg.servers[idx].url = url;
         self.cfg.servers[idx].username = user.to_string();
@@ -1564,11 +1696,11 @@ impl App {
         if self.cfg.current_server == id {
             if let Some(srv) = self.current_server() { self.start_connect(srv); }
         }
-        self.set_note("Server updated.".into());
+        self.set_note(i18n::t("Server updated.").into());
         Ok(())
     }
     pub fn delete_server(&mut self, id: &str) -> Result<(), String> {
-        let Some(idx) = self.cfg.servers.iter().position(|s| s.id == id) else { return Err("Server not found.".into()); };
+        let Some(idx) = self.cfg.servers.iter().position(|s| s.id == id) else { return Err(i18n::t("Server not found.").into()); };
         let was_current = self.cfg.current_server == id;
         self.cfg.servers.remove(idx);
         self.secrets.remove(id);
@@ -1577,7 +1709,7 @@ impl App {
             self.logout_cleanup();
         }
         self.persist_config();
-        self.set_note("Server removed.".into());
+        self.set_note(i18n::t("Server removed.").into());
         Ok(())
     }
     fn logout_cleanup(&mut self) {
@@ -1598,12 +1730,12 @@ impl App {
     pub fn ping_lastfm(&mut self) {
         let username = self.cfg.lastfm_username.trim().to_string();
         let api_key = self.secrets.get("_app").map(|s| s.lastfm_api_key.trim().to_string()).unwrap_or_default();
-        if username.is_empty() { self.set_note("Username is required.".into()); return; }
-        if api_key.is_empty() { self.set_note("API key is required".into()); return; }
-        self.set_note("Connecting to Last.fm...".into());
+        if username.is_empty() { self.set_note(i18n::t("Username is required.").into()); return; }
+        if api_key.is_empty() { self.set_note(i18n::t("API key is required").into()); return; }
+        self.set_note(i18n::t("Connecting to Last.fm...").into());
         let tx = self.tx.clone();
         std::thread::spawn(move || {
-            let client = match reqwest::blocking::Client::builder().timeout(Duration::from_secs(12)).build() { Ok(c) => c, Err(e) => { let _ = tx.send(BackendMsg::Note(format!("Last.fm error: {}", e))); return; } };
+            let client = match reqwest::blocking::Client::builder().timeout(Duration::from_secs(12)).build() { Ok(c) => c, Err(e) => { let _ = tx.send(BackendMsg::Note(i18n::tf("Last.fm error: {}", &[&e.to_string()]))); return; } };
             let resp = client.get("https://ws.audioscrobbler.com/2.0/")
                 .query(&[("method", "user.getinfo"), ("user", username.as_str()), ("api_key", api_key.as_str()), ("format", "json")])
                 .send();
@@ -1614,33 +1746,33 @@ impl App {
                     let val: serde_json::Value = serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
                     if !status.is_success() || val.get("error").and_then(|v| v.as_i64()).unwrap_or(0) != 0 {
                         let msg = val.get("message").and_then(|v| v.as_str()).map(|s| s.to_string()).unwrap_or_else(|| format!("HTTP {}", status.as_u16()));
-                        let _ = tx.send(BackendMsg::Note(format!("Last.fm: {}", msg)));
+                        let _ = tx.send(BackendMsg::Note(i18n::tf("Last.fm: {}", &[&msg])));
                     } else {
                         let name = val.pointer("/user/name").and_then(|v| v.as_str()).unwrap_or(&username);
                         let plays = val.pointer("/user/playcount").and_then(|v| v.as_str().and_then(|s| s.parse::<i64>().ok()).or_else(|| v.as_i64())).unwrap_or(0);
-                        let _ = tx.send(BackendMsg::Note(format!("Last.fm connected: {} ({} scrobbles).", name, plays)));
+                        let _ = tx.send(BackendMsg::Note(i18n::tf("Last.fm connected: {} ({} scrobbles).", &[&name.to_string(), &plays.to_string()])));
                     }
                 }
-                Err(e) => { let _ = tx.send(BackendMsg::Note(format!("Last.fm error: {}", e))); }
+                Err(e) => { let _ = tx.send(BackendMsg::Note(i18n::tf("Last.fm error: {}", &[&e.to_string()]))); }
             }
         });
     }
     pub fn ping_gemini(&mut self) {
         let key = self.secrets.get("_app").map(|s| s.gemini_api_key.trim().to_string()).unwrap_or_default();
-        if key.is_empty() { self.set_note("API key is required".into()); return; }
-        self.set_note("Checking Gemini API key...".into());
+        if key.is_empty() { self.set_note(i18n::t("API key is required").into()); return; }
+        self.set_note(i18n::t("Checking Gemini API key...").into());
         let tx = self.tx.clone();
         std::thread::spawn(move || {
-            let client = match reqwest::blocking::Client::builder().timeout(Duration::from_secs(15)).build() { Ok(c) => c, Err(e) => { let _ = tx.send(BackendMsg::Note(format!("Gemini error: {}", e))); return; } };
+            let client = match reqwest::blocking::Client::builder().timeout(Duration::from_secs(15)).build() { Ok(c) => c, Err(e) => { let _ = tx.send(BackendMsg::Note(i18n::tf("Gemini error: {}", &[&e.to_string()]))); return; } };
             match client.get("https://generativelanguage.googleapis.com/v1beta/models").header("x-goog-api-key", key).send() {
-                Ok(r) if r.status().is_success() => { let _ = tx.send(BackendMsg::Note("Gemini API key verified.".into())); }
+                Ok(r) if r.status().is_success() => { let _ = tx.send(BackendMsg::Note(i18n::t("Gemini API key verified.").into())); }
                 Ok(r) => {
                     let status = r.status();
                     let text = r.text().unwrap_or_default();
                     let msg = serde_json::from_str::<serde_json::Value>(&text).ok().and_then(|v| v.pointer("/error/message").and_then(|m| m.as_str()).map(|s| s.to_string())).unwrap_or_else(|| text.chars().take(160).collect());
-                    let _ = tx.send(BackendMsg::Note(if msg.trim().is_empty() { format!("Gemini HTTP {}", status.as_u16()) } else { format!("Gemini HTTP {}: {}", status.as_u16(), msg.trim()) }));
+                    let _ = tx.send(BackendMsg::Note(if msg.trim().is_empty() { i18n::tf("Gemini HTTP {}", &[&status.as_u16().to_string()]) } else { i18n::tf("Gemini HTTP {}: {}", &[&status.as_u16().to_string(), msg.trim()]) }));
                 }
-                Err(e) => { let _ = tx.send(BackendMsg::Note(format!("Gemini error: {}", e))); }
+                Err(e) => { let _ = tx.send(BackendMsg::Note(i18n::tf("Gemini error: {}", &[&e.to_string()]))); }
             }
         });
     }
@@ -1667,13 +1799,13 @@ impl App {
         }
         if address.is_empty() {
             self.lyrics_server_testing = false; self.lyrics_server_check_ok = false;
-            self.lyrics_server_check_error = "server address is required".into();
+            self.lyrics_server_check_error = i18n::t("server address is required").into();
             self.set_note(self.lyrics_server_check_error.clone());
             return;
         }
         if user.is_empty() || password.trim().is_empty() {
             self.lyrics_server_testing = false; self.lyrics_server_check_ok = false;
-            self.lyrics_server_check_error = "not signed in".into();
+            self.lyrics_server_check_error = i18n::t("not signed in").into();
             self.set_note(self.lyrics_server_check_error.clone());
             return;
         }
@@ -1692,7 +1824,7 @@ impl App {
                 let body = resp.text().unwrap_or_default();
                 if status.is_success() && !body.trim().is_empty() { Ok(()) }
                 else if !status.is_success() { Err(format!("HTTP {}", status.as_u16())) }
-                else { Err("empty response".into()) }
+                else { Err(i18n::t("empty response").to_string()) }
             })();
             let _ = tx.send(BackendMsg::LyricsServerTested { result });
         });
@@ -1714,7 +1846,7 @@ impl App {
             }
         }
         self.images.clear_cover_memory();
-        self.set_note("Cache cleared.".into());
+        self.set_note(i18n::t("Cache cleared.").into());
     }
     pub fn cache_size_bytes(&self) -> i64 {
         fn walk(p: &std::path::Path) -> i64 {
@@ -2024,14 +2156,14 @@ impl App {
         let pid = playlist_id.to_string(); let sid = song_id.to_string(); let tx = self.tx.clone();
         std::thread::spawn(move || {
             let res = client.update_playlist(&pid, None, None, None, &[sid], &[]);
-            let _ = tx.send(BackendMsg::PlaylistMutation { note: if res.is_ok() { "Added to playlist.".into() } else { format!("Playlist error: {}", res.unwrap_err()) }, refresh: true });
+            let _ = tx.send(BackendMsg::PlaylistMutation { note: if res.is_ok() { i18n::t("Added to playlist.").into() } else { i18n::tf("Playlist error: {}", &[&res.unwrap_err().to_string()]) }, refresh: true });
         });
     }
     pub fn create_playlist(&mut self, name: impl Into<String>, comment: impl Into<String>, public: bool, song_id: Option<String>) {
         let Some(client) = self.client.clone() else { return; };
         let comment = comment.into();
         let name = name.into().trim().to_string();
-        if name.is_empty() { self.set_note("Playlist name is required.".into()); return; }
+        if name.is_empty() { self.set_note(i18n::t("Playlist name is required.").into()); return; }
         let song = song_id.into_iter().collect::<Vec<_>>(); let tx = self.tx.clone();
         std::thread::spawn(move || {
             let res = client.create_playlist(&name, &song, None);
@@ -2042,9 +2174,9 @@ impl App {
                             let _ = client.update_playlist(&pl.id, None, Some(&comment), Some(public), &[], &[]);
                         }
                     }
-                    let _ = tx.send(BackendMsg::PlaylistMutation { note: "Playlist created.".into(), refresh: true });
+                    let _ = tx.send(BackendMsg::PlaylistMutation { note: i18n::t("Playlist created.").into(), refresh: true });
                 }
-                Err(e) => { let _ = tx.send(BackendMsg::PlaylistMutation { note: format!("Playlist error: {}", e), refresh: true }); }
+                Err(e) => { let _ = tx.send(BackendMsg::PlaylistMutation { note: i18n::tf("Playlist error: {}", &[&e.to_string()]), refresh: true }); }
             }
         });
     }
@@ -2054,7 +2186,7 @@ impl App {
         let id = id.to_string(); let tx = self.tx.clone();
         std::thread::spawn(move || {
             let res = client.update_playlist(&id, Some(&name), Some(&comment), Some(public), &[], &[]);
-            let _ = tx.send(BackendMsg::PlaylistMutation { note: if res.is_ok() { "Playlist updated.".into() } else { format!("Playlist error: {}", res.unwrap_err()) }, refresh: true });
+            let _ = tx.send(BackendMsg::PlaylistMutation { note: if res.is_ok() { i18n::t("Playlist updated.").into() } else { i18n::tf("Playlist error: {}", &[&res.unwrap_err().to_string()]) }, refresh: true });
         });
     }
     pub fn delete_playlist(&mut self, id: &str) {
@@ -2062,7 +2194,7 @@ impl App {
         let id = id.to_string(); let tx = self.tx.clone();
         std::thread::spawn(move || {
             let res = client.delete_playlist(&id);
-            let _ = tx.send(BackendMsg::PlaylistMutation { note: if res.is_ok() { "Playlist deleted.".into() } else { format!("Playlist error: {}", res.unwrap_err()) }, refresh: true });
+            let _ = tx.send(BackendMsg::PlaylistMutation { note: if res.is_ok() { i18n::t("Playlist deleted.").into() } else { i18n::tf("Playlist error: {}", &[&res.unwrap_err().to_string()]) }, refresh: true });
         });
     }
 
@@ -2112,7 +2244,7 @@ impl App {
             let rec = PlayRecord {
                 song_id: song.id.clone(),
                 title: song.title.clone(),
-                artist: if song.artist.trim().is_empty() { "Unknown Artist".into() } else { song.artist.clone() },
+                artist: if song.artist.trim().is_empty() { i18n::t("Unknown Artist").into() } else { song.artist.clone() },
                 artist_id: song.artist_id.clone(),
                 album: song.album.clone(),
                 album_id: song.album_id.clone(),
@@ -2256,7 +2388,7 @@ impl App {
             total_plays += 1;
             let secs = if rec.played_seconds > 0 { rec.played_seconds } else if rec.duration > 0 { rec.duration } else { 0 };
             total_secs += secs as i64;
-            let artist_name = if rec.artist.trim().is_empty() { "Unknown Artist".to_string() } else { rec.artist.trim().to_string() };
+            let artist_name = if rec.artist.trim().is_empty() { i18n::t("Unknown Artist").to_string() } else { rec.artist.trim().to_string() };
             let song_id = rec.song_id.trim().to_string();
             let song_key = if !song_id.is_empty() { format!("id:{}", song_id) } else { format!("name:{}|{}", rec.title.trim(), artist_name) };
             let song_id_disp = if !song_id.is_empty() { song_id } else { format!("{}|{}", rec.title.trim(), artist_name) };
@@ -2490,7 +2622,7 @@ impl App {
     }
 
     pub fn refresh_radar(&mut self) {
-        if !self.cfg.radar_enabled { self.set_note("Radar is disabled.".into()); return; }
+        if !self.cfg.radar_enabled { self.set_note(i18n::t("Radar is disabled.").into()); return; }
         if self.radar_loading { return; }
         self.radar_auto_requested = true;
         self.radar_loading = true;
@@ -2582,7 +2714,7 @@ impl App {
                             Err(e) => { self.connected = false; self.connecting = false; self.connect_error = e.clone(); self.set_note(e); }
                         }
                     } else {
-                        self.set_note(match result { Ok(()) => "Server ping OK.".into(), Err(e) => format!("Server ping failed: {}", e) });
+                        self.set_note(match result { Ok(()) => i18n::t("Server ping OK.").into(), Err(e) => i18n::tf("Server ping failed: {}", &[&e]) });
                     }
                 }
                 BackendMsg::HomeLoaded { seq, newest, recent, frequent, random, error } => {
@@ -2658,10 +2790,40 @@ impl App {
                         }
                     }
                 }
+                BackendMsg::LyricsTranslationDone { track_key, seq, result } => {
+                    if self.lyrics.track_key == track_key && self.lyrics.translation_seq == seq {
+                        self.lyrics.translation_loading = false;
+                        match result {
+                            Ok(lines) => {
+                                for (original, translation) in lines {
+                                    self.lyrics.translation.insert(original, translation);
+                                }
+                                self.lyrics.translation_error.clear();
+                                if let Some(song) = self.current_song.clone() {
+                                    let (target_code, _) = crate::translation::target_language();
+                                    crate::translation::store_cached(
+                                        &self.paths.cache_dir,
+                                        &song.id,
+                                        &song.title,
+                                        &song.artist,
+                                        &song.album,
+                                        song.duration,
+                                        &target_code,
+                                        &self.lyrics.translation,
+                                    );
+                                }
+                            }
+                            Err(e) => {
+                                self.lyrics.translation_error = e.clone();
+                                self.set_note(i18n::tf("Translation error: {}", &[&e]));
+                            }
+                        }
+                    }
+                }
                 BackendMsg::PlaylistMutation { note, refresh } => { self.set_note(note); if refresh { self.load_playlists(); } }
                 BackendMsg::FavoriteDone { kind, id, starred, result } => {
                     if let Err(e) = result {
-                        self.set_note(format!("Could not update favorite: {}", e));
+                        self.set_note(i18n::tf("Could not update favorite: {}", &[&e]));
                         match kind.as_str() { "song" => { self.fav_overrides.insert(id, !starred); }, "album" => { self.album_fav_overrides.insert(id, !starred); }, _ => { self.artist_fav_overrides.insert(id, !starred); } }
                     }
                 }
@@ -2743,12 +2905,12 @@ impl App {
                                 self.update_release = None;
                             }
                             self.ui.about_update_status =
-                                "Latest version is already installed.".into();
+                                i18n::t("Latest version is already installed.").into();
                             self.ui.about_update_status_error = false;
                         }
                         Err(e) => {
                             self.ui.about_update_status =
-                                format!("Update check failed: {}", e);
+                                i18n::tf("Update check failed: {}", &[&e]);
                             self.ui.about_update_status_error = true;
                         }
                     }
@@ -2792,7 +2954,7 @@ impl App {
                 BackendMsg::LyricsServerTested { result } => {
                     self.lyrics_server_testing = false;
                     match result {
-                        Ok(()) => { self.lyrics_server_check_ok = true; self.lyrics_server_check_error.clear(); self.set_note("Lyrics server connected.".into()); }
+                        Ok(()) => { self.lyrics_server_check_ok = true; self.lyrics_server_check_error.clear(); self.set_note(i18n::t("Lyrics server connected.").into()); }
                         Err(e) => { self.lyrics_server_check_ok = false; self.lyrics_server_check_error = e.clone(); self.set_note(e); }
                     }
                 }
@@ -2809,7 +2971,7 @@ impl App {
                             let rels = self.radar_releases.clone();
                             let inlib = self.radar_in_library.clone();
                             self.radar_save_store(&rels, &inlib, &fetched);
-                            self.set_note(format!("Radar: {} releases.", self.radar_releases.len()));
+                            self.set_note(i18n::tf("Radar: {} releases.", &[&self.radar_releases.len().to_string()]));
                         }
                         Err(e) => { self.radar_error = e; }
                     }
@@ -2825,7 +2987,7 @@ impl App {
                 self.track_loaded = true;
                 if duration_ms > 0 { self.duration_ms = duration_ms; } else if let Some(s) = &self.current_song { self.duration_ms = s.duration as i64 * 1000; }
             }
-            AudioEvent::Failed(e) => { self.set_note(format!("Playback error: {}", e)); self.playing = false; }
+            AudioEvent::Failed(e) => { self.set_note(i18n::tf("Playback error: {}", &[&e])); self.playing = false; }
             AudioEvent::TrackEnded => {
                 let qualified = self.listen_recorded_index.is_some();
                 self.finalize_listen_session(true);
@@ -2891,8 +3053,8 @@ impl App {
                         let _ = tx.send(BackendMsg::DiscordArtResolved { key, url });
                     });
                 }
-                let title = if song.title.trim().is_empty() { "Unknown title".to_string() } else { song.title.clone() };
-                let artist = if song.artist.trim().is_empty() { "Unknown artist".to_string() } else { song.artist.clone() };
+                let title = if song.title.trim().is_empty() { i18n::t("Unknown title").to_string() } else { song.title.clone() };
+                let artist = if song.artist.trim().is_empty() { i18n::t("Unknown artist").to_string() } else { song.artist.clone() };
                 let album = if song.album.trim().is_empty() { title.clone() } else { song.album.clone() };
                 let art = if self.discord_art_url.trim().is_empty() { "icon".to_string() } else { self.discord_art_url.clone() };
                 let dur = if self.duration_ms > 0 { self.duration_ms } else { song.duration as i64 * 1000 };
@@ -2902,7 +3064,7 @@ impl App {
                     let start = ((now_ms - pos) / 1000) * 1000;
                     (start, start + dur)
                 } else { (0, 0) };
-                let (small_image, small_text) = if self.playing { ("playing", "Playing") } else { ("paused", "Paused") };
+                let (small_image, small_text) = if self.playing { ("playing", i18n::t("Playing")) } else { ("paused", i18n::t("Paused")) };
                 Some(crate::discord::DiscordActivity {
                     details: title,
                     state: artist,
@@ -3225,7 +3387,7 @@ impl App {
             widgets::in_rect(ui, page_rect, |ui| {
                 handled = pages_library::draw_library_page(self, ui, page_rect) || pages_special::draw_special_page(self, ui, page_rect);
                 if !handled {
-                    widgets::paint_text(ui, page_rect, "This page is not available.", widgets::font(16.0), theme.text_dim, egui::Align2::LEFT_TOP, false);
+                    widgets::paint_text(ui, page_rect, i18n::t("This page is not available."), widgets::font(16.0), theme.text_dim, egui::Align2::LEFT_TOP, false);
                 }
             });
             if pane_visible {
@@ -3304,8 +3466,8 @@ impl App {
         let pad = 40.0;
         let title_y = rect.min.y + rect.height() * 0.30;
         widgets::paint_text(ui, Rect::from_min_size(Pos2::new(rect.min.x + pad, title_y), Vec2::new(panel_w - pad * 2.0, 96.0)), crate::model::APP_BRAND, widgets::heading_font(88.0), Color32::from_rgb(0xF2,0xF2,0xF4), egui::Align2::LEFT_TOP, false);
-        widgets::paint_text_wrapped(ui, Rect::from_min_size(Pos2::new(rect.min.x + pad, title_y + 104.0), Vec2::new(panel_w - pad * 2.0, 90.0)), "Your library. Your server.\nNothing in between.", widgets::font(18.0), Color32::from_rgb(0xA9,0xA9,0xB2), egui::Align2::LEFT_TOP);
-        widgets::paint_text_wrapped(ui, Rect::from_min_size(Pos2::new(rect.min.x + pad, rect.max.y - 120.0), Vec2::new(panel_w - pad * 2.0, 70.0)), "Aurora plays a Navidrome or Subsonic library you already host.", widgets::font(13.0), Color32::from_rgb(0x7C,0x7C,0x84), egui::Align2::LEFT_TOP);
+        widgets::paint_text_wrapped(ui, Rect::from_min_size(Pos2::new(rect.min.x + pad, title_y + 104.0), Vec2::new(panel_w - pad * 2.0, 90.0)), i18n::t("Your library. Your server.\nNothing in between."), widgets::font(18.0), Color32::from_rgb(0xA9,0xA9,0xB2), egui::Align2::LEFT_TOP);
+        widgets::paint_text_wrapped(ui, Rect::from_min_size(Pos2::new(rect.min.x + pad, rect.max.y - 120.0), Vec2::new(panel_w - pad * 2.0, 70.0)), i18n::t("Aurora plays a Navidrome or Subsonic library you already host."), widgets::font(13.0), Color32::from_rgb(0x7C,0x7C,0x84), egui::Align2::LEFT_TOP);
         let form_x = rect.min.x + panel_w + 58.0;
         let form_w = (rect.max.x - form_x - 58.0).min(900.0).max(300.0);
         let id = |s: &str| egui::Id::new(s);
@@ -3320,8 +3482,8 @@ impl App {
         }
         let title_h = 80.0;
         let y0 = rect.min.y + (rect.height() - 360.0) * 0.5;
-        widgets::paint_text(ui, Rect::from_min_size(Pos2::new(form_x, y0), Vec2::new(form_w, 64.0)), "Connect to your server", widgets::heading_font(47.0), theme.text, egui::Align2::LEFT_TOP, true);
-        let fields = [("welcome_url", "Server URL", "https://music.example.com"), ("welcome_user", "Username", ""), ("welcome_pass", "Password", "")];
+        widgets::paint_text(ui, Rect::from_min_size(Pos2::new(form_x, y0), Vec2::new(form_w, 64.0)), i18n::t("Connect to your server"), widgets::heading_font(47.0), theme.text, egui::Align2::LEFT_TOP, true);
+        let fields = [("welcome_url", i18n::t("Server URL"), "https://music.example.com"), ("welcome_user", i18n::t("Username"), ""), ("welcome_pass", i18n::t("Password"), "")];
         let mut fy = y0 + title_h;
         for (key, label, hint) in fields {
             widgets::paint_text(ui, Rect::from_min_size(Pos2::new(form_x, fy), Vec2::new(200.0, 20.0)), label, widgets::font(13.0), theme.text_dim, egui::Align2::LEFT_TOP, false);
@@ -3337,14 +3499,14 @@ impl App {
             fy += 82.0;
         }
         if self.connecting {
-            widgets::paint_text(ui, Rect::from_min_size(Pos2::new(form_x, fy), Vec2::new(form_w, 24.0)), "Connecting...", widgets::font(14.0), theme.text_dim, egui::Align2::LEFT_TOP, false);
+            widgets::paint_text(ui, Rect::from_min_size(Pos2::new(form_x, fy), Vec2::new(form_w, 24.0)), i18n::t("Connecting..."), widgets::font(14.0), theme.text_dim, egui::Align2::LEFT_TOP, false);
             ui.ctx().request_repaint_after(Duration::from_millis(100));
         } else if !self.note.is_empty() || !self.connect_error.is_empty() {
             let err = if !self.connect_error.is_empty() { self.connect_error.clone() } else { self.note.clone() };
-            widgets::paint_text(ui, Rect::from_min_size(Pos2::new(form_x, fy), Vec2::new(form_w, 24.0)), &err, widgets::font(13.0), Color32::from_rgb(0xFF,0x9F,0x0A), egui::Align2::LEFT_TOP, true);
+            widgets::paint_text(ui, Rect::from_min_size(Pos2::new(form_x, fy), Vec2::new(form_w, 24.0)), i18n::t(&err), widgets::font(13.0), Color32::from_rgb(0xFF,0x9F,0x0A), egui::Align2::LEFT_TOP, true);
         }
         let btn = Rect::from_min_size(Pos2::new(form_x, fy + 30.0), Vec2::new(140.0, 40.0));
-        if widgets::accent_pill_button(ui, btn, "Connect", None, &mut self.images, theme).clicked() {
+        if widgets::accent_pill_button(ui, btn, i18n::t("Connect"), None, &mut self.images, theme).clicked() {
             let (url, user, pass, friendly) = ui.data_mut(|d| (
                 d.get_temp::<String>(id("welcome_url")).unwrap_or_default(),
                 d.get_temp::<String>(id("welcome_user")).unwrap_or_default(),

@@ -9,6 +9,7 @@ use crate::api::SubsonicClient;
 use crate::audio::{AudioEngine, AudioEvent};
 use crate::images::ImageCache;
 use crate::model::*;
+use crate::i18n;
 
 #[derive(Clone, Debug)]
 pub struct DownloadJob {
@@ -320,6 +321,11 @@ pub enum BackendMsg {
     PlayAlbumLoaded { id: String, result: Result<AlbumWithSongs, String>, shuffle: bool },
     PlayArtistLoaded { name: String, result: Result<Vec<Song>, String> },
     LyricsDone { track_key: String, result: Result<LyricsDocument, String> },
+    LyricsTranslationDone {
+        track_key: String,
+        seq: u64,
+        result: Result<HashMap<String, String>, String>,
+    },
     PlaylistMutation { note: String, refresh: bool },
     FavoriteDone { kind: String, id: String, starred: bool, result: Result<(), String> },
     PingDone { server_id: String, result: Result<(), String> },
@@ -476,7 +482,7 @@ impl App {
     pub fn cover_size(&self) -> CoverSize { CoverSize::from_cfg(&self.cfg.cover_size) }
     pub fn is_connected(&self) -> bool { self.connected }
     pub fn server_display_name(&self) -> String {
-        self.current_server().map(|s| s.display_name()).unwrap_or_else(|| "No server".into())
+        self.current_server().map(|s| s.display_name()).unwrap_or_else(|| i18n::t("No server").to_string())
     }
     pub fn is_song_starred(&self, song: &Song) -> bool {
         if let Some(v) = self.fav_overrides.get(&song.id) { return *v; }
@@ -526,9 +532,9 @@ impl App {
         let key = if hour < 5 || hour >= 22 { "Good night" } else if hour < 12 { "Good morning" } else if hour < 17 { "Good afternoon" } else { "Good evening" };
         match self.cfg.home_title_style.to_lowercase().as_str() {
             "none" => String::new(),
-            "custom" => if !self.cfg.home_custom_title.trim().is_empty() { self.cfg.home_custom_title.clone() } else { key.to_string() },
-            "home" => "Home".into(),
-            _ => key.to_string(),
+            "custom" => if !self.cfg.home_custom_title.trim().is_empty() { self.cfg.home_custom_title.clone() } else { i18n::t(key).to_string() },
+            "home" => i18n::t("Home").to_string(),
+            _ => i18n::t(key).to_string(),
         }
     }
     pub fn stats_line(&self) -> String {
@@ -537,9 +543,9 @@ impl App {
             if let Some(s) = self.current_server() { let n = s.display_name(); if !n.is_empty() { parts.push(n); } }
         }
         if self.cfg.show_stats_on_home {
-            if !self.library_songs.is_empty() { parts.push(format!("{} songs", self.library_songs.len())); }
-            if !self.library_albums.is_empty() { parts.push(format!("{} albums", self.library_albums.len())); }
-            if !self.playlists.is_empty() { parts.push(format!("{} playlists", self.playlists.len())); }
+            if !self.library_songs.is_empty() { parts.push(i18n::nsongs(self.library_songs.len())); }
+            if !self.library_albums.is_empty() { parts.push(i18n::nalbums(self.library_albums.len())); }
+            if !self.playlists.is_empty() { parts.push(i18n::nplaylists(self.playlists.len())); }
         }
         parts.join("  ·  ")
     }

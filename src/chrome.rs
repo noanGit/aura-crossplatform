@@ -9,6 +9,7 @@ use eframe::egui::{
     Response, RichText, ScrollArea, Sense, Shape, Stroke, Ui, Vec2,
 };
 
+use crate::i18n;
 use crate::images::{IconColor, ImageCache};
 use crate::model::*;
 use crate::state::{App, MenuTarget};
@@ -313,19 +314,19 @@ fn suggestion_kind(app: &App, text: &str) -> &'static str {
         .iter()
         .any(|a| a.name.trim().to_lowercase() == key)
     {
-        "Artist"
+        i18n::t("Artist")
     } else if app
         .library_albums
         .iter()
         .any(|a| a.name.trim().to_lowercase() == key)
     {
-        "Album"
+        i18n::t("Album")
     } else if app
         .library_songs
         .iter()
         .any(|s| s.title.trim().to_lowercase() == key)
     {
-        "Song"
+        i18n::t("Song")
     } else {
         ""
     }
@@ -424,6 +425,22 @@ fn note_looks_like_error(note: &str) -> bool {
         "timed out",
         "timeout",
         "not connected",
+        "ошибка",
+        "не удалось",
+        "нужен",
+        "нужно",
+        "нужны",
+        "требуется",
+        "отклон",
+        "недоступ",
+        "не отвечает",
+        "не найден",
+        "офлайн-режим",
+        "нет подключения",
+        "не выполнен",
+        "вход не выполнен",
+        "квота",
+        "перегруж",
     ];
     if MARKERS.iter().any(|m| s.contains(m)) {
         return true;
@@ -671,7 +688,7 @@ fn draw_sidebar_inner(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
         .font(widgets::font(15.0))
         .text_color(theme.text)
         .hint_text(
-            RichText::new("Search")
+            RichText::new(i18n::t("Search"))
                 .font(widgets::font(15.0))
                 .color(theme.text_dim),
         )
@@ -799,7 +816,7 @@ fn draw_sidebar_inner(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
                                 Pos2::new(nav_area.left() + 20.0, origin.y + y + 9.0),
                                 Vec2::new((nav_area.width() - 28.0).max(10.0), 18.0),
                             ),
-                            label,
+                            i18n::t(label),
                             widgets::font(15.0),
                             theme.muted,
                             Align2::LEFT_TOP,
@@ -868,7 +885,7 @@ fn draw_sidebar_inner(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
                             Pos2::new(row_rect.left() + 42.0, row_rect.top()),
                             Pos2::new(row_rect.right() - 8.0, row_rect.bottom()),
                         ),
-                        label,
+                        i18n::t(label),
                         widgets::font(16.0),
                         16.0,
                         text_color,
@@ -904,7 +921,7 @@ fn draw_sidebar_inner(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
     );
     let normal_name = {
         let n = app.server_display_name();
-        if n.trim().is_empty() { "No server".to_string() } else { n }
+        if n.trim().is_empty() { i18n::t("No server").to_string() } else { n }
     };
     let server_line = app
         .current_server()
@@ -945,7 +962,7 @@ fn draw_sidebar_inner(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
 
     let (note, remaining) = if download_visible {
         (
-            format!("Downloading {} songs...", active_downloads),
+            i18n::tf("Downloading {} songs...", &[&active_downloads.to_string()]),
             Some(download_remaining),
         )
     } else if note_visible {
@@ -958,7 +975,7 @@ fn draw_sidebar_inner(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
             .request_repaint_after(Duration::from_secs_f64(rem.clamp(0.01, NOTIFICATION_TTL)));
     }
     let is_status =
-        !note.is_empty() && note != normal_name && note != server_line && note != "Not connected";
+        !note.is_empty() && note != normal_name && note != server_line && note != i18n::t("Not connected");
     let is_error = is_status && note_looks_like_error(&note);
     let footer_label = if is_status { note } else { normal_name };
 
@@ -992,7 +1009,7 @@ fn draw_sidebar_inner(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
             Pos2::new(pill_rect.left() + 26.0, pill_rect.top()),
             Pos2::new(pill_rect.right() - 24.0, pill_rect.bottom()),
         ),
-        &footer_label,
+        i18n::t(&footer_label),
         widgets::font(14.0),
         14.0,
         if is_status { theme.text_dim } else { theme.text },
@@ -1062,7 +1079,7 @@ fn draw_sidebar_inner(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
                 theme::fill_rrect(ui.painter(), row_rect, 7.0, theme::hover_alpha(&theme, (0x0C as f32 * ht).round() as u8));
             }
             let kind = suggestion_kind(app, sug);
-            let kind_w = 52.0_f32;
+            let kind_w = (widgets::text_size(ui, kind, widgets::font(11.0)).x + 6.0).max(52.0);
             paint_text_row(
                 ui,
                 Rect::from_min_max(
@@ -1161,7 +1178,7 @@ pub fn draw_topbar(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
             app.ui.sidebar_open = !app.ui.sidebar_open;
         }
 
-        let title = app.route.title();
+        let title = i18n::t(app.route.title());
         let title_rect = Rect::from_min_max(
             Pos2::new(rect.left() + 50.0, rect.top()),
             Pos2::new((rect.right() - 220.0).max(rect.left() + 60.0), rect.bottom()),
@@ -1185,7 +1202,7 @@ pub fn draw_topbar(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
             paint_text_row(
                 ui,
                 note_rect,
-                &app.note,
+                i18n::t(&app.note),
                 widgets::font(12.0),
                 12.0,
                 theme.muted,
@@ -1221,7 +1238,7 @@ fn artist_line(
         paint_text_row(
             ui,
             rect,
-            "Unknown artist",
+            i18n::t("Unknown artist"),
             font,
             size,
             base,
@@ -1394,7 +1411,7 @@ pub fn draw_player_bar(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
         let (title, artist, artist_display, cover_title, cover_key, cover_id) = match &song {
             Some(s) => {
                 let t = if s.title.is_empty() {
-                    "Unknown title".to_string()
+                    i18n::t("Unknown title").to_string()
                 } else {
                     s.title.clone()
                 };
@@ -1409,10 +1426,10 @@ pub fn draw_player_bar(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
                 } else if !s.artist.is_empty() {
                     s.artist.clone()
                 } else {
-                    "Unknown artist".to_string()
+                    i18n::t("Unknown artist").to_string()
                 };
                 let artist = if display.is_empty() {
-                    "Unknown artist".to_string()
+                    i18n::t("Unknown artist").to_string()
                 } else {
                     display.clone()
                 };
@@ -1429,8 +1446,8 @@ pub fn draw_player_bar(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
                 (t, artist, display, ct, ck, s.cover_id())
             }
             None => (
-                "Nothing playing".to_string(),
-                "Pick a track to start listening".to_string(),
+                i18n::t("Nothing playing").to_string(),
+                i18n::t("Pick a track to start listening").to_string(),
                 String::new(),
                 APP_NAME.to_string(),
                 APP_NAME.to_string(),
@@ -1978,9 +1995,9 @@ pub fn draw_right_pane(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
 
         let top_pad = 58.0_f32;
         let title = if app.ui.lyrics_open {
-            "Lyrics"
+            i18n::t("Lyrics")
         } else {
-            "Up Next"
+            i18n::t("Up Next")
         };
         paint_text(
             ui,
@@ -2121,7 +2138,7 @@ pub fn draw_queue_view(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
             paint_text_centered_wrapped(
                 ui,
                 msg_rect,
-                "The queue is empty. Play an album or a song to fill it.",
+                i18n::t("The queue is empty. Play an album or a song to fill it."),
                 widgets::font(15.0),
                 theme.text_dim,
             );
@@ -2200,7 +2217,7 @@ pub fn draw_queue_view(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
                         Vec2::splat(thumb),
                     );
                     let title = if song.title.is_empty() {
-                        "Unknown title".to_string()
+                        i18n::t("Unknown title").to_string()
                     } else {
                         song.title.clone()
                     };
@@ -2298,6 +2315,7 @@ struct LyricsScrollState {
     scroll_target: f32,
     scroll_from: f32,
     scroll_start: f64,
+    translation_seen: usize,
 }
 
 fn lyric_opacity_at(target: usize, idx: usize) -> f32 {
@@ -2358,6 +2376,16 @@ pub fn draw_lyrics_view(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect, key:
         let doc = app.lyrics.doc.clone();
         let loading = app.lyrics.loading;
         let track_key = app.lyrics.track_key.clone();
+        let show_translations = app.cfg.translate_lyrics;
+        let translations: std::collections::HashMap<String, String> =
+            if app.lyrics.translation.is_empty() {
+                Default::default()
+            } else {
+                app.lyrics.translation.clone()
+            };
+        let translation_loading = app.lyrics.translation_loading;
+        let translation_active = app.cfg.translate_lyrics
+            && (translations.values().any(|v| !v.is_empty()) || translation_loading);
 
         if doc.lines.is_empty() {
             // Go's lyricsView shows snapshot Lyrics.Message (the controller
@@ -2365,14 +2393,14 @@ pub fn draw_lyrics_view(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect, key:
             // message) centred in a 4-line block, with no retry button here.
             let message = if loading {
                 if app.lyrics.message.trim().is_empty() {
-                    "Loading lyrics...".to_string()
+                    i18n::t("Loading lyrics...").to_string()
                 } else {
-                    app.lyrics.message.clone()
+                    i18n::t(&app.lyrics.message).to_string()
                 }
             } else if app.lyrics.message.trim().is_empty() {
-                "Play a track to load lyrics.".to_string()
+                i18n::t("Play a track to load lyrics.").to_string()
             } else {
-                app.lyrics.message.clone()
+                i18n::t(&app.lyrics.message).to_string()
             };
             let msg_h = (15.0_f32 * 4.0).min((rect.height() - 8.0).max(20.0));
             let y = ((rect.height() - msg_h) / 2.0).max(0.0);
@@ -2413,7 +2441,11 @@ pub fn draw_lyrics_view(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect, key:
         // face as the fullscreen lyrics instead of faux-bolding the regular
         // face by painting it twice.
         let base_font = widgets::bold_font(active_size);
+        let trans_size = (active_size * 0.62).clamp(12.0, 17.0);
+        let trans_font = widgets::font(trans_size);
+        let trans_gap = 4.0_f32;
         let mut heights: Vec<f32> = Vec::with_capacity(n);
+        let mut row_heights: Vec<f32> = Vec::with_capacity(n);
         let mut row_groups: Vec<Vec<(String, f32)>> = Vec::with_capacity(n);
         let mut offsets: Vec<f32> = Vec::with_capacity(n + 1);
         offsets.push(0.0);
@@ -2430,7 +2462,23 @@ pub fn draw_lyrics_view(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect, key:
                 heights.push(galley.size().y.max(active_size));
                 row_groups.push(lyric_row_groups(&galley, &txt));
             }
-            running += heights[i] + spacing;
+            let translation = if show_translations {
+                translations.get(&txt).filter(|v| !v.is_empty())
+            } else {
+                None
+            };
+            let trans_h = translation
+                .map(|tr| {
+                    ui.fonts(|f| {
+                        f.layout(tr.clone(), trans_font.clone(), Color32::WHITE, inner_w)
+                            .size()
+                            .y
+                    }) + trans_gap
+                })
+                .unwrap_or(0.0);
+            let row_h = heights[i] + trans_h;
+            row_heights.push(row_h);
+            running += row_h + spacing;
             offsets.push(running);
         }
         let content_h = top_spacer + offsets[n] + bottom_spacer;
@@ -2452,6 +2500,20 @@ pub fn draw_lyrics_view(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect, key:
         let mut st = ui
             .data(|d| d.get_temp::<LyricsScrollState>(sid))
             .unwrap_or_default();
+        let visible_translation_count = if show_translations {
+            translations.values().filter(|v| !v.is_empty()).count()
+        } else {
+            0
+        };
+        if st.translation_seen != visible_translation_count {
+            st.translation_seen = visible_translation_count;
+            if let Some(a) = active {
+                if st.browsing_until <= ui.input(|i| i.time) {
+                    let center = top_spacer + offsets[a] + row_heights[a] / 2.0;
+                    st.pending = Some((center - h / 2.0).max(0.0));
+                }
+            }
+        }
         let now = ui.input(|i| i.time);
         let pointer_pos = ui.input(|i| i.pointer.hover_pos());
         let over = pointer_pos.map(|p| rect.contains(p)).unwrap_or(false);
@@ -2477,7 +2539,7 @@ pub fn draw_lyrics_view(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect, key:
                     st.anim_start = now;
                     st.last_active = Some(a);
                     if !browsing {
-                        let center = top_spacer + offsets[a] + heights[a] / 2.0;
+                        let center = top_spacer + offsets[a] + row_heights[a] / 2.0;
                         st.pending = Some((center - h / 2.0).max(0.0));
                     }
                 } else if prev_browsing && !browsing {
@@ -2534,7 +2596,7 @@ pub fn draw_lyrics_view(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect, key:
             let vp_max = viewport.max.y;
 
             let mut first = 0usize;
-            while first < n && top_spacer + offsets[first] + heights[first] < vp_min {
+            while first < n && top_spacer + offsets[first] + row_heights[first] < vp_min {
                 first += 1;
             }
             let mut last_excl = first;
@@ -2552,11 +2614,17 @@ pub fn draw_lyrics_view(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect, key:
                     continue;
                 }
                 let lh = heights[i];
+                let row_h = row_heights[i];
                 let y = origin.y + top_spacer + offsets[i];
                 let line_rect = Rect::from_min_size(
                     Pos2::new(content_left, y),
-                    Vec2::new(inner_w, lh),
+                    Vec2::new(inner_w, row_h),
                 );
+                let trans_txt = if show_translations {
+                    translations.get(&txt).filter(|v| !v.is_empty()).cloned()
+                } else {
+                    None
+                };
 
                 let (op, scale) = if timed {
                     let a = active_for_anim;
@@ -2680,6 +2748,21 @@ pub fn draw_lyrics_view(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect, key:
                         ry += row_h * scale;
                     }
                 }
+                if let Some(tr) = trans_txt {
+                    let trans_op = (effective_op * 0.66).clamp(0.0, 1.0);
+                    let trans_col = theme::with_alpha(
+                        ink,
+                        (trans_op * 255.0).round().clamp(0.0, 255.0) as u8,
+                    );
+                    let galley = ui.fonts(|f| {
+                        f.layout(tr, trans_font.clone(), trans_col, inner_w)
+                    });
+                    painter.galley(
+                        Pos2::new(content_left, y + lh + trans_gap),
+                        galley,
+                        trans_col,
+                    );
+                }
             }
         });
         if browsing {
@@ -2691,6 +2774,69 @@ pub fn draw_lyrics_view(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect, key:
         }
 
         ui.data_mut(|d| d.insert_temp(sid, st));
+
+        // Small Translate button at the bottom of the lyrics pane.
+        let btn_label = if translation_loading && app.cfg.translate_lyrics {
+            i18n::t("Translating…")
+        } else {
+            i18n::t("Translate")
+        };
+        let btn_font = widgets::font(12.0);
+        let label_sz = widgets::text_size(ui, btn_label, btn_font.clone());
+        let btn_w = (label_sz.x + 26.0).max(72.0);
+        let btn_h = 28.0_f32;
+        let btn_rect = Rect::from_min_size(
+            Pos2::new(rect.center().x - btn_w / 2.0, rect.bottom() - 12.0 - btn_h),
+            Vec2::new(btn_w, btn_h),
+        );
+        let btn_resp = ui
+            .interact(
+                btn_rect,
+                Id::new(("aura_lyrics_translate", key)),
+                Sense::click(),
+            )
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text(if translation_active {
+                i18n::t("Hide translation")
+            } else {
+                i18n::t("Translate lyrics")
+            });
+        let btn_hover = theme::animate_hover(
+            ui.ctx(),
+            btn_resp.id,
+            btn_resp.hovered() || btn_resp.is_pointer_button_down_on(),
+        );
+        let (bg_base, bg_hover, border, fg) = if translation_active {
+            (
+                theme::with_alpha(theme.accent, 0x2E),
+                theme::with_alpha(theme.accent, 0x46),
+                theme::with_alpha(theme.accent, 0x88),
+                theme.accent,
+            )
+        } else {
+            (
+                theme::surface_alpha(&theme, 0x16),
+                theme::surface_alpha(&theme, 0x26),
+                theme::surface_alpha(&theme, 0x20),
+                theme.text_dim,
+            )
+        };
+        let bg = theme::lerp_color(bg_base, bg_hover, btn_hover);
+        let bp = ui.painter().with_clip_rect(rect);
+        theme::fill_rrect(&bp, btn_rect, btn_h / 2.0, bg);
+        theme::stroke_rrect(&bp, btn_rect.shrink(0.5), btn_h / 2.0, 1.0, border);
+        widgets::paint_text(
+            ui,
+            btn_rect,
+            btn_label,
+            btn_font,
+            fg,
+            egui::Align2::CENTER_CENTER,
+            false,
+        );
+        if btn_resp.clicked() {
+            app.toggle_translate_lyrics();
+        }
 
         if let Some(t) = clicked_time {
             app.seek_ms((t * 1000.0).round() as i64);

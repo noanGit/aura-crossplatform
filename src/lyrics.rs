@@ -5,6 +5,7 @@
 use eframe::egui::{self, Color32, FontId, Pos2};
 use std::sync::Arc;
 use crate::model::{LyricLine, LyricsDocument};
+use crate::i18n;
 
 /// Pauses at the very start of the lyrics or between lines this long (in
 /// seconds) get a filling `♪ ♪ ♪` marker line.
@@ -55,7 +56,7 @@ pub fn display_rows(doc: &LyricsDocument) -> Vec<DisplayRow> {
     }
     for (i, line) in doc.lines.iter().enumerate() {
         let text = if doc.instrumental && line.text == "Instrumental" {
-            "Instrumental".to_string()
+            i18n::t("Instrumental").to_string()
         } else {
             line.text.clone()
         };

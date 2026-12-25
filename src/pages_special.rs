@@ -2,6 +2,7 @@ use std::collections::HashMap;
 
 use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, Vec2};
 
+use crate::i18n;
 use crate::images::{IconColor, ImageCache};
 use crate::model::*;
 use crate::state::{App, BackendMsg, DownloadJob};
@@ -193,6 +194,7 @@ fn card<R>(
             ui.set_min_width(full_w);
             if let Some(t) = title {
                 if !t.is_empty() {
+                    let t = i18n::t(t);
                     let font = widgets::font(16.0);
                     let galley = ui.painter().layout(t.to_string(), font, theme.text, full_w);
                     let title_h = galley.size().y + 2.0;
@@ -210,6 +212,8 @@ fn card<R>(
 }
 
 fn empty_state_card(ui: &mut egui::Ui, theme: &Theme, title: &str, desc: &str) {
+    let title = i18n::t(title);
+    let desc = i18n::t(desc);
     let w = ui.available_width().max(160.0);
     let (slot_painter, slot) = panel_slot(ui);
     let (_, rect) = ui.allocate_space(Vec2::new(w, 138.0));
@@ -242,6 +246,7 @@ fn empty_state_card(ui: &mut egui::Ui, theme: &Theme, title: &str, desc: &str) {
 }
 
 fn note_block(ui: &mut egui::Ui, text: &str, color: Color32, size: f32) {
+    let text = i18n::t(text);
     if text.trim().is_empty() {
         return;
     }
@@ -257,6 +262,7 @@ fn note_block(ui: &mut egui::Ui, text: &str, color: Color32, size: f32) {
 }
 
 fn sub_label(ui: &mut egui::Ui, text: &str, theme: &Theme) {
+    let text = i18n::t(text);
     let w = ui.available_width().max(60.0);
     let (_, r) = ui.allocate_space(Vec2::new(w, 20.0));
     widgets::paint_text(
@@ -271,6 +277,7 @@ fn sub_label(ui: &mut egui::Ui, text: &str, theme: &Theme) {
 }
 
 fn value_row(ui: &mut egui::Ui, label: &str, value: &str, theme: &Theme) {
+    let label = i18n::t(label);
     let w = ui.available_width().max(80.0);
     let (_, r) = ui.allocate_space(Vec2::new(w, 34.0));
     let left_w = w * 0.58;
@@ -298,6 +305,7 @@ fn value_row(ui: &mut egui::Ui, label: &str, value: &str, theme: &Theme) {
 }
 
 fn text_only_row(ui: &mut egui::Ui, title: &str, detail: &str, theme: &Theme) {
+    let detail = i18n::t(detail);
     let w = ui.available_width().max(80.0);
     let h = if detail.is_empty() { 40.0 } else { 56.0 };
     let (_, r) = ui.allocate_space(Vec2::new(w, h));
@@ -340,6 +348,7 @@ fn text_only_row(ui: &mut egui::Ui, title: &str, detail: &str, theme: &Theme) {
 }
 
 fn bullet(ui: &mut egui::Ui, text: &str, theme: &Theme) {
+    let text = i18n::t(text);
     let w = ui.available_width().max(80.0);
     let font = widgets::font(13.0);
     let tw = (w - 14.0).max(40.0);
@@ -412,6 +421,7 @@ fn button_at_size(
     theme: &Theme,
     text_size: f32,
 ) -> bool {
+    let label = i18n::t(label);
     let id = ui.make_persistent_id(("btn", key));
     let resp = ui.interact(
         rect,
@@ -591,6 +601,7 @@ fn chip_at(
     active: bool,
     theme: &Theme,
 ) -> bool {
+    let label = i18n::t(label);
     let resp = ui.interact(rect, ui.make_persistent_id(("chip", key)), Sense::click());
     let p = ui.painter().clone();
     let radius = 8.0_f32;
@@ -640,6 +651,7 @@ fn chips(
     let mut y = 0.0_f32;
     let _ = &f;
     for (_, label) in options {
+        let label = i18n::t(label);
         let cw = (label.chars().count() as f32 * 7.0 + 26.0).max(50.0).min(w);
         if x > 0.0 && x + cw > w {
             x = 0.0;
@@ -738,7 +750,7 @@ fn segmented(
         widgets::paint_text(
             ui,
             seg,
-            label,
+            i18n::t(label),
             widgets::font(13.5),
             col,
             Align2::CENTER_CENTER,
@@ -756,6 +768,8 @@ fn segmented(
 
 /// Rounded toggle row; returns true when the switch was clicked.
 fn toggle_row(ui: &mut egui::Ui, title: &str, detail: &str, on: bool, theme: &Theme) -> bool {
+    let title = i18n::t(title);
+    let detail = i18n::t(detail);
     let w = ui.available_width().max(60.0);
     let h = if detail.is_empty() { 46.0 } else { 58.0 };
     let (_, r) = ui.allocate_space(Vec2::new(w, h));
@@ -811,6 +825,8 @@ fn toggle_row(ui: &mut egui::Ui, title: &str, detail: &str, on: bool, theme: &Th
 }
 
 fn select_row(ui: &mut egui::Ui, title: &str, detail: &str, selected: bool, theme: &Theme) -> bool {
+    let title = i18n::t(title);
+    let detail = i18n::t(detail);
     let w = ui.available_width().max(80.0);
     let h = if detail.is_empty() { 42.0 } else { 52.0 };
     let (id, r) = ui.allocate_space(Vec2::new(w, h));
@@ -884,6 +900,8 @@ fn select_row(ui: &mut egui::Ui, title: &str, detail: &str, selected: bool, them
 }
 
 fn check_row(ui: &mut egui::Ui, title: &str, detail: &str, checked: bool, theme: &Theme) -> bool {
+    let title = i18n::t(title);
+    let detail = i18n::t(detail);
     let w = ui.available_width().max(80.0);
     let h = if detail.is_empty() { 42.0 } else { 52.0 };
     let (id, r) = ui.allocate_space(Vec2::new(w, h));
@@ -969,6 +987,7 @@ fn text_field(
     password: bool,
     theme: &Theme,
 ) -> egui::Response {
+    let hint = i18n::t(hint);
     let focused = ui.memory(|m| m.has_focus(id));
     let p = ui.painter().clone();
     theme::gradient_rrect(
@@ -1033,6 +1052,7 @@ fn field_row(
     password: bool,
     theme: &Theme,
 ) -> egui::Response {
+    let label = i18n::t(label);
     let w = ui.available_width().max(80.0);
     let h = if label.is_empty() { 40.0 } else { 58.0 };
     let (_, block) = ui.allocate_space(Vec2::new(w, h));
@@ -1067,6 +1087,7 @@ fn spin_row(
     theme: &Theme,
     images: &mut ImageCache,
 ) -> Option<i32> {
+    let title = i18n::t(title);
     let w = ui.available_width().max(120.0);
     let h = 46.0_f32;
     let (_, r) = ui.allocate_space(Vec2::new(w, h));
@@ -1146,6 +1167,7 @@ fn spin_row(
 }
 
 fn step_header(ui: &mut egui::Ui, num: &str, text: &str, theme: &Theme) {
+    let text = i18n::t(text);
     let w = ui.available_width().max(80.0);
     let (_, r) = ui.allocate_space(Vec2::new(w, 22.0));
     widgets::paint_text(
@@ -1179,6 +1201,7 @@ fn link_row(
     images: &mut ImageCache,
     theme: &Theme,
 ) {
+    let label = i18n::t(label);
     let w = ui.available_width().max(80.0);
     let (id, r) = ui.allocate_space(Vec2::new(w, 42.0));
     let _ = key;
@@ -1218,6 +1241,7 @@ fn link_row(
 }
 
 fn pane_heading(ui: &mut egui::Ui, title: &str, theme: &Theme) {
+    let title = i18n::t(title);
     // Go settingsPaneHeading: drawTextFlow(size 34, heading) + 4dp.
     let w = ui.available_width().max(60.0);
     let font = widgets::heading_font(34.0);
@@ -1230,6 +1254,7 @@ fn pane_heading(ui: &mut egui::Ui, title: &str, theme: &Theme) {
 }
 
 fn section_heading_flow(ui: &mut egui::Ui, title: &str, theme: &Theme) -> Rect {
+    let title = i18n::t(title);
     // Go sectionTitle: drawText(size 52, heading) in flow.
     let w = ui.available_width().max(60.0);
     let font = widgets::heading_font(52.0);
@@ -1243,6 +1268,7 @@ fn section_heading_flow(ui: &mut egui::Ui, title: &str, theme: &Theme) -> Rect {
 }
 
 fn auto_button_w(label: &str, icon: bool) -> f32 {
+    let label = i18n::t(label);
     let mut base = label.chars().count() as f32 * 8.0 + 28.0;
     if icon {
         base += 22.0;
@@ -1321,7 +1347,7 @@ fn draw_settings(app: &mut App, ui: &mut egui::Ui, rect: Rect) {
                 Pos2::new(nav_rect.left() + 18.0, nav_rect.top() + 8.0),
                 Vec2::new((nav_w - 30.0).max(40.0), 56.0),
             ),
-            "Settings",
+            i18n::t("Settings"),
             widgets::heading_font(38.0),
             theme.text,
             Align2::LEFT_CENTER,
@@ -1396,7 +1422,7 @@ fn draw_settings(app: &mut App, ui: &mut egui::Ui, rect: Rect) {
                                 Pos2::new(r.left() + 38.0, r.top()),
                                 Pos2::new(r.right() - 8.0, r.bottom()),
                             ),
-                            *label,
+                            i18n::t(label),
                             widgets::font(14.0),
                             tcol,
                             Align2::LEFT_CENTER,
@@ -1566,7 +1592,7 @@ fn pane_servers(app: &mut App, ui: &mut egui::Ui, theme: &Theme) -> bool {
                 widgets::paint_text(
                     ui,
                     use_r,
-                    "Active",
+                    i18n::t("Active"),
                     widgets::font(12.0),
                     theme.accent,
                     Align2::CENTER_CENTER,
@@ -1801,7 +1827,7 @@ fn pane_servers(app: &mut App, ui: &mut egui::Ui, theme: &Theme) -> bool {
         let url_trim = raw_url.trim().to_string();
         let user_trim = user.trim().to_string();
         if url_trim.is_empty() || user_trim.is_empty() {
-            app.set_note("Server URL and username are required.".into());
+            app.set_note(i18n::t("Server URL and username are required.").into());
             set_temp_string(
                 ui,
                 "settings.server.note",
@@ -1997,16 +2023,16 @@ fn eq_preset_grid(
 
 fn format_db(g: f64) -> String {
     if g.abs() < 1e-9 {
-        return "0 dB".into();
+        return i18n::t("0 dB").to_string();
     }
     let sign = if g < 0.0 { "−" } else { "+" };
     let a = g.abs();
     let whole = a.floor() as i32;
     let frac = ((a - whole as f64) * 10.0).round() as i32;
     if frac == 0 {
-        format!("{}{} dB", sign, whole)
+        i18n::tf("{} dB", &[&format!("{}{}", sign, whole)])
     } else {
-        format!("{}{}.{} dB", sign, whole, frac)
+        i18n::tf("{} dB", &[&format!("{}{}.{}", sign, whole, frac)])
     }
 }
 
@@ -2332,7 +2358,7 @@ fn pane_lyrics(app: &mut App, ui: &mut egui::Ui, theme: &Theme) -> bool {
                 Pos2::new(row.left(), row.top() + 4.0),
                 Pos2::new(text_right, row.bottom() - 18.0),
             ),
-            "Sync Offset",
+            i18n::t("Sync Offset"),
             widgets::font(14.0),
             theme.text,
             Align2::LEFT_CENTER,
@@ -2344,7 +2370,7 @@ fn pane_lyrics(app: &mut App, ui: &mut egui::Ui, theme: &Theme) -> bool {
                 Pos2::new(row.left(), row.bottom() - 22.0),
                 Pos2::new(text_right, row.bottom() - 3.0),
             ),
-            "Shift lyrics earlier or later by 0.1 s.",
+            i18n::t("Shift lyrics earlier or later by 0.1 s."),
             widgets::font(12.0),
             theme.muted,
             Align2::LEFT_CENTER,
@@ -2393,9 +2419,10 @@ fn pane_lyrics(app: &mut App, ui: &mut egui::Ui, theme: &Theme) -> bool {
             tenths = (tenths + 1).min(20);
         }
         let off_text = if tenths == 0 {
-            "In sync".to_string()
+            i18n::t("In sync").to_string()
         } else {
-            format!("{:+.1} s", tenths as f64 / 10.0).replace('-', "−")
+            let val = format!("{:+.1}", tenths as f64 / 10.0).replace('-', "−");
+            i18n::tf("{} s", &[&val])
         };
         widgets::paint_text(
             ui,
@@ -2420,7 +2447,7 @@ fn pane_lyrics(app: &mut App, ui: &mut egui::Ui, theme: &Theme) -> bool {
         widgets::paint_text(
             ui,
             Rect::from_min_size(srow.min, Vec2::new(label_w, 34.0)),
-            "Offset",
+            i18n::t("Offset"),
             widgets::font(14.0),
             theme.text_dim,
             Align2::LEFT_CENTER,
@@ -2578,7 +2605,7 @@ fn pane_library(app: &mut App, ui: &mut egui::Ui, theme: &Theme) -> bool {
             for f in folders.iter() {
                 let selected = selected_ids.is_empty() || selected_ids.contains(&f.id);
                 let title = if f.name.trim().is_empty() {
-                    format!("Folder {}", f.id)
+                    i18n::tf("Folder {}", &[&f.id.to_string()])
                 } else {
                     f.name.clone()
                 };
@@ -2622,7 +2649,7 @@ fn pane_library(app: &mut App, ui: &mut egui::Ui, theme: &Theme) -> bool {
                     .join(", ");
                 note_block(
                     ui,
-                    &format!("Saved folder filter: {}", list),
+                    &i18n::tf("Saved folder filter: {}", &[&list]),
                     theme.muted,
                     12.0,
                 );
@@ -2646,7 +2673,7 @@ fn pane_library(app: &mut App, ui: &mut egui::Ui, theme: &Theme) -> bool {
             }
         } else {
             let name = if folders[0].name.trim().is_empty() {
-                format!("Folder {}", folders[0].id)
+                i18n::tf("Folder {}", &[&folders[0].id.to_string()])
             } else {
                 folders[0].name.clone()
             };
@@ -2696,7 +2723,7 @@ fn pane_library(app: &mut App, ui: &mut egui::Ui, theme: &Theme) -> bool {
                 Pos2::new(r.left(), r.top()),
                 Pos2::new(r.right(), r.top() + 26.0),
             ),
-            "Library Scan",
+            i18n::t("Library Scan"),
             widgets::font(15.5),
             theme.text,
             Align2::LEFT_CENTER,
@@ -2708,7 +2735,7 @@ fn pane_library(app: &mut App, ui: &mut egui::Ui, theme: &Theme) -> bool {
                 Pos2::new(r.left(), r.top() + 22.0),
                 Pos2::new(r.right(), r.top() + 46.0),
             ),
-            "Scan your server for new and changed music.",
+            i18n::t("Scan your server for new and changed music."),
             widgets::font(12.0),
             theme.text_dim,
             Align2::LEFT_CENTER,
@@ -2869,7 +2896,7 @@ fn pane_home(app: &mut App, ui: &mut egui::Ui, theme: &Theme) -> bool {
             widgets::paint_text(
                 ui,
                 Rect::from_min_size(Pos2::new(r.left() + 4.0, r.top()), Vec2::new(label_w, 40.0)),
-                home_section_label(id),
+                i18n::t(home_section_label(id)),
                 widgets::font(14.0),
                 theme.text,
                 Align2::LEFT_CENTER,
@@ -3141,7 +3168,7 @@ fn pane_settings_downloads(app: &mut App, ui: &mut egui::Ui, theme: &Theme) -> b
                     Pos2::new(r.left(), r.top()),
                     Pos2::new(text_right, r.bottom()),
                 ),
-                &format!("Max Cache: {:.1} GB", max_mb as f64 / 1024.0),
+                &i18n::tf("Max Cache: {} GB", &[&format!("{:.1}", max_mb as f64 / 1024.0)]),
                 widgets::font(14.0),
                 theme.text,
                 Align2::LEFT_CENTER,
@@ -3185,7 +3212,7 @@ fn pane_settings_downloads(app: &mut App, ui: &mut egui::Ui, theme: &Theme) -> b
                     Pos2::new(r.left(), r.top()),
                     Pos2::new((r.right() - 108.0).max(r.left() + 40.0), r.bottom()),
                 ),
-                "Clear Cache",
+                i18n::t("Clear Cache"),
                 widgets::font(14.0),
                 theme.text,
                 Align2::LEFT_CENTER,
@@ -3383,7 +3410,7 @@ fn pane_made(app: &mut App, ui: &mut egui::Ui, theme: &Theme) -> bool {
             } else {
                 for (value, count) in genres.iter() {
                     let checked = app.cfg.mix_preferences.genres.iter().any(|g| g == value);
-                    let detail = format!("{} songs", count);
+                    let detail = i18n::nsongs((*count).max(0) as usize);
                     if check_row(ui, value, &detail, checked, theme) {
                         let list = &mut app.cfg.mix_preferences.genres;
                         if checked {
@@ -3456,7 +3483,7 @@ fn pane_made(app: &mut App, ui: &mut egui::Ui, theme: &Theme) -> bool {
                 Pos2::new(r.left(), r.top()),
                 Pos2::new(add_r.left() - 10.0, r.bottom()),
             ),
-            "Leave Out a Genre",
+            i18n::t("Leave Out a Genre"),
             widgets::font(14.0),
             theme.text,
             Align2::LEFT_CENTER,
@@ -3509,7 +3536,7 @@ fn pane_made(app: &mut App, ui: &mut egui::Ui, theme: &Theme) -> bool {
                     Pos2::new(panel.left() + 12.0, panel.top() + 4.0),
                     Vec2::new((panel.width() - 86.0).max(40.0), 30.0),
                 ),
-                "Choose a Genre",
+                i18n::t("Choose a Genre"),
                 widgets::font(14.0),
                 theme.text,
                 Align2::LEFT_CENTER,
@@ -3550,7 +3577,7 @@ fn pane_made(app: &mut App, ui: &mut egui::Ui, theme: &Theme) -> bool {
                             widgets::paint_text(
                                 ui,
                                 r,
-                                "No genres available to leave out.",
+                                i18n::t("No genres available to leave out."),
                                 widgets::font(13.0),
                                 theme.text_dim,
                                 Align2::LEFT_CENTER,
@@ -3875,6 +3902,32 @@ fn pane_appearance(app: &mut App, ui: &mut egui::Ui, theme: &Theme) -> bool {
     vspace(ui, 14.0);
 
     card(ui, theme, Some("Appearance"), |ui| {
+        let cur_lang = match app.cfg.language.trim().to_ascii_lowercase().as_str() {
+            "ru" => "ru",
+            "en" => "en",
+            _ => "system",
+        };
+        let lang_opts = [
+            ("system", i18n::t("System default")),
+            ("en", i18n::t("English")),
+            ("ru", "Русский"),
+        ];
+        if let Some(v) = choice_row(
+            ui,
+            "appearance:language",
+            "Language",
+            "",
+            &lang_opts,
+            cur_lang,
+            theme,
+        ) {
+            if cur_lang != v {
+                app.cfg.language = if v == "system" { "system".into() } else { v };
+                i18n::init(&app.cfg.language);
+                app.on_language_changed();
+                dirty = true;
+            }
+        }
         let cur_theme = app.cfg.appearance.trim().to_ascii_lowercase();
         let theme_opts = [("system", "System"), ("light", "Light"), ("dark", "Dark")];
         if let Some(v) = choice_row(
@@ -3911,7 +3964,7 @@ fn pane_appearance(app: &mut App, ui: &mut egui::Ui, theme: &Theme) -> bool {
         if toggle_row(
             ui,
             "macOS-Style Title Bar",
-            "Use the custom traffic-light window bar on Linux.",
+            "Use a custom MacOS stylized window bar on Linux",
             app.cfg.mac_titlebar,
             theme,
         ) {
@@ -4082,7 +4135,8 @@ fn pane_translation(app: &mut App, ui: &mut egui::Ui, theme: &Theme) -> bool {
     }
     vspace(ui, 14.0);
     card(ui, theme, Some("Translated Into"), |ui| {
-        value_row(ui, "Language", "System language · English", theme);
+        let language_label = crate::translation::target_language_label();
+        value_row(ui, "Language", &language_label, theme);
         note_block(
             ui,
             "Songs already in it aren't translated.",
@@ -4358,7 +4412,7 @@ fn pane_about(app: &mut App, ui: &mut egui::Ui, theme: &Theme) -> bool {
         widgets::paint_text(
             ui,
             r,
-            "Your music. Your server.",
+            i18n::t("Your music. Your server."),
             widgets::heading_font(32.0),
             theme.text,
             Align2::LEFT_CENTER,
@@ -4366,7 +4420,7 @@ fn pane_about(app: &mut App, ui: &mut egui::Ui, theme: &Theme) -> bool {
         );
         note_block(
             ui,
-            &format!("Version {}", APP_VERSION),
+            &i18n::tf("Version {}", &[APP_VERSION]),
             theme.text_dim,
             12.0,
         );
@@ -4457,7 +4511,7 @@ fn pane_about(app: &mut App, ui: &mut egui::Ui, theme: &Theme) -> bool {
         link_row(
             ui,
             "about:official",
-            "Official Aura (adrbn)",
+            "Official Aura app",
             "https://github.com/adrbn/aura",
             &mut app.images,
             theme,
@@ -4564,12 +4618,12 @@ fn load_downloads_meta(ui: &egui::Ui, dir: &std::path::Path) -> Vec<DlMeta> {
 
 fn status_title(s: &str) -> String {
     match s.to_ascii_lowercase().as_str() {
-        "completed" => "Completed".into(),
-        "downloading" => "Downloading".into(),
-        "waiting" => "Waiting".into(),
-        "paused" => "Paused".into(),
-        "failed" => "Failed".into(),
-        "cancelled" => "Cancelled".into(),
+        "completed" => i18n::t("Completed").to_string(),
+        "downloading" => i18n::t("Downloading").to_string(),
+        "waiting" => i18n::t("Waiting").to_string(),
+        "paused" => i18n::t("Paused").to_string(),
+        "failed" => i18n::t("Failed").to_string(),
+        "cancelled" => i18n::t("Cancelled").to_string(),
         other => other.to_string(),
     }
 }
@@ -4764,7 +4818,7 @@ fn draw_downloaded_table(app: &mut App, ui: &mut egui::Ui, theme: &Theme, songs:
             );
         } else {
             let title_for_cover = if song.title.is_empty() {
-                "Unknown title"
+                i18n::t("Unknown title")
             } else {
                 song.title.as_str()
             };
@@ -4788,7 +4842,7 @@ fn draw_downloaded_table(app: &mut App, ui: &mut egui::Ui, theme: &Theme, songs:
 
         // Title
         let title_text = if song.title.is_empty() {
-            "Unknown title"
+            i18n::t("Unknown title")
         } else {
             song.title.as_str()
         };
@@ -4991,7 +5045,7 @@ fn draw_job_card(app: &mut App, ui: &mut egui::Ui, theme: &Theme, job: &Download
         Vec2::splat(cover_size),
     );
     let title = if job.title.trim().is_empty() {
-        "Unknown title".to_string()
+        i18n::t("Unknown title").to_string()
     } else {
         job.title.clone()
     };
@@ -5090,7 +5144,7 @@ fn draw_job_card(app: &mut App, ui: &mut egui::Ui, theme: &Theme, job: &Download
         meta_parts.push(job.album.trim());
     }
     let meta = if meta_parts.is_empty() {
-        "Unknown artist".to_string()
+        i18n::t("Unknown artist").to_string()
     } else {
         meta_parts.join(" · ")
     };
@@ -5106,27 +5160,28 @@ fn draw_job_card(app: &mut App, ui: &mut egui::Ui, theme: &Theme, job: &Download
 
     let prog = job.progress.clamp(0.0, 1.0);
     let pct = ((prog * 100.0) + 0.5).floor() as i32;
+    let pct_s = pct.to_string();
     let (status_text, status_col) = match status.as_str() {
         "waiting" => (
             if pct > 0 {
-                format!("Waiting · {}%", pct)
+                i18n::tf("Waiting · {}%", &[&pct_s])
             } else {
-                "Waiting".to_string()
+                i18n::t("Waiting").to_string()
             },
             theme.text_dim,
         ),
-        "downloading" => (format!("Downloading · {}%", pct), theme.text_dim),
+        "downloading" => (i18n::tf("Downloading · {}%", &[&pct_s]), theme.text_dim),
         "paused" => (
             if pct > 0 {
-                format!("Paused · {}%", pct)
+                i18n::tf("Paused · {}%", &[&pct_s])
             } else {
-                "Paused".to_string()
+                i18n::t("Paused").to_string()
             },
             theme.text_dim,
         ),
-        "completed" => ("Completed".to_string(), theme.accent),
-        "failed" => ("Failed".to_string(), ERR_COLOR),
-        "cancelled" => ("Cancelled".to_string(), theme.text_dim),
+        "completed" => (i18n::t("Completed").to_string(), theme.accent),
+        "failed" => (i18n::t("Failed").to_string(), ERR_COLOR),
+        "cancelled" => (i18n::t("Cancelled").to_string(), theme.text_dim),
         other => (
             if other.is_empty() {
                 String::new()
@@ -5149,7 +5204,7 @@ fn draw_job_card(app: &mut App, ui: &mut egui::Ui, theme: &Theme, job: &Download
         );
     }
     if failed_with_error {
-        let err_text = format!("Download failed: {}", job.error.trim());
+        let err_text = i18n::tf("Download failed: {}", &[job.error.trim()]);
         widgets::paint_text(
             ui,
             Rect::from_min_size(Pos2::new(text_x, status_y + 17.0), Vec2::new(text_w, 19.0)),
@@ -5342,7 +5397,7 @@ fn draw_downloads(app: &mut App, ui: &mut egui::Ui, rect: Rect) {
                 let title_font = widgets::heading_font(80.0);
                 let title_h = {
                     let g = ui.painter().layout(
-                        "Downloads".to_string(),
+                        i18n::t("Downloads").to_string(),
                         title_font.clone(),
                         theme.text,
                         w,
@@ -5363,7 +5418,7 @@ fn draw_downloads(app: &mut App, ui: &mut egui::Ui, rect: Rect) {
                 widgets::paint_text(
                     ui,
                     Rect::from_min_size(hdr.min, Vec2::new(w, title_h)),
-                    "Downloads",
+                    i18n::t("Downloads"),
                     title_font,
                     theme.text,
                     Align2::LEFT_CENTER,
@@ -5446,10 +5501,10 @@ fn draw_downloads(app: &mut App, ui: &mut egui::Ui, rect: Rect) {
                     format_bytes(done_bytes)
                 };
                 let items: [(&str, String); 4] = [
-                    ("Completed", format!("{} / {}", completed_n, total_n)),
-                    ("Active downloads", format!("{}", active_n)),
-                    ("Failed", format!("{}", failed_n)),
-                    ("Downloaded", bytes_value),
+                    (i18n::t("Completed"), format!("{} / {}", completed_n, total_n)),
+                    (i18n::t("Active downloads"), format!("{}", active_n)),
+                    (i18n::t("Failed"), format!("{}", failed_n)),
+                    (i18n::t("Downloaded"), bytes_value),
                 ];
                 for (i, (label, value)) in items.iter().enumerate() {
                     let col = i % cols;

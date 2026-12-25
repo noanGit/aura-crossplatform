@@ -2,6 +2,7 @@ use eframe::egui::{
     self, Align, Align2, Color32, Painter, Pos2, Rect, Sense, Stroke, Ui, Vec2, pos2, vec2,
 };
 
+use crate::i18n;
 use crate::images::{IconColor, ImageCache};
 use crate::model::*;
 use crate::state::{
@@ -80,19 +81,11 @@ pub fn draw_library_page(app: &mut App, ui: &mut Ui, rect: Rect) -> bool {
 // ---------------------------------------------------------------------------
 
 fn songs_label(n: usize) -> String {
-    if n == 1 {
-        "1 song".to_string()
-    } else {
-        format!("{} songs", n)
-    }
+    i18n::nsongs(n)
 }
 
 fn albums_label(n: usize) -> String {
-    if n == 1 {
-        "1 album".to_string()
-    } else {
-        format!("{} albums", n)
-    }
+    i18n::nalbums(n)
 }
 
 fn current_year() -> i32 {
@@ -326,6 +319,7 @@ fn draw_top_heading(ui: &Ui, rect: Rect, text: &str, size: f32, color: Color32, 
 }
 
 fn draw_empty_msg(ui: &Ui, x: f32, y: f32, w: f32, text: &str, th: &Theme) -> f32 {
+    let text = i18n::t(text);
     if text.is_empty() {
         return 0.0;
     }
@@ -338,6 +332,7 @@ fn draw_empty_msg(ui: &Ui, x: f32, y: f32, w: f32, text: &str, th: &Theme) -> f3
 }
 
 fn empty_message(ui: &mut Ui, th: &Theme, text: &str) {
+    let text = i18n::t(text);
     let origin = ui.cursor().min;
     let w = ui.available_width().min(760.0).max(60.0);
     let h = draw_empty_msg(ui, origin.x, origin.y, w, text, th);
@@ -353,6 +348,7 @@ fn draw_error_banner(
     err: &str,
     retry_label: &str,
 ) -> bool {
+    let retry_label = i18n::t(retry_label);
     let h = 66.0;
     let rect = Rect::from_min_size(origin, vec2(w.max(80.0), h));
     let painter = ui.painter().clone();
@@ -370,7 +366,7 @@ fn draw_error_banner(
         Color32::from_rgba_unmultiplied(0xFF, 0x8A, 0x9A, 0x50),
     );
     let btn_w = if retry_label.is_empty() { 0.0 } else { 132.0 };
-    let msg = format!("Could not load: {}", err);
+    let msg = i18n::tf("Could not load: {}", &[i18n::t(err)]);
     draw_row_text(
         ui,
         Rect::from_min_max(
@@ -588,6 +584,7 @@ fn go_button(
     text_size: f32,
     disabled: bool,
 ) -> bool {
+    let label = i18n::t(label);
     let resp = ui.allocate_rect(
         rect,
         if disabled {
@@ -758,6 +755,8 @@ fn header_with_action(
     action_w: f32,
     accent: bool,
 ) -> bool {
+    let title = i18n::t(title);
+    let subtitle = i18n::t(subtitle);
     let start = ui.cursor().min;
     let w = ui.available_width();
     let title_h = vavin_line_h(80.0);
@@ -802,7 +801,7 @@ fn header_with_action(
 }
 
 fn draw_section_title(ui: &mut Ui, th: &Theme, x: f32, y: f32, text: &str) -> f32 {
-    flow_text_top(ui, x, y, text, 52.0, true, th.text);
+    flow_text_top(ui, x, y, i18n::t(text), 52.0, true, th.text);
     vavin_line_h(52.0)
 }
 
@@ -810,7 +809,7 @@ fn section_title(ui: &mut Ui, th: &Theme, text: &str, first: bool) {
     if !first {
         ui.add_space(18.0);
     }
-    ui.label(theme::heading(text, 52.0, th.text));
+    ui.label(theme::heading(i18n::t(text), 52.0, th.text));
     ui.add_space(6.0);
 }
 
@@ -970,6 +969,7 @@ fn draw_paged_header(
     if title_w < 180.0 {
         title_w = 120.0f32.max(w);
     }
+    let title = i18n::t(title);
     let title_h = vavin_line_h(80.0);
     draw_top_heading(
         ui,
@@ -1007,6 +1007,7 @@ fn draw_page_header(
     subtitle: &str,
     th: &Theme,
 ) -> f32 {
+    let title = i18n::t(title);
     let title_h = vavin_line_h(80.0);
     draw_top_heading(
         ui,
@@ -1211,7 +1212,7 @@ fn artist_line(
         draw_row_text(
             ui,
             rect,
-            "Unknown artist",
+            i18n::t("Unknown artist"),
             size,
             th.text_dim,
             Align::Min,
@@ -1435,7 +1436,7 @@ fn album_card_in(
     let cover_rect = Rect::from_min_size(rect.min, Vec2::splat(cover));
     theme::shadow_rrect(ui.painter(), cover_rect, 8.0, 4.0, 90);
     let title = if al.name.is_empty() {
-        "Unknown album"
+        i18n::t("Unknown album")
     } else {
         al.name.as_str()
     };
@@ -1552,7 +1553,7 @@ fn artist_card_in(
     let cover_rect = Rect::from_min_size(rect.min, Vec2::splat(cover));
     theme::shadow_rrect(ui.painter(), cover_rect, cover * 0.5, 3.0, 80);
     let title = if ar.name.is_empty() {
-        "Unknown artist"
+        i18n::t("Unknown artist")
     } else {
         ar.name.as_str()
     };
@@ -1674,7 +1675,7 @@ fn playlist_card_in(app: &mut App, ui: &mut Ui, th: &Theme, rect: Rect, pl: &Pla
     let cover_rect = Rect::from_min_size(rect.min, Vec2::splat(cover));
     theme::shadow_rrect(ui.painter(), cover_rect, 8.0, 4.0, 90);
     let name = if pl.name.is_empty() {
-        "Playlist"
+        i18n::t("Playlist")
     } else {
         pl.name.as_str()
     };
@@ -1811,7 +1812,7 @@ fn home_wrapped_card(app: &mut App, ui: &mut Ui, th: &Theme, rect: Rect) -> bool
             ui,
             &mut app.images,
             cover_rect,
-            "Wrapped",
+            i18n::t("Wrapped"),
             "wrapped",
             "",
             10.0,
@@ -1824,7 +1825,7 @@ fn home_wrapped_card(app: &mut App, ui: &mut Ui, th: &Theme, rect: Rect) -> bool
         current_year()
     };
     let tx = rect.left() + 14.0 + cover + 16.0;
-    let title = format!("Your {} Wrapped", year);
+    let title = i18n::tf("Your {} Wrapped", &[&year.to_string()]);
     draw_row_text(
         ui,
         Rect::from_min_max(
@@ -1844,7 +1845,7 @@ fn home_wrapped_card(app: &mut App, ui: &mut Ui, th: &Theme, rect: Rect) -> bool
             pos2(tx, rect.top() + 48.0),
             pos2(rect.right() - 58.0, rect.top() + 72.0),
         ),
-        "Your top songs, artists & genres",
+        i18n::t("Your top songs, artists & genres"),
         13.0,
         th.text_dim,
         Align::Min,
@@ -1877,7 +1878,7 @@ fn quick_pick_card_in(app: &mut App, ui: &mut Ui, th: &Theme, rect: Rect, al: &A
     let cover = 70.0f32.min(rect.height());
     let cover_rect = Rect::from_min_size(rect.min, Vec2::splat(cover));
     let title = if al.name.is_empty() {
-        "Unknown album"
+        i18n::t("Unknown album")
     } else {
         al.name.as_str()
     };
@@ -1983,7 +1984,7 @@ fn shelf_header(
     page: usize,
     total_pages: usize,
 ) -> ShelfAction {
-    flow_text_top(ui, rect.left(), rect.top(), title, 52.0, true, th.text);
+    flow_text_top(ui, rect.left(), rect.top(), i18n::t(title), 52.0, true, th.text);
     let bs = 30.0;
     let top = rect.top() + 12.0;
     let mut right = rect.right();
@@ -2077,7 +2078,7 @@ fn song_shelf_card_in(
     let cover_rect = Rect::from_min_size(rect.min, Vec2::splat(cover));
     theme::shadow_rrect(ui.painter(), cover_rect, 9.0, 4.0, 90);
     let title = if song.title.is_empty() {
-        "Unknown title"
+        i18n::t("Unknown title")
     } else {
         song.title.as_str()
     };
@@ -2695,6 +2696,7 @@ fn draw_sortable_header(
     column: SongSortColumn,
     align: Align,
 ) {
+    let label = i18n::t(label);
     let resp = ui.interact(
         rect,
         ui.make_persistent_id(("track_sort_header", sort_key, column.key())),
@@ -2958,7 +2960,7 @@ fn draw_song_row_at(
     }
 
     let title = if song.title.is_empty() {
-        "Unknown title"
+        i18n::t("Unknown title")
     } else {
         song.title.as_str()
     };
@@ -3315,7 +3317,7 @@ fn draw_songs(app: &mut App, ui: &mut Ui, rect: Rect, th: &Theme, sc: f32) {
     let top = rect.top() + 92.0 * sc;
     let loading = !app.songs_loaded && app.prefetch_started;
     if loading {
-        let _ = draw_page_header(ui, left, top, full_w, "Songs", "Loading songs...", th);
+        let _ = draw_page_header(ui, left, top, full_w, "Songs", i18n::t("Loading songs..."), th);
         let key = "songs:loading";
         let content_top = top + vavin_line_h(80.0) + 6.0 + body_line_h(15.0) + 4.0;
         paged_scroll(ui, app, rect, content_top, key, |_app, _ui, _origin, _w| {
@@ -3378,7 +3380,7 @@ fn draw_albums(app: &mut App, ui: &mut Ui, rect: Rect, th: &Theme, sc: f32) {
     let top = rect.top() + 92.0 * sc;
     let loading = !app.albums_loaded && app.prefetch_started;
     if loading {
-        let h = draw_page_header(ui, left, top, full_w, "Albums", "Loading albums...", th);
+        let h = draw_page_header(ui, left, top, full_w, "Albums", i18n::t("Loading albums..."), th);
         let content_top = top + h + 4.0;
         paged_scroll(
             ui,
@@ -3443,7 +3445,7 @@ fn draw_artists(app: &mut App, ui: &mut Ui, rect: Rect, th: &Theme, sc: f32) {
     let top = rect.top() + 92.0 * sc;
     let loading = !app.artists_loaded && app.prefetch_started;
     if loading {
-        let h = draw_page_header(ui, left, top, full_w, "Artists", "Loading artists...", th);
+        let h = draw_page_header(ui, left, top, full_w, "Artists", i18n::t("Loading artists..."), th);
         let content_top = top + h + 4.0;
         paged_scroll(
             ui,
@@ -3519,7 +3521,7 @@ fn draw_favorite_artist_rows(
                 theme::fill_rrect(ui.painter(), rect, 8.0, theme::hover_alpha(th, (0x0A as f32 * ht).round() as u8));
             }
             let name = if ar.name.is_empty() {
-                "Unknown artist"
+                i18n::t("Unknown artist")
             } else {
                 ar.name.as_str()
             };
@@ -3559,7 +3561,7 @@ fn draw_favorites(app: &mut App, ui: &mut Ui, rect: Rect, th: &Theme, sc: f32) {
             top,
             full_w,
             "Favorites",
-            "Loading favorites...",
+            i18n::t("Loading favorites..."),
             th,
         );
         let content_top = top + h + 4.0;
@@ -3713,7 +3715,7 @@ fn draw_playlists(app: &mut App, ui: &mut Ui, rect: Rect, th: &Theme, sc: f32) {
             }
             if loading {
                 y += 14.0;
-                y += draw_empty_msg(ui, x, y, w, "Loading playlists...", th);
+                y += draw_empty_msg(ui, x, y, w, i18n::t("Loading playlists..."), th);
                 return y - origin.y;
             }
             let error = app.playlists_error.clone();
@@ -3782,7 +3784,7 @@ fn search_artist_rows(
                         pos2(label_left, rect.top()),
                         pos2(label_right, rect.bottom()),
                     ),
-                    "Artist",
+                    i18n::t("Artist"),
                     12.0,
                     th.muted,
                     Align::Max,
@@ -3792,7 +3794,7 @@ fn search_artist_rows(
                 name_right = label_left - 8.0;
             }
             let name = if ar.name.is_empty() {
-                "Unknown artist"
+                i18n::t("Unknown artist")
             } else {
                 ar.name.as_str()
             };
@@ -3860,7 +3862,7 @@ fn search_album_rows(
                 Vec2::splat(cover_size),
             );
             let title = if al.name.is_empty() {
-                "Unknown album"
+                i18n::t("Unknown album")
             } else {
                 al.name.as_str()
             };
@@ -3891,7 +3893,7 @@ fn search_album_rows(
                         pos2(label_left, rect.top()),
                         pos2(label_right, rect.bottom()),
                     ),
-                    "Album",
+                    i18n::t("Album"),
                     12.0,
                     th.muted,
                     Align::Max,
@@ -3915,7 +3917,7 @@ fn search_album_rows(
                 true,
             );
             let artist = if al.artist.is_empty() {
-                "Unknown artist"
+                i18n::t("Unknown artist")
             } else {
                 al.artist.as_str()
             };
@@ -3974,7 +3976,7 @@ fn draw_search(app: &mut App, ui: &mut Ui, rect: Rect, th: &Theme, sc: f32) {
             return y - origin.y;
         }
         if state.loading {
-            let sub = format!("Searching for \"{}\"...", q);
+            let sub = i18n::tf("Searching for \"{}\"...", &[&q]);
             return draw_page_header(ui, x, y, w, "Search", &sub, th);
         }
         if !state.error.is_empty() {
@@ -3999,7 +4001,7 @@ fn draw_search(app: &mut App, ui: &mut Ui, rect: Rect, th: &Theme, sc: f32) {
             }
             return y - origin.y;
         }
-        let subtitle = if q.is_empty() { "Results" } else { q.as_str() };
+        let subtitle = if q.is_empty() { i18n::t("Results") } else { q.as_str() };
         let h = draw_page_header(ui, x, y, w, "Search", subtitle, th);
         y += h;
         let res = state.result.clone();
@@ -4117,7 +4119,7 @@ fn album_detail_view(
 ) -> f32 {
     let album = &aw.album;
     let title = if album.name.is_empty() {
-        "Album"
+        i18n::t("Album")
     } else {
         album.name.as_str()
     };
@@ -4233,7 +4235,7 @@ fn artist_detail_view(
 ) -> f32 {
     let artist = &aw.artist;
     let title = if artist.name.is_empty() {
-        "Unknown artist"
+        i18n::t("Unknown artist")
     } else {
         artist.name.as_str()
     };
@@ -4288,7 +4290,7 @@ fn playlist_detail_view(
 ) -> f32 {
     let pl = &pw.playlist;
     let title = if pl.name.is_empty() {
-        "Playlist"
+        i18n::t("Playlist")
     } else {
         pl.name.as_str()
     };
@@ -4467,9 +4469,9 @@ fn playlist_detail_view(
                                 let res = client.update_playlist(&pid, None, None, None, &[], &rem);
                                 let _ = tx.send(crate::state::BackendMsg::PlaylistMutation {
                                     note: if res.is_ok() {
-                                        "Removed from playlist.".into()
+                                        i18n::t("Removed from playlist.").into()
                                     } else {
-                                        format!("Playlist error: {}", res.unwrap_err())
+                                        i18n::tf("Playlist error: {}", &[&res.unwrap_err().to_string()])
                                     },
                                     refresh: true,
                                 });
@@ -4647,6 +4649,7 @@ fn styled_button(
     if rect.width() <= 0.0 || rect.height() <= 0.0 {
         return false;
     }
+    let label = i18n::t(label);
     let resp = ui.interact(
         rect,
         ui.make_persistent_id(("styled_btn", key)),
@@ -4833,6 +4836,7 @@ fn page_header_action(
     action_h: f32,
     disabled: bool,
 ) -> (f32, bool) {
+    let subtitle = i18n::t(subtitle);
     let head_h = draw_page_header(ui, x, y, w, title, subtitle, th);
     if label.is_empty() {
         return (head_h, false);
@@ -4860,14 +4864,14 @@ fn page_header_action(
 // ---------------------------------------------------------------------------
 
 fn mix_kind_label(kind: &str) -> &'static str {
-    match kind {
+    i18n::t(match kind {
         "time" => "For right now",
         "mood" => "Moods",
         "genre" => "Genres",
         "discovery" => "Discover",
         "retrospective" => "Retrospective",
         _ => "Mixes",
-    }
+    })
 }
 
 fn mix_category_label(mix: &Mix) -> String {
@@ -4875,13 +4879,33 @@ fn mix_category_label(mix: &Mix) -> String {
     if cat.is_empty() {
         mix_kind_label(mix.kind.trim()).to_string()
     } else {
-        cat.to_string()
+        i18n::t(cat).to_string()
     }
 }
 
-fn mix_display_title(mix: &Mix) -> &str {
+fn mix_display_title(mix: &Mix) -> String {
     let title = mix.title.trim();
-    if title.is_empty() { "Mix" } else { title }
+    let title = if title.is_empty() { "Mix" } else { title };
+    let translated = i18n::t(title);
+    if translated == title {
+        if let Some(stem) = title.strip_suffix(" Mix") {
+            let stem = i18n::t(stem);
+            return i18n::tf("{} Mix", &[stem]);
+        }
+    }
+    translated.to_string()
+}
+
+fn mix_display_subtitle(mix: &Mix) -> String {
+    let raw = mix.subtitle.trim();
+    if let Some(genre) = raw
+        .strip_prefix("Your ")
+        .and_then(|rest| rest.strip_suffix(" favorites"))
+    {
+        let genre = i18n::t(genre);
+        return i18n::tf("Your {} favorites", &[genre]);
+    }
+    i18n::t(raw).to_string()
 }
 
 fn mix_duration(mix: &Mix) -> i64 {
@@ -5006,7 +5030,7 @@ fn mix_palette_for(key: &str) -> [&'static str; 3] {
 
 fn mix_palette(mix: &Mix) -> (Color32, Color32, Color32) {
     let def_key = if mix.id.trim().is_empty() {
-        mix_display_title(mix)
+        if mix.title.trim().is_empty() { "Mix" } else { mix.title.trim() }
     } else {
         mix.id.trim()
     };
@@ -5258,7 +5282,7 @@ fn mix_art(app: &mut App, ui: &mut Ui, th: &Theme, rect: Rect, mix: &Mix, radius
             };
             if i < arts.len() {
                 let key = format!("{}:art:{}", mix.id, i);
-                paint_mix_cell(ui, &mut app.images, rr, title, &key, arts[i], corners);
+                paint_mix_cell(ui, &mut app.images, rr, &title, &key, arts[i], corners);
             } else {
                 let fill = theme::lerp_color(palette[i % palette.len()], th.base, 0.42);
                 painter.rect_filled(rr, corner_radius_from(corners), fill);
@@ -5266,11 +5290,11 @@ fn mix_art(app: &mut App, ui: &mut Ui, th: &Theme, rect: Rect, mix: &Mix, radius
         }
     } else if arts.len() == 1 {
         let key = format!("{}:art", mix.id);
-        widgets::paint_cover(ui, &mut app.images, rect, title, &key, arts[0], radius, hover);
+        widgets::paint_cover(ui, &mut app.images, rect, &title, &key, arts[0], radius, hover);
     } else {
         let category = mix_category_label(mix);
         let label = if category.trim().is_empty() {
-            title
+            title.as_str()
         } else {
             category.as_str()
         };
@@ -5363,7 +5387,7 @@ fn mix_card(
             pos2(rect.left() + pad, rect.top() + ty),
             pos2(rect.right() - pad, rect.top() + ty + 24.0),
         ),
-        mix_display_title(mix),
+        &mix_display_title(mix),
         18.0,
         th.text,
         Align::Min,
@@ -5371,7 +5395,7 @@ fn mix_card(
         true,
     );
     let sy = ty + 24.0;
-    let subtitle = mix.subtitle.trim();
+    let subtitle = mix_display_subtitle(mix);
     if !subtitle.is_empty() {
         draw_row_text(
             ui,
@@ -5379,7 +5403,7 @@ fn mix_card(
                 pos2(rect.left() + pad, rect.top() + sy),
                 pos2(rect.right() - pad, rect.top() + sy + 18.0),
             ),
-            subtitle,
+            &subtitle,
             12.0,
             th.text_dim,
             Align::Min,
@@ -5458,7 +5482,7 @@ fn mix_groups<'a>(mixes: &'a [Mix]) -> Vec<(String, &'static str, Vec<&'a Mix>)>
         .filter(|m| !order.contains(&m.kind.trim()))
         .collect();
     if !extras.is_empty() {
-        groups.push(("extras".to_string(), "Mixes", extras));
+        groups.push(("extras".to_string(), i18n::t("Mixes"), extras));
     }
     groups
 }
@@ -5473,6 +5497,8 @@ fn made_notice_card(
     body: &str,
     action: Option<(&str, &str)>,
 ) -> bool {
+    let title = i18n::t(title);
+    let body = i18n::t(body);
     let has_action = action.is_some();
     let h = if has_action { 178.0 } else { 128.0 };
     let rect = Rect::from_min_size(origin, vec2(w, h));
@@ -5639,8 +5665,8 @@ fn mix_detail_view(app: &mut App, ui: &mut Ui, th: &Theme, origin: Pos2, w: f32,
         return 48.0;
     }
 
-    let title = mix_display_title(mix).to_string();
-    let subtitle = mix.subtitle.trim().to_string();
+    let title = mix_display_title(mix);
+    let subtitle = mix_display_subtitle(mix);
     let category = mix_category_label(mix).to_uppercase();
     let meta = mix_meta(mix);
     let count = mix.songs.len();
@@ -5851,7 +5877,7 @@ fn wrapped_month_name(month: i32) -> &'static str {
 
 fn wrapped_period_label(w: &WrappedState, kind_month: bool) -> String {
     if kind_month {
-        let mn = wrapped_month_name(w.month);
+        let mn = i18n::t(wrapped_month_name(w.month));
         if !mn.is_empty() {
             if w.year > 0 {
                 return format!("{} {}", mn, w.year);
@@ -5869,14 +5895,14 @@ fn wrapped_period_label(w: &WrappedState, kind_month: bool) -> String {
 fn wrapped_listening_time(minutes: i32) -> String {
     let m = minutes.max(0);
     if m < 60 {
-        format!("{} min", m)
+        i18n::tf("{} min", &[&m.to_string()])
     } else {
-        let h = m / 60;
+        let h = (m / 60).to_string();
         let rem = m % 60;
         if rem == 0 {
-            format!("{} h", h)
+            i18n::tf("{} h", &[&h])
         } else {
-            format!("{} h {} min", h, rem)
+            i18n::tf("{} h {} min", &[&h, &rem.to_string()])
         }
     }
 }
@@ -6121,6 +6147,7 @@ fn wrapped_controls(
 }
 
 fn wrapped_draw_fav(ui: &Ui, th: &Theme, x: f32, y: f32, cw: f32, label: &str, value: &str) {
+    let label = i18n::t(label);
     let cw = cw.max(40.0);
     draw_row_text(
         ui,
@@ -6156,7 +6183,7 @@ fn wrapped_hero_panel(ui: &Ui, th: &Theme, origin: Pos2, w: f32, wrapped: &Wrapp
             pos2(panel.left() + pad, panel.top() + 18.0),
             pos2(panel.right() - pad, panel.top() + 34.0),
         ),
-        &"Your listening personality".to_uppercase(),
+        &i18n::t("Your listening personality").to_uppercase(),
         11.0,
         th.muted,
         Align::Min,
@@ -6164,9 +6191,9 @@ fn wrapped_hero_panel(ui: &Ui, th: &Theme, origin: Pos2, w: f32, wrapped: &Wrapp
         false,
     );
     let personality = if wrapped.personality.trim().is_empty() {
-        "The Explorer"
+        i18n::t("The Explorer")
     } else {
-        wrapped.personality.trim()
+        i18n::t(wrapped.personality.trim())
     };
     let max_w = (w - 2.0 * pad).max(10.0);
     let lines = flow_text_wrap(
@@ -6201,7 +6228,7 @@ fn wrapped_hero_panel(ui: &Ui, th: &Theme, origin: Pos2, w: f32, wrapped: &Wrapp
             panel.left() + pad,
             y_fav,
             half,
-            "Favorite genre",
+            i18n::t("Favorite genre"),
             fav_genre,
         );
         wrapped_draw_fav(
@@ -6210,7 +6237,7 @@ fn wrapped_hero_panel(ui: &Ui, th: &Theme, origin: Pos2, w: f32, wrapped: &Wrapp
             panel.left() + pad + half + gap,
             y_fav,
             half,
-            "Favorite artist",
+            i18n::t("Favorite artist"),
             fav_artist,
         );
     } else {
@@ -6221,7 +6248,7 @@ fn wrapped_hero_panel(ui: &Ui, th: &Theme, origin: Pos2, w: f32, wrapped: &Wrapp
             panel.left() + pad,
             y_fav,
             cw,
-            "Favorite genre",
+            i18n::t("Favorite genre"),
             fav_genre,
         );
         wrapped_draw_fav(
@@ -6230,7 +6257,7 @@ fn wrapped_hero_panel(ui: &Ui, th: &Theme, origin: Pos2, w: f32, wrapped: &Wrapp
             panel.left() + pad,
             y_fav + 56.0,
             cw,
-            "Favorite artist",
+            i18n::t("Favorite artist"),
             fav_artist,
         );
     }
@@ -6259,7 +6286,7 @@ fn wrapped_stats_tiles(ui: &Ui, th: &Theme, origin: Pos2, w: f32, items: &[(&str
                 pos2(tile.left() + pad, tile.top() + 12.0),
                 pos2(tile.right() - pad, tile.top() + 32.0),
             ),
-            label,
+            i18n::t(label),
             12.0,
             th.muted,
             Align::Min,
@@ -6359,7 +6386,7 @@ fn wrapped_top_songs_panel(
             false,
         );
         let title = if item.name.trim().is_empty() {
-            "Unknown title"
+            i18n::t("Unknown title")
         } else {
             item.name.trim()
         };
@@ -6374,7 +6401,7 @@ fn wrapped_top_songs_panel(
             true,
         );
         let artist = if item.artist.trim().is_empty() {
-            "Unknown artist"
+            i18n::t("Unknown artist")
         } else {
             item.artist.trim()
         };
@@ -6396,7 +6423,7 @@ fn wrapped_top_songs_panel(
         draw_row_text(
             ui,
             Rect::from_min_max(pos2(plays_x, row_top), pos2(time_x - 8.0, row_top + row_h)),
-            &format!("{} plays", item.plays),
+            &i18n::tf("{} plays", &[&item.plays.to_string()]),
             12.0,
             th.text_dim,
             Align::Max,
@@ -6472,7 +6499,7 @@ fn wrapped_top_artists_panel(
         let cover_x = rank_w;
         let cover_y = (row_h - cover_size) / 2.0;
         let name = if item.name.trim().is_empty() {
-            "Unknown artist".to_string()
+            i18n::t("Unknown artist").to_string()
         } else {
             item.name.trim().to_string()
         };
@@ -6530,7 +6557,7 @@ fn wrapped_top_artists_panel(
         draw_row_text(
             ui,
             Rect::from_min_max(pos2(plays_x, row_top), pos2(time_x - 8.0, row_top + row_h)),
-            &format!("{} plays", item.plays),
+            &i18n::tf("{} plays", &[&item.plays.to_string()]),
             12.0,
             th.text_dim,
             Align::Max,
@@ -6609,12 +6636,12 @@ fn wrapped_top_albums_panel(
         let cover_x = rank_w;
         let cover_y = (row_h - cover_size) / 2.0;
         let name = if item.name.trim().is_empty() {
-            "Unknown album".to_string()
+            i18n::t("Unknown album").to_string()
         } else {
             item.name.trim().to_string()
         };
         let artist = if item.artist.trim().is_empty() {
-            "Unknown artist".to_string()
+            i18n::t("Unknown artist").to_string()
         } else {
             item.artist.trim().to_string()
         };
@@ -6688,7 +6715,7 @@ fn wrapped_top_albums_panel(
         draw_row_text(
             ui,
             Rect::from_min_max(pos2(plays_x, row_top), pos2(time_x - 8.0, row_top + row_h)),
-            &format!("{} plays", item.plays),
+            &i18n::tf("{} plays", &[&item.plays.to_string()]),
             12.0,
             th.text_dim,
             Align::Max,
@@ -6765,7 +6792,7 @@ fn wrapped_top_genres_panel(
             false,
         );
         let name = if item.name.trim().is_empty() {
-            "Unknown genre"
+            i18n::t("Unknown genre")
         } else {
             item.name.trim()
         };
@@ -6782,7 +6809,7 @@ fn wrapped_top_genres_panel(
         draw_row_text(
             ui,
             Rect::from_min_max(pos2(plays_x, row_top), pos2(time_x - 8.0, row_top + row_h)),
-            &format!("{} plays", item.plays),
+            &i18n::tf("{} plays", &[&item.plays.to_string()]),
             12.0,
             th.text_dim,
             Align::Max,
@@ -6817,7 +6844,7 @@ fn wrapped_empty_card(ui: &mut Ui, th: &Theme, origin: Pos2, w: f32) -> f32 {
             pos2(rect.left() + pad, rect.top() + 28.0),
             pos2(rect.right() - pad, rect.top() + 54.0),
         ),
-        "No listening history for this period yet.",
+        i18n::t("No listening history for this period yet."),
         18.0,
         th.text,
         Align::Min,
@@ -6830,7 +6857,7 @@ fn wrapped_empty_card(ui: &mut Ui, th: &Theme, origin: Pos2, w: f32) -> f32 {
             pos2(rect.left() + pad, rect.top() + 62.0),
             pos2(rect.right() - pad, rect.bottom() - 18.0),
         ),
-        "Play some music and come back later.",
+        i18n::t("Play some music and come back later."),
         widgets::font(14.0),
         th.text_dim,
         Align2::LEFT_TOP,
@@ -6846,9 +6873,9 @@ fn draw_wrapped(app: &mut App, ui: &mut Ui, rect: Rect, th: &Theme, sc: f32) {
         let mut y = start_y;
         let kind_month = wrapped.kind == "month";
         let subtitle = if kind_month {
-            "Your listening month in review"
+            i18n::t("Your listening month in review")
         } else {
-            "Your listening year in review"
+            i18n::t("Your listening year in review")
         };
         let header_h = draw_page_header(ui, x, y, w, "Wrapped", subtitle, th);
         y += header_h + 16.0;
@@ -6949,7 +6976,7 @@ fn draw_wrapped(app: &mut App, ui: &mut Ui, rect: Rect, th: &Theme, sc: f32) {
             draw_top_heading(
                 ui,
                 Rect::from_min_size(pos2(x, y), vec2(w.max(10.0), title_h.max(1.0))),
-                "Top songs",
+                i18n::t("Top songs"),
                 52.0,
                 th.text,
                 Align::Min,
@@ -6964,7 +6991,7 @@ fn draw_wrapped(app: &mut App, ui: &mut Ui, rect: Rect, th: &Theme, sc: f32) {
             draw_top_heading(
                 ui,
                 Rect::from_min_size(pos2(x, y), vec2(w.max(10.0), title_h.max(1.0))),
-                "Top artists",
+                i18n::t("Top artists"),
                 52.0,
                 th.text,
                 Align::Min,
@@ -6980,7 +7007,7 @@ fn draw_wrapped(app: &mut App, ui: &mut Ui, rect: Rect, th: &Theme, sc: f32) {
             draw_top_heading(
                 ui,
                 Rect::from_min_size(pos2(x, y), vec2(w.max(10.0), title_h.max(1.0))),
-                "Top albums",
+                i18n::t("Top albums"),
                 52.0,
                 th.text,
                 Align::Min,
@@ -6995,7 +7022,7 @@ fn draw_wrapped(app: &mut App, ui: &mut Ui, rect: Rect, th: &Theme, sc: f32) {
             draw_top_heading(
                 ui,
                 Rect::from_min_size(pos2(x, y), vec2(w.max(10.0), title_h.max(1.0))),
-                "Top genres",
+                i18n::t("Top genres"),
                 52.0,
                 th.text,
                 Align::Min,
@@ -7013,12 +7040,12 @@ fn draw_wrapped(app: &mut App, ui: &mut Ui, rect: Rect, th: &Theme, sc: f32) {
 // ---------------------------------------------------------------------------
 
 fn radar_type_label(kind: &str) -> &'static str {
-    match kind.trim().to_lowercase().as_str() {
+    i18n::t(match kind.trim().to_lowercase().as_str() {
         "single" => "Single",
         "ep" => "EP",
         "compile" => "Compilation",
         _ => "Album",
-    }
+    })
 }
 
 fn radar_date_label(released: &str, with_year: bool) -> String {
@@ -7030,7 +7057,7 @@ fn radar_date_label(released: &str, with_year: bool) -> String {
             parts[1].parse::<i32>(),
             parts[2].parse::<i32>(),
         ) {
-            let mn = wrapped_month_name(m);
+            let mn = i18n::t(wrapped_month_name(m));
             if !mn.is_empty() {
                 if with_year {
                     return format!("{} {} {}", d, mn, y);
@@ -7061,7 +7088,7 @@ fn radar_details_line(release: &RadarRelease) -> String {
         radar_date_label(&release.released, false),
     ];
     if release.lacking > 0 {
-        parts.push(format!("{} to get", release.lacking));
+        parts.push(i18n::nto_get(release.lacking.max(0) as usize));
     }
     parts.join(" · ")
 }
@@ -7076,11 +7103,11 @@ fn radar_meta_line(release: &RadarRelease, tracks: &[RadarTrack]) -> String {
         let seconds: i64 = tracks.iter().map(|t| t.duration.max(0) as i64).sum();
         if seconds > 0 {
             let mins = (seconds / 60).max(1);
-            parts.push(format!("{} min", mins));
+            parts.push(i18n::tf("{} min", &[&mins.to_string()]));
         }
     }
     if release.lacking > 0 {
-        parts.push(format!("{} to get", release.lacking));
+        parts.push(i18n::nto_get(release.lacking.max(0) as usize));
     }
     parts.join(" · ")
 }
@@ -7129,11 +7156,7 @@ fn radar_is_by(release: &RadarRelease, name: &str) -> bool {
 }
 
 fn releases_label(n: usize) -> String {
-    if n == 1 {
-        "1 release".to_string()
-    } else {
-        format!("{} releases", n)
-    }
+    i18n::nreleases(n)
 }
 
 fn draw_radar_trail_check(ui: &Ui, trail: Rect, color: Color32) {
@@ -7161,6 +7184,8 @@ fn radar_message_card(
     title: &str,
     note: &str,
 ) -> f32 {
+    let title = i18n::t(title);
+    let note = i18n::t(note);
     let h = if w < 480.0 { 150.0 } else { 118.0 };
     let rect = Rect::from_min_size(origin, vec2(w, h));
     theme::glass_panel(ui.painter(), rect, 16.0, th);
@@ -7200,7 +7225,7 @@ fn radar_off_body(app: &mut App, ui: &mut Ui, th: &Theme, origin: Pos2, w: f32) 
         origin.y,
         w,
         "Radar",
-        "New releases from your artists",
+        i18n::t("New releases from your artists"),
         th,
     );
     let y = origin.y + header_h + 16.0;
@@ -7226,7 +7251,7 @@ fn radar_off_body(app: &mut App, ui: &mut Ui, th: &Theme, origin: Pos2, w: f32) 
             pos2(rect.left() + pad + 30.0, rect.top() + 16.0),
             pos2(rect.right() - pad, rect.top() + 46.0),
         ),
-        "Radar is off",
+        i18n::t("Radar is off"),
         18.0,
         th.text,
         Align::Min,
@@ -7244,7 +7269,7 @@ fn radar_off_body(app: &mut App, ui: &mut Ui, th: &Theme, origin: Pos2, w: f32) 
             pos2(rect.left() + pad, rect.top() + 52.0),
             pos2(rect.left() + pad + note_w, rect.bottom() - 12.0),
         ),
-        "Turn it on in Settings → Release Radar to find new releases from your artists.",
+        i18n::t("Turn it on in Settings → Release Radar to find new releases from your artists."),
         widgets::font(14.0),
         th.text_dim,
         Align2::LEFT_TOP,
@@ -7322,7 +7347,7 @@ fn radar_release_list_panel(
             Vec2::splat(cover_size),
         );
         let title = if release.title.trim().is_empty() {
-            "Unknown album".to_string()
+            i18n::t("Unknown album").to_string()
         } else {
             release.title.trim().to_string()
         };
@@ -7414,7 +7439,7 @@ fn play_radar_previews(app: &mut App, shuffle: bool) {
         }
     }
     if songs.is_empty() {
-        app.set_note("No previews available yet.".to_string());
+        app.set_note(i18n::t("No previews available yet.").to_string());
         return;
     }
     app.play_list(&songs, 0, shuffle);
@@ -7439,7 +7464,7 @@ fn radar_list_body(
         "Radar",
         "New releases from your artists",
         "radar:refresh",
-        "Refresh",
+        i18n::t("Refresh"),
         Some("repeat"),
         15.0,
         15.0,
@@ -7597,7 +7622,7 @@ fn radar_track_list_panel(
         );
         let text_right = ix + inner_w - trail_w - 6.0;
         let title = if track.title.trim().is_empty() {
-            "Unknown title".to_string()
+            i18n::t("Unknown title").to_string()
         } else {
             track.title.trim().to_string()
         };
@@ -7665,7 +7690,7 @@ fn radar_track_list_panel(
     if let Some(idx) = clicked_idx {
         if idx < tracks.len() {
             if !radar_preview_ok(&tracks[idx].preview) {
-                app.set_note("No preview for this song.".to_string());
+                app.set_note(i18n::t("No preview for this song.").to_string());
             } else if idx < songs.len() {
                 app.play_list(songs, idx, false);
             }
@@ -7717,7 +7742,7 @@ fn radar_release_body(
         cover_size = w.max(1.0);
     }
     let title = if release.title.trim().is_empty() {
-        "Unknown album".to_string()
+        i18n::t("Unknown album").to_string()
     } else {
         release.title.trim().to_string()
     };
@@ -7891,7 +7916,7 @@ fn radar_release_body(
         let h = radar_track_list_panel(app, ui, th, pos2(x, y), w, release, &tracks, &all_songs);
         y += h;
     } else if loading {
-        let h = radar_message_card(ui, th, pos2(x, y), w, "Loading tracks...", &byline);
+        let h = radar_message_card(ui, th, pos2(x, y), w, i18n::t("Loading tracks..."), &byline);
         y += h;
     } else if !err_text.is_empty() {
         let retry = draw_error_banner(app, ui, th, pos2(x, y), w, &err_text, "Try again");
@@ -7901,7 +7926,7 @@ fn radar_release_body(
             app.ensure_radar_tracks(&release.id);
         }
     } else {
-        let h = radar_message_card(ui, th, pos2(x, y), w, "Loading tracks...", &byline);
+        let h = radar_message_card(ui, th, pos2(x, y), w, i18n::t("Loading tracks..."), &byline);
         y += h;
     }
     y - origin.y

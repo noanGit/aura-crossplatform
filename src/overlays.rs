@@ -13,6 +13,7 @@ use eframe::egui::{
     Rect, Response, RichText, Sense, Stroke, Ui, Vec2,
 };
 
+use crate::i18n;
 use crate::images::{IconColor, ImageCache};
 use crate::model::{
     Album, Artist, LyricLine, Song, default_cover_colors, format_bytes, format_duration, normalize_stream_quality,
@@ -176,6 +177,7 @@ fn paint_layout_text(
 /// Paints unwrapped text with its top-left corner at `pos` (like Go's
 /// `drawTextFlow` at a fixed origin). Returns the galley size.
 fn paint_top_text(ui: &Ui, pos: Pos2, text: &str, font_id: FontId, color: Color32) -> Vec2 {
+    let text = i18n::t(text);
     let painter = ui.painter().with_clip_rect(ui.clip_rect());
     let galley = painter.layout_no_wrap(text.to_string(), font_id, color);
     let size = galley.size();
@@ -671,7 +673,7 @@ fn np_artwork(
     let (title, artist, cover_title, cover_key, cover_id) = match song {
         Some(s) => {
             let title = if s.title.trim().is_empty() {
-                "Unknown title".to_string()
+                i18n::t("Unknown title").to_string()
             } else {
                 s.title.clone()
             };
@@ -689,7 +691,7 @@ fn np_artwork(
             (title, artist, ctitle, key, s.cover_id())
         }
         None => (
-            "Nothing playing".to_string(),
+            i18n::t("Nothing playing").to_string(),
             String::new(),
             "Aurora".to_string(),
             "Aurora".to_string(),
@@ -882,9 +884,9 @@ fn np_lyrics(
     let line_count = app.lyrics.doc.lines.len();
     if line_count == 0 {
         // Empty state: quote bubble + message + Try again.
-        let mut status = app.lyrics.message.trim().to_string();
+        let mut status = i18n::t(app.lyrics.message.trim()).to_string();
         if status.is_empty() {
-            status = "No lyrics for this song".to_string();
+            status = i18n::t("No lyrics for this song").to_string();
         }
         let icon_size = 26.0_f32;
         let max_text_w = (right.width() - 80.0).max(120.0);
@@ -900,7 +902,7 @@ fn np_lyrics(
         mjob.halign = Align::Center;
         mjob.wrap.max_rows = 4;
         let status_sz = painter.layout_job(mjob).size();
-        let retry_label = "Try again";
+        let retry_label = i18n::t("Try again");
         let retry_sz = widgets::text_size(ui, retry_label, widgets::font(12.0));
         let gap = 8.0_f32;
         let btn_h = retry_sz.y + 8.0;
@@ -983,10 +985,17 @@ fn np_lyrics(
     let inner_w = (sheet_w - 2.0 * pad_x).max(60.0);
     let focus = if timed { active.min(n.saturating_sub(1)) } else { 0 };
 
+    let show_translations = app.cfg.translate_lyrics;
+    let translations = app.lyrics.translation.clone();
+    let trans_size = (line_size * 0.42).clamp(16.0, 28.0);
+    let trans_font = widgets::font(trans_size);
+    let trans_gap = 10.0_f32;
+
     // Measure every line at the full active size with real Go Bold metrics.
     // Keep the row breaks so scaling the active line never reflows mid-animation.
     let body_font = overlay_bold(ctx, line_size);
     let mut heights = Vec::with_capacity(n);
+    let mut row_heights = Vec::with_capacity(n);
     let mut row_groups: Vec<Vec<(String, f32)>> = Vec::with_capacity(n);
     for row in rows.iter() {
         let txt = row.text.clone();
@@ -999,31 +1008,48 @@ fn np_lyrics(
         let g = painter.layout_job(job);
         heights.push(g.size().y.max(line_size));
         row_groups.push(np_lyric_rows(&g, &txt));
+        let translation = if show_translations {
+            translations.get(&txt).filter(|v| !v.is_empty())
+        } else {
+            None
+        };
+        let trans_h = translation
+            .map(|tr| {
+                painter
+                    .layout(tr.clone(), trans_font.clone(), Color32::WHITE, inner_w)
+                    .size()
+                    .y
+                    + trans_gap
+            })
+            .unwrap_or(0.0);
+        row_heights.push(heights[heights.len() - 1] + trans_h);
     }
     let mut offsets = Vec::with_capacity(n + 1);
     offsets.push(0.0_f32);
     for i in 0..n {
-        offsets.push(offsets[i] + heights[i] + spacing);
+        offsets.push(offsets[i] + row_heights[i] + spacing);
     }
     let top_spacer = h * 0.42;
     let bottom_spacer = h * 0.55;
     let content_h = top_spacer + offsets[n] + bottom_spacer;
     let max_off = (content_h - h).max(0.0);
     let target_off = if timed {
-        (top_spacer + offsets[focus] + heights[focus] / 2.0 - h / 2.0).clamp(0.0, max_off)
+        (top_spacer + offsets[focus] + row_heights[focus] / 2.0 - h / 2.0).clamp(0.0, max_off)
     } else {
         0.0
     };
 
     let sig = format!(
-        "{}|{}|{}|{}|{}|{}|{}",
+        "{}|{}|{}|{}|{}|{}|{}|{}|{}",
         track_key,
         doc_title,
         doc_artist,
         n,
         inner_w.round() as i32,
         if timed { 1 } else { 0 },
-        if overlay_fonts_ready(ctx) { 1 } else { 0 }
+        if overlay_fonts_ready(ctx) { 1 } else { 0 },
+        if show_translations { 1 } else { 0 },
+        translations.len()
     );
     let time = ctx.input(|i| i.time);
     let state_id = Id::new("aura_np_lyric_state");
@@ -1145,11 +1171,17 @@ fn np_lyrics(
     for i in 0..n {
         let line_top = top_spacer + offsets[i] - offset_used;
         let lh = heights[i];
-        if line_top + lh < -spacing * 2.0 || line_top > h + spacing * 2.0 {
+        let row_h = row_heights[i];
+        if line_top + row_h < -spacing * 2.0 || line_top > h + spacing * 2.0 {
             continue;
         }
         let row = &rows[i];
         let text = row.text.clone();
+        let trans_txt = if show_translations {
+            translations.get(&text).filter(|v| !v.is_empty()).cloned()
+        } else {
+            None
+        };
         let cy = line_top + lh / 2.0;
         let edge = edge_fade_mask(cy, h, fade_h);
 
@@ -1261,6 +1293,21 @@ fn np_lyrics(
                         ry += row_h * scale;
                     }
                 }
+                if let Some(tr) = trans_txt.as_ref() {
+                    let trans_op = (op * 0.62).clamp(0.0, 1.0);
+                    let tcol = Color32::from_rgba_unmultiplied(
+                        255,
+                        255,
+                        255,
+                        (trans_op * 255.0).round().clamp(0.0, 255.0) as u8,
+                    );
+                    let galley = sheet_painter.layout(tr.clone(), trans_font.clone(), tcol, inner_w);
+                    sheet_painter.galley(
+                        Pos2::new(gx, screen_top + lh + trans_gap),
+                        galley,
+                        tcol,
+                    );
+                }
             }
             // Click-to-seek on the line box (a pause marker seeks to the next line).
             let seek_time = match row.kind {
@@ -1269,7 +1316,7 @@ fn np_lyrics(
             };
             let row_rect = Rect::from_min_size(
                 Pos2::new(sheet_rect.min.x + pad_x, screen_top),
-                Vec2::new(inner_w, lh),
+                Vec2::new(inner_w, row_h),
             );
             if drawable && row_rect.max.y > sheet_rect.min.y && row_rect.min.y < sheet_rect.max.y {
                 let resp = ui.interact(
@@ -1292,6 +1339,21 @@ fn np_lyrics(
                 let galley = sheet_painter.layout(text, overlay_bold(ctx, line_size), col, inner_w);
                 let pos = Pos2::new(sheet_rect.min.x + pad_x, sheet_rect.min.y + line_top);
                 sheet_painter.galley(pos, galley, col);
+                if let Some(tr) = trans_txt.as_ref() {
+                    let trans_op = (op * 0.62).clamp(0.0, 1.0);
+                    let tcol = Color32::from_rgba_unmultiplied(
+                        255,
+                        255,
+                        255,
+                        (trans_op * 255.0).round().clamp(0.0, 255.0) as u8,
+                    );
+                    let galley = sheet_painter.layout(tr.clone(), trans_font.clone(), tcol, inner_w);
+                    sheet_painter.galley(
+                        Pos2::new(sheet_rect.min.x + pad_x, sheet_rect.min.y + line_top + lh + trans_gap),
+                        galley,
+                        tcol,
+                    );
+                }
             }
         }
     }
@@ -1300,7 +1362,7 @@ fn np_lyrics(
     }
 
     // Reload pill at the bottom-right of the lyrics column.
-    let label = "Reload";
+    let label = i18n::t("Reload");
     let label_font = widgets::font(11.0);
     let sz = widgets::text_size(ui, label, label_font.clone());
     let icon_size = 11.0_f32;
@@ -1375,9 +1437,10 @@ fn menu_item(
     label: impl Into<String>,
     act: impl FnMut(&mut App) + 'static,
 ) -> MenuRow {
+    let label: String = label.into();
     MenuRow::Item {
         icon: if icon.is_empty() { None } else { Some(icon) },
-        label: label.into(),
+        label: i18n::t(&label).to_string(),
         accent: false,
         status: false,
         act: Some(Box::new(act)),
@@ -1385,9 +1448,10 @@ fn menu_item(
 }
 
 fn menu_status(icon: &'static str, label: impl Into<String>) -> MenuRow {
+    let label: String = label.into();
     MenuRow::Item {
         icon: if icon.is_empty() { None } else { Some(icon) },
-        label: label.into(),
+        label: i18n::t(&label).to_string(),
         accent: false,
         status: true,
         act: None,
@@ -1708,7 +1772,7 @@ fn popup_menu(
                                     widgets::paint_text(
                                         ui,
                                         label_rect,
-                                        "Rating",
+                                        i18n::t("Rating"),
                                         widgets::font(13.0),
                                         theme.text,
                                         Align2::LEFT_CENTER,
@@ -2002,22 +2066,22 @@ fn universal_share_url(query: &str) -> String {
 fn copy_song_link(app: &mut App, song: &Song, ctx: &egui::Context) {
     let query = song_share_query(song);
     if query.is_empty() {
-        app.set_note("No link found for this song".to_string());
+        app.set_note(i18n::t("No link found for this song").to_string());
         return;
     }
     let url = universal_share_url(&query);
     if url.is_empty() {
-        app.set_note("No link found for this song".to_string());
+        app.set_note(i18n::t("No link found for this song").to_string());
     } else {
         ctx.copy_text(url);
-        app.set_note("Link copied".to_string());
+        app.set_note(i18n::t("Link copied").to_string());
     }
 }
 
 fn show_in_folder(app: &mut App, path: &str) {
     let path = path.trim();
     if path.is_empty() {
-        app.set_note("File path is unavailable.".to_string());
+        app.set_note(i18n::t("File path is unavailable.").to_string());
         return;
     }
     app.set_note(path.to_string());
@@ -2438,7 +2502,7 @@ fn server_menu_overlay(
                             Pos2::new(row.min.x + pw - 104.0, row.min.y),
                             Pos2::new(row.min.x + pw - 20.0, row.max.y),
                         ),
-                        "Active",
+                        i18n::t("Active"),
                         overlay_bold(ctx, 11.0),
                         accent,
                         Align2::RIGHT_CENTER,
@@ -2508,7 +2572,7 @@ fn server_menu_overlay(
                         Pos2::new(row.min.x + 34.0, row.min.y),
                         Pos2::new(row.max.x - 16.0, row.max.y),
                     ),
-                    "Refresh Server",
+                    i18n::t("Refresh Server"),
                     widgets::font(13.0),
                     theme.text,
                     Align2::LEFT_CENTER,
@@ -2538,7 +2602,7 @@ fn server_menu_overlay(
                         Pos2::new(row.min.x + 10.0, row.min.y),
                         Pos2::new(row.max.x - 16.0, row.max.y),
                     ),
-                    "Manage servers...",
+                    i18n::t("Manage servers..."),
                     widgets::font(13.0),
                     theme.text,
                     Align2::LEFT_CENTER,
@@ -2580,7 +2644,7 @@ fn server_menu_overlay(
                         Pos2::new(row.min.x + 10.0, row.min.y),
                         Pos2::new(row.min.x + row_w - 62.0, row.max.y),
                     ),
-                    "Incognito Mode",
+                    i18n::t("Incognito Mode"),
                     widgets::font(13.0),
                     if incognito { accent } else { theme.text },
                     Align2::LEFT_CENTER,
@@ -2691,6 +2755,7 @@ fn modal_button(
     font_size: f32,
     theme: &Theme,
 ) -> bool {
+    let label = i18n::t(label);
     let sense = if enabled {
         Sense::click()
     } else {
@@ -2775,6 +2840,7 @@ fn text_input(
     hint: &str,
     theme: &Theme,
 ) -> Response {
+    let hint = i18n::t(hint);
     let focused = ui.ctx().memory(|m| m.has_focus(widget_id));
     let p = ui.painter().clone();
     theme::gradient_rrect(
@@ -2838,7 +2904,7 @@ fn paragraph_max(
     align: Align,
     max_rows: usize,
 ) {
-    let _ = paint_layout_text(ui, rect, text, font_id, color, align, max_rows, false);
+    let _ = paint_layout_text(ui, rect, i18n::t(text), font_id, color, align, max_rows, false);
 }
 
 // ----- Track Info modal -----------------------------------------------------
@@ -2877,34 +2943,34 @@ fn track_info_playback_format(app: &App, song: &Song) -> String {
     }
     let upper = suffix.to_uppercase();
     match suffix.as_str() {
-        "ogg" | "opus" | "wma" => format!("MP3 (Auto-transcoded from {})", upper),
+        "ogg" | "opus" | "wma" => i18n::tf("MP3 (Auto-transcoded from {})", &[&upper]),
         "flac" | "alac" => {
             let (_, bitrate) = normalize_stream_quality(&app.cfg.stream_quality);
             if bitrate > 0 {
-                format!(
+                i18n::tf(
                     "MP3 {} kbps (Transcoded from {})",
-                    bitrate, upper
+                    &[&bitrate.to_string(), &upper],
                 )
             } else {
-                format!("{} (Original)", upper)
+                i18n::tf("{} (Original)", &[&upper])
             }
         }
-        _ => format!("{} (Original)", upper),
+        _ => i18n::tf("{} (Original)", &[&upper]),
     }
 }
 
 fn build_track_info_groups(app: &App, song: &Song) -> Vec<TrackInfoGroup> {
     let mut title = song.title.trim().to_string();
     if title.is_empty() {
-        title = "Unknown title".to_string();
+        title = i18n::t("Unknown title").to_string();
     }
     let mut artist = track_info_artist(song);
     if artist.is_empty() {
-        artist = "Unknown artist".to_string();
+        artist = i18n::t("Unknown artist").to_string();
     }
     let mut album = song.album.trim().to_string();
     if album.is_empty() {
-        album = "Unknown album".to_string();
+        album = i18n::t("Unknown album").to_string();
     }
     let duration = if song.duration > 0 {
         format_duration(song.duration as i64)
@@ -3011,7 +3077,7 @@ fn build_track_info_groups(app: &App, song: &Song) -> Vec<TrackInfoGroup> {
     if song.bit_rate > 0 {
         file_rows.push(TrackInfoRow {
             label: "Bitrate",
-            value: format!("{} kbps", song.bit_rate),
+            value: i18n::tf("{} kbps", &[&song.bit_rate.to_string()]),
             wrap: false,
         });
     }
@@ -3111,13 +3177,13 @@ fn track_info_modal(app: &mut App, ctx: &egui::Context, theme: &Theme, screen: R
             );
 
             let title = if song.title.trim().is_empty() {
-                "Unknown title".to_string()
+                i18n::t("Unknown title").to_string()
             } else {
                 song.title.clone()
             };
             let mut artist = track_info_artist(&song);
             if artist.is_empty() {
-                artist = "Unknown artist".to_string();
+                artist = i18n::t("Unknown artist").to_string();
             }
 
             let header_y = panel.min.y + pad + 40.0;
@@ -3211,7 +3277,7 @@ fn track_info_modal(app: &mut App, ctx: &egui::Context, theme: &Theme, screen: R
                                 widgets::paint_text(
                                     ui,
                                     sec_rect,
-                                    &group.title.to_uppercase(),
+                                    &i18n::t(group.title).to_uppercase(),
                                     overlay_bold(ctx, 10.0),
                                     theme.faint,
                                     Align2::LEFT_CENTER,
@@ -3286,7 +3352,7 @@ fn track_info_modal(app: &mut App, ctx: &egui::Context, theme: &Theme, screen: R
                                                 r.min,
                                                 Pos2::new(r.min.x + label_w, r.max.y),
                                             ),
-                                            row.label,
+                                            i18n::t(row.label),
                                             widgets::font(12.0),
                                             theme.text_dim,
                                             Align2::LEFT_CENTER,
@@ -3577,7 +3643,7 @@ fn draw_share_row(
                 Pos2::new(row_rect.max.x - 108.0, row_rect.min.y),
                 Pos2::new(row_rect.max.x - 16.0, row_rect.max.y),
             ),
-            "Not available",
+            i18n::t("Not available"),
             widgets::font(12.0),
             sub_col,
             Align2::RIGHT_CENTER,
@@ -3591,7 +3657,7 @@ fn draw_share_row(
             Pos2::new(text_left, row_rect.min.y + 8.0),
             Pos2::new(text_right, row_rect.min.y + 31.0),
         ),
-        plat.name,
+        i18n::t(plat.name),
         widgets::font(14.0),
         name_col,
         Align2::LEFT_CENTER,
@@ -3603,7 +3669,7 @@ fn draw_share_row(
             Pos2::new(text_left, row_rect.min.y + 29.0),
             Pos2::new(text_right, row_rect.min.y + 49.0),
         ),
-        "Opens a search",
+        i18n::t("Opens a search"),
         widgets::font(11.0),
         sub_col,
         Align2::LEFT_CENTER,
@@ -3623,7 +3689,7 @@ fn draw_share_row(
     draw_copy_icon(&p, ci_icon, is_copied, theme.accent, theme);
     if copy_resp.clicked() {
         ui.ctx().copy_text(plat.url.clone());
-        app.set_note("Link copied".to_string());
+        app.set_note(i18n::t("Link copied").to_string());
         *copied_now = plat.key.to_string();
         ui.data_mut(|d| d.insert_temp(copied_id, (*copied_now).clone()));
     } else if row_resp.clicked() && !disabled {
@@ -3641,7 +3707,7 @@ fn share_modal(
     let (title, subtitle, query, include_universal, target_key) = match target {
         MenuTarget::ShareTrack(song) => {
             let t = if song.title.trim().is_empty() {
-                "Unknown title".to_string()
+                i18n::t("Unknown title").to_string()
             } else {
                 song.title.clone()
             };
@@ -3651,7 +3717,7 @@ fn share_modal(
         }
         MenuTarget::ShareAlbum(album) => {
             let t = if album.name.trim().is_empty() {
-                "Unknown album".to_string()
+                i18n::t("Unknown album").to_string()
             } else {
                 album.name.clone()
             };
@@ -3661,7 +3727,7 @@ fn share_modal(
         }
         MenuTarget::ShareArtist(artist) => {
             let t = if artist.name.trim().is_empty() {
-                "Unknown artist".to_string()
+                i18n::t("Unknown artist").to_string()
             } else {
                 artist.name.clone()
             };
@@ -3669,7 +3735,7 @@ fn share_modal(
             (t, String::new(), q, false, format!("artist:{}", artist.id))
         }
         _ => (
-            "Unknown".to_string(),
+            i18n::t("Unknown").to_string(),
             String::new(),
             String::new(),
             false,
@@ -3708,7 +3774,7 @@ fn share_modal(
                     Pos2::new(panel.min.x + pad, panel.min.y),
                     Vec2::new(panel.width() - 2.0 * pad, 40.0),
                 ),
-                "Share",
+                i18n::t("Share"),
                 overlay_bold(ctx, 18.0),
                 theme.text,
                 Align2::CENTER_CENTER,
@@ -3847,12 +3913,12 @@ fn add_to_playlist_modal(
                 theme.text,
             );
             let song_title = if song.title.trim().is_empty() {
-                "Unknown title".to_string()
+                i18n::t("Unknown title").to_string()
             } else {
                 song.title.clone()
             };
             let song_artist = if song.artist.trim().is_empty() {
-                "Unknown artist".to_string()
+                i18n::t("Unknown artist").to_string()
             } else {
                 song.artist.clone()
             };
@@ -3894,7 +3960,7 @@ fn add_to_playlist_modal(
                                     Pos2::new(r.min.x + 8.0, r.min.y + 10.0),
                                     Vec2::new((cw - 16.0).max(20.0), 42.0),
                                 ),
-                                "No playlists found.",
+                                i18n::t("No playlists found."),
                                 widgets::font(13.0),
                                 theme.text_dim,
                                 Align2::LEFT_TOP,
@@ -3918,7 +3984,7 @@ fn add_to_playlist_modal(
                                 );
                             }
                             let pl_name = if pl.name.trim().is_empty() {
-                                "Playlist".to_string()
+                                i18n::t("Playlist").to_string()
                             } else {
                                 pl.name.clone()
                             };
@@ -3935,8 +4001,7 @@ fn add_to_playlist_modal(
                                 true,
                             );
                             let count = pl.song_count;
-                            let count_label =
-                                format!("{} {}", count, if count == 1 { "song" } else { "songs" });
+                            let count_label = i18n::nsongs(count.max(0) as usize);
                             widgets::paint_text(
                                 ui,
                                 Rect::from_min_max(
@@ -4154,7 +4219,7 @@ fn delete_playlist_modal(
 ) {
     let id = id.to_string();
     let name = if name.trim().is_empty() {
-        "Playlist".to_string()
+        i18n::t("Playlist").to_string()
     } else {
         name.to_string()
     };
@@ -4176,9 +4241,9 @@ fn delete_playlist_modal(
                 widgets::heading_font(32.0),
                 theme.text,
             );
-            let body = format!(
+            let body = i18n::tf(
                 "Are you sure you want to delete \"{}\"? This cannot be undone.",
-                name
+                &[&name],
             );
             let body_rect = Rect::from_min_max(
                 Pos2::new(panel.min.x + pad, panel.min.y + pad + 52.0),
@@ -4241,7 +4306,7 @@ fn delete_playlist_modal(
 
 fn pitch_semitone_label(semitones: i32) -> String {
     if semitones == 0 {
-        "Pitch".to_string()
+        i18n::t("Pitch").to_string()
     } else {
         format!("{:+}", semitones)
     }
@@ -4347,7 +4412,7 @@ fn tuner_popup(
             widgets::paint_text(
                 ui,
                 title_rect,
-                "Pitch",
+                i18n::t("Pitch"),
                 overlay_bold(ctx, 16.0),
                 theme.text,
                 Align2::LEFT_CENTER,
@@ -4372,7 +4437,7 @@ fn tuner_popup(
             let _ = paint_layout_text(
                 ui,
                 desc_rect,
-                "Speed and pitch change together. Resets on the next track.",
+                i18n::t("Speed and pitch change together. Resets on the next track."),
                 widgets::font(12.0),
                 theme.text_dim,
                 Align::LEFT,
@@ -4525,7 +4590,7 @@ pub fn draw_update_modal(app: &mut App, ui: &mut egui::Ui, rect: Rect) {
                     Pos2::new(panel.min.x + pad, panel.min.y + pad),
                     Vec2::new((panel.width() - 2.0 * pad).max(40.0), 42.0),
                 ),
-                "Update Available",
+                i18n::t("Update Available"),
                 widgets::heading_font(34.0),
                 theme.text,
                 Align2::LEFT_CENTER,
@@ -4539,15 +4604,17 @@ pub fn draw_update_modal(app: &mut App, ui: &mut egui::Ui, rect: Rect) {
                 by - 18.0
             };
             let (body, body_col) = if !err.is_empty() {
-                (format!("Update failed: {}", err), theme.text)
+                (i18n::tf("Update failed: {}", &[&err]), theme.text)
             } else if downloading {
-                (format!("Downloading update... {}%", progress), theme.text_dim)
+                (
+                    i18n::tf("Downloading update... {}%", &[&progress.to_string()]),
+                    theme.text_dim,
+                )
             } else {
                 (
-                    format!(
+                    i18n::tf(
                         "A new version of Aurora is available: v{} (current: v{}). Download it now? Aurora will restart after installing.",
-                        rel.version,
-                        crate::model::APP_VERSION
+                        &[&rel.version, crate::model::APP_VERSION],
                     ),
                     theme.text_dim,
                 )
@@ -4587,7 +4654,7 @@ pub fn draw_update_modal(app: &mut App, ui: &mut egui::Ui, rect: Rect) {
                     Pos2::new(panel.max.x - pad - bw, by),
                     Vec2::new(bw, btn_h),
                 );
-                let label = format!("Downloading... {}%", progress);
+                let label = i18n::tf("Downloading... {}%", &[&progress.to_string()]);
                 let _ = modal_button(
                     ui,
                     Id::new("aura_update_downloading"),

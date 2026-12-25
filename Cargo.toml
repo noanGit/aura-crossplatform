@@ -1,6 +1,6 @@
 [package]
 name = "aurora"
-version = "0.6.5-egui"
+version = "0.7.0-egui"
 edition = "2024"
 description = "Aurora. Based on Aura. An unofficial cross-platform Rust + egui port of Aura."
 
@@ -23,7 +23,7 @@ eframe = { version = "0.32.3", default-features = false, features = ["wgpu", "de
 zbus = "5"
 
 [target.'cfg(target_os = "windows")'.dependencies]
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Pipes"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Pipes"] }
 
 [profile.release]
 opt-level = 2

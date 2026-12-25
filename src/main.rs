@@ -10,6 +10,8 @@ mod chrome;
 mod config;
 mod discord;
 mod discover;
+mod i18n;
+mod i18n_data;
 mod images;
 mod lyrics;
 mod model;
@@ -22,6 +24,7 @@ mod splash;
 mod state;
 mod theme;
 mod titlebar;
+mod translation;
 mod updater;
 mod widgets;
 

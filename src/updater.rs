@@ -12,6 +12,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
+use crate::i18n;
+
 pub const DEFAULT_RELEASE_API: &str =
     "https://api.github.com/repos/noanGit/aurora-rs/releases/latest";
 
@@ -223,7 +225,7 @@ fn select_asset(assets: &[AssetPayload]) -> Option<Asset> {
 /// update is available.
 pub fn check_latest(current_version: &str) -> Result<Option<Release>, String> {
     if parse_version(current_version).is_none() {
-        return Err("invalid current version".into());
+        return Err(i18n::t("invalid current version").into());
     }
     let api = std::env::var("AURORA_UPDATE_API")
         .ok()
@@ -297,35 +299,35 @@ fn verify_downloaded(path: &Path) -> Result<(), String> {
     let mut f = File::open(path).map_err(|e| format!("open update: {e}"))?;
     let mut magic = [0u8; 4];
     f.read_exact(&mut magic)
-        .map_err(|_| "downloaded update is not an executable".to_string())?;
+        .map_err(|_| i18n::t("downloaded update is not an executable").to_string())?;
 
     #[cfg(target_os = "windows")]
     {
         if magic[0] != b'M' || magic[1] != b'Z' {
-            return Err("downloaded update is not a Windows executable".into());
+            return Err(i18n::t("downloaded update is not a Windows executable").into());
         }
         f.seek(SeekFrom::Start(0x3c))
             .map_err(|e| format!("verify update: {e}"))?;
         let mut off = [0u8; 4];
         f.read_exact(&mut off)
-            .map_err(|_| "downloaded update is not a Windows executable".to_string())?;
+            .map_err(|_| i18n::t("downloaded update is not a Windows executable").to_string())?;
         let pe_off = u32::from_le_bytes(off) as u64;
         if pe_off < 64 || pe_off > (1 << 20) {
-            return Err("downloaded update is not a Windows executable".into());
+            return Err(i18n::t("downloaded update is not a Windows executable").into());
         }
         f.seek(SeekFrom::Start(pe_off))
             .map_err(|e| format!("verify update: {e}"))?;
         let mut pe = [0u8; 4];
         f.read_exact(&mut pe)
-            .map_err(|_| "downloaded update is not a Windows executable".to_string())?;
+            .map_err(|_| i18n::t("downloaded update is not a Windows executable").to_string())?;
         if &pe != b"PE\0\0" {
-            return Err("downloaded update is not a Windows executable".into());
+            return Err(i18n::t("downloaded update is not a Windows executable").into());
         }
     }
     #[cfg(target_os = "linux")]
     {
         if magic != [0x7f, b'E', b'L', b'F'] {
-            return Err("downloaded update is not a Linux executable".into());
+            return Err(i18n::t("downloaded update is not a Linux executable").into());
         }
     }
     Ok(())
@@ -342,7 +344,7 @@ where
     F: FnMut(u64, i64),
 {
     if asset.url.trim().is_empty() {
-        return Err("release has no downloadable asset".into());
+        return Err(i18n::t("release has no downloadable asset").into());
     }
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(15 * 60))
@@ -409,7 +411,7 @@ where
         let got = hex_encode(&hasher.finalize());
         if !want.trim().eq_ignore_ascii_case(&got) {
             cleanup_on_err(dest);
-            return Err("download update: sha256 mismatch".into());
+            return Err(i18n::t("download update: sha256 mismatch").into());
         }
     }
     if let Err(e) = verify_downloaded(dest) {
@@ -470,7 +472,7 @@ where
     let asset = release
         .asset
         .as_ref()
-        .ok_or_else(|| "release has no Windows executable asset".to_string())?;
+        .ok_or_else(|| i18n::t("release has no Windows executable asset").to_string())?;
     let exe = std::env::current_exe().map_err(|e| format!("current exe: {e}"))?;
     let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
     let dir = std::env::temp_dir().join(format!("aurora-update-{}", unique_suffix()));
@@ -532,11 +534,11 @@ where
     let asset = release
         .asset
         .as_ref()
-        .ok_or_else(|| "release has no Linux AppImage asset".to_string())?;
+        .ok_or_else(|| i18n::t("release has no Linux AppImage asset").to_string())?;
     let target = std::env::var_os("APPIMAGE")
         .map(PathBuf::from)
         .filter(|p| !p.as_os_str().is_empty())
-        .ok_or_else(|| "not running from an AppImage".to_string())?;
+        .ok_or_else(|| i18n::t("not running from an AppImage").to_string())?;
     let parent = target.parent().unwrap_or_else(|| Path::new("."));
     let tmp = parent.join(format!(".aurora-update-{}.appimage", unique_suffix()));
     if let Err(e) = download_asset(asset, &tmp, progress) {
@@ -570,12 +572,13 @@ pub fn install<F>(_release: &Release, _progress: F) -> Result<(), String>
 where
     F: FnMut(u64, i64),
 {
-    Err("updater is not supported on this platform".into())
+    Err(i18n::t("updater is not supported on this platform").into())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+use crate::i18n;
 
     #[test]
     fn parses_and_compares_versions() {

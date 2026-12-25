@@ -117,6 +117,7 @@ pub struct Config {
     #[serde(default = "yes")] pub scrobble_enabled: bool,
     #[serde(default = "half")] pub scrobble_threshold: f64,
     #[serde(default = "yes")] pub beta_karaoke_lyrics: bool,
+    #[serde(default)] pub translate_lyrics: bool,
     #[serde(default)] pub lyrics_offset: f64,
     #[serde(default = "high")] pub download_quality: String,
     #[serde(default)] pub offline_mode: bool,
@@ -212,7 +213,7 @@ fn zoom_one() -> f32 { 1.0 }
 impl Default for Config {
     fn default() -> Self {
         Self {
-            current_server: String::new(), servers: vec![], volume: 1.0, accent: default_accent(), appearance: dark(), motion: standard(), language: String::new(), stream_quality: lossless(), max_bitrate: normalize_stream_quality("lossless").1, shuffle: false, repeat: off(), fade_ms: 50, crossfade: false, crossfade_sec: 3, last_queue: vec![], last_track: 0, replay_gain: false, scrobble_enabled: true, scrobble_threshold: 0.5, beta_karaoke_lyrics: true, lyrics_offset: 0.0, download_quality: high(), offline_mode: false, cache_enabled: true, cache_max_size_mb: 2048, beta_features_enabled: false, external_service_url: ext_url(), external_service_port: 5030, slskd_username: slskd(), lastfm_username: String::new(), listenbrainz_username: String::new(), wrapped_show_on_home: false, radar_enabled: true, home_title_style: server_style(), home_custom_title: String::new(), show_stats_on_home: true, home_section_order: home_order(), selected_music_folder_ids: vec![], cover_size: large(), mix_preferences: MixPreferences::default(), lyrics_server_enabled: false, lyrics_server_address: String::new(), lyrics_server_user: String::new(), discord_enabled: true, discord_client_id: String::new(), eq_preset: eq_default(), eq_custom_bands: eq_bands(), window_width: 1440, window_height: 900, window_mode: windowed(), zoom_factor: 1.0, mac_titlebar: false,
+            current_server: String::new(), servers: vec![], volume: 1.0, accent: default_accent(), appearance: dark(), motion: standard(), language: String::new(), stream_quality: lossless(), max_bitrate: normalize_stream_quality("lossless").1, shuffle: false, repeat: off(), fade_ms: 50, crossfade: false, crossfade_sec: 3, last_queue: vec![], last_track: 0, replay_gain: false, scrobble_enabled: true, scrobble_threshold: 0.5, beta_karaoke_lyrics: true, translate_lyrics: false, lyrics_offset: 0.0, download_quality: high(), offline_mode: false, cache_enabled: true, cache_max_size_mb: 2048, beta_features_enabled: false, external_service_url: ext_url(), external_service_port: 5030, slskd_username: slskd(), lastfm_username: String::new(), listenbrainz_username: String::new(), wrapped_show_on_home: false, radar_enabled: true, home_title_style: server_style(), home_custom_title: String::new(), show_stats_on_home: true, home_section_order: home_order(), selected_music_folder_ids: vec![], cover_size: large(), mix_preferences: MixPreferences::default(), lyrics_server_enabled: false, lyrics_server_address: String::new(), lyrics_server_user: String::new(), discord_enabled: true, discord_client_id: String::new(), eq_preset: eq_default(), eq_custom_bands: eq_bands(), window_width: 1440, window_height: 900, window_mode: windowed(), zoom_factor: 1.0, mac_titlebar: false,
         }
     }
 }
@@ -582,7 +583,18 @@ pub struct LyricLine { pub time: f64, pub text: String }
 #[derive(Clone, Debug, Default)]
 pub struct LyricsDocument { pub lines: Vec<LyricLine>, pub timed: bool, pub instrumental: bool, pub title: String, pub artist: String }
 #[derive(Clone, Debug, Default)]
-pub struct LyricsState { pub loading: bool, pub message: String, pub track_key: String, pub doc: LyricsDocument, pub active: usize }
+pub struct LyricsState {
+    pub loading: bool,
+    pub message: String,
+    pub track_key: String,
+    pub doc: LyricsDocument,
+    pub active: usize,
+    pub translation: HashMap<String, String>,
+    pub translation_loading: bool,
+    pub translation_error: String,
+    pub translation_cache_key: String,
+    pub translation_seq: u64,
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct HomeState { pub loaded: bool, pub loading: bool, pub error: String, pub newest: Vec<Album>, pub recent: Vec<Album>, pub frequent: Vec<Album>, pub random: Vec<Album> }
