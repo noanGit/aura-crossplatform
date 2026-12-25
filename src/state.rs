@@ -71,6 +71,15 @@ pub struct LibraryCache {
     #[serde(default)] pub albums: Vec<Album>,
 }
 
+/// Shared, immutable library snapshot built and owned off the UI thread. Used
+/// for background mix generation and cache serialization without cloning the
+/// full library on the UI thread.
+#[derive(Clone, Debug, Default)]
+pub struct LibrarySnapshot {
+    pub songs: Vec<Song>,
+    pub albums: Vec<Album>,
+}
+
 pub struct SortedLibraryCache {
     pub sort: SongSort,
     pub library_rev: u64,
@@ -363,7 +372,8 @@ pub enum BackendMsg {
     SongsPage(Vec<Song>),
     LibraryDelta { songs: Vec<Song>, albums: Vec<Album> },
     PrefetchAlbumsDone,
-    PrefetchSongsDone { complete: bool },
+    PrefetchSongsDone { complete: bool, snapshot: Arc<LibrarySnapshot> },
+    MixesGenerated { seq: u64, nonce: u64, mixes: Vec<Mix> },
     SearchDone { seq: u64, query: String, result: Result<SearchResult3, String> },
     DetailAlbum { id: String, result: Result<AlbumWithSongs, String> },
     DetailArtist { id: String, result: Result<ArtistWithAlbums, String> },
@@ -429,6 +439,7 @@ pub struct App {
     pub library_albums: Vec<Album>,
     pub library_artists: Vec<Artist>,
     pub library_songs: Vec<Song>,
+    pub library_snapshot: Option<Arc<LibrarySnapshot>>,
     pub library_rev: u64,
     pub ratings_rev: u64,
     pub sorted_library_cache: Option<SortedLibraryCache>,
@@ -467,7 +478,9 @@ pub struct App {
     pub download_cancel: HashMap<String, Arc<std::sync::atomic::AtomicBool>>,
     pub mixes: Vec<Mix>,
     pub mixes_ready: bool,
+    pub mixes_loading: bool,
     pub mixes_nonce: u64,
+    pub mixes_job_seq: u64,
     pub wrapped: WrappedState,
     pub radar_releases: Vec<RadarRelease>,
     pub radar_loaded: bool,
@@ -517,10 +530,18 @@ pub struct App {
     pub bg_tint_cache: HashMap<String, Color32>,
     pub bg_tint_pending: HashSet<String>,
     pub mpris: Option<crate::mpris::MprisServer>,
+    pub mpris_state: crate::mpris::MprisState,
+    pub mpris_state_valid: bool,
+    pub mpris_art_key: String,
+    pub mpris_art_url: String,
+    pub mpris_pos_ms: i64,
+    pub mpris_pos_sync_at: Instant,
     pub discord: Option<crate::discord::DiscordRpc>,
     pub last_discord_enabled: bool,
     pub discord_art_key: String,
     pub discord_art_url: String,
+    pub discord_cached_activity: Option<Option<crate::discord::DiscordActivity>>,
+    pub discord_activity_sent_at: Option<Instant>,
     pub crossfade_next: bool,
     pub splash: crate::splash::SplashState,
 }

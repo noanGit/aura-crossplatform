@@ -26,6 +26,23 @@ fn make_id() -> String {
     format!("{:x}", (n as u64) ^ ((std::process::id() as u64) << 32))
 }
 
+/// Helper to resolve a song's cover id without allocating a String.
+fn cover_id_ref(song: &Song) -> &str {
+    if !song.cover_art.is_empty() {
+        &song.cover_art
+    } else if !song.album_id.is_empty() {
+        &song.album_id
+    } else {
+        &song.id
+    }
+}
+
+#[derive(serde::Serialize)]
+struct LibraryCacheRef<'a> {
+    songs: &'a [Song],
+    albums: &'a [Album],
+}
+
 fn smooth01(t: f32) -> f32 { let t = t.clamp(0.0, 1.0); t * t * (3.0 - 2.0 * t) }
 
 // Go-compatible downloads storage (downloads/downloads.json)
@@ -689,18 +706,18 @@ impl App {
             paths: paths.clone(), cfg, secrets: HashMap::new(), client: None, connected: false, connecting: false, connect_error: String::new(), note: String::new(), note_level: NoteLevel::Info, note_scope: NoteScope::General, logs: Vec::new(),
             route: Route::Home, section_route: "home".into(), history: vec![Route::Home], history_idx: 0,
             detail: DetailState::default(), home: HomeState::default(), home_seq: 0,
-            library_albums: vec![], library_artists: vec![], library_songs: vec![], library_rev: 0, ratings_rev: 0, sorted_library_cache: None, song_view_cache: HashMap::new(), starred: Starred2::default(),
+            library_albums: vec![], library_artists: vec![], library_songs: vec![], library_snapshot: None, library_rev: 0, ratings_rev: 0, sorted_library_cache: None, song_view_cache: HashMap::new(), starred: Starred2::default(),
             albums_loaded: false, songs_loaded: false, artists_loaded: false, favorites_loaded: false, prefetch_started: false, prefetch_seq: 0,
             playlists: vec![], playlists_loaded: false, playlists_loading: false, playlists_error: String::new(),
             search: SearchState::default(), search_seq: 0,
             fav_overrides: HashMap::new(), album_fav_overrides: HashMap::new(), artist_fav_overrides: HashMap::new(), ratings: HashMap::new(),
             queue: vec![], queue_pos: 0, shuffle: false, repeat: "off".into(), current_song: None, playing: false, track_loaded: false,
-            position_ms: 0, duration_ms: 0, pitch_semitones: 0, lyrics: LyricsState::default(), lyrics_loading_seq: 0, downloads: vec![], download_raw: HashMap::new(), download_cancel: HashMap::new(), mixes: vec![], mixes_ready: false, mixes_nonce: 0,
+            position_ms: 0, duration_ms: 0, pitch_semitones: 0, lyrics: LyricsState::default(), lyrics_loading_seq: 0, downloads: vec![], download_raw: HashMap::new(), download_cancel: HashMap::new(), mixes: vec![], mixes_ready: false, mixes_loading: false, mixes_nonce: 0, mixes_job_seq: 0,
             wrapped: WrappedState::default(), radar_releases: vec![], radar_loaded: false, radar_loading: false, radar_auto_requested: false, radar_error: String::new(), radar_in_library: HashSet::new(), radar_hidden: HashSet::new(), radar_unfollowed: Vec::new(), lyrics_server_testing: false, lyrics_server_check_ok: false, lyrics_server_check_error: String::new(), radar_track_lists: HashMap::new(), radar_track_loading: HashSet::new(), radar_track_errors: HashMap::new(), radar_store_seq: 0, startup_loaded: false, history_records: vec![], play_history_path: paths.data_dir.join("play-history.json"),
             images, audio, ui, tx, rx, connect_started: false, initial_connect_done: false, startup_time: Instant::now(), last_save: Instant::now(), config_dirty: false,
             cover_ready_seq: 0, pending_cover_size: CoverSize::Large, is_light: false, theme_synced: false,
             update_release: None, update_downloading: false, update_progress: 0, update_error: String::new(), update_quit_requested: false, tick_last: Instant::now(),
-            listen_elapsed: 0.0, listen_last_tick: None, listen_song_id: String::new(), listen_recorded_index: None, listen_recorded_secs: 0, last_eq: [0.0; 5], last_audio_vol: 1.0, bg_tint_cache: HashMap::new(), bg_tint_pending: HashSet::new(), mpris: None, discord: None, last_discord_enabled: false, discord_art_key: String::new(), discord_art_url: String::new(), crossfade_next: false, splash: crate::splash::SplashState::default(),
+            listen_elapsed: 0.0, listen_last_tick: None, listen_song_id: String::new(), listen_recorded_index: None, listen_recorded_secs: 0, last_eq: [0.0; 5], last_audio_vol: 1.0, bg_tint_cache: HashMap::new(), bg_tint_pending: HashSet::new(), mpris: None, mpris_state: crate::mpris::MprisState::default(), mpris_state_valid: false, mpris_art_key: String::new(), mpris_art_url: String::new(), mpris_pos_ms: 0, mpris_pos_sync_at: Instant::now(), discord: None, last_discord_enabled: false, discord_art_key: String::new(), discord_art_url: String::new(), discord_cached_activity: None, discord_activity_sent_at: None, crossfade_next: false, splash: crate::splash::SplashState::default(),
         };
         app.last_audio_vol = app.cfg.volume as f32;
         app.ui.narrow = narrow;
@@ -966,12 +983,8 @@ impl App {
             .join(format!("library-{:x}.json", hash))
     }
 
-    fn save_library_cache(&self) {
+    fn save_library_cache(&self, snapshot: Arc<LibrarySnapshot>) {
         let Some(server) = self.current_server() else { return; };
-        let cache = LibraryCache {
-            songs: self.library_songs.clone(),
-            albums: self.library_albums.clone(),
-        };
         let path = self.library_cache_path(&server);
         let _ = std::thread::Builder::new()
             .name("aurora-library-cache".into())
@@ -979,6 +992,7 @@ impl App {
                 if let Some(parent) = path.parent() {
                     let _ = std::fs::create_dir_all(parent);
                 }
+                let cache = LibraryCacheRef { songs: &snapshot.songs, albums: &snapshot.albums };
                 let Ok(bytes) = serde_json::to_vec(&cache) else { return; };
                 let tmp = path.with_extension("json.tmp");
                 if std::fs::write(&tmp, &bytes).is_ok() {
@@ -995,7 +1009,9 @@ impl App {
         self.prefetch_started = true;
         self.albums_loaded = false; self.songs_loaded = false; self.artists_loaded = false; self.favorites_loaded = false;
         self.library_albums.clear(); self.library_artists.clear(); self.library_songs.clear(); self.starred = Starred2::default();
-        self.mixes_ready = false; self.mixes.clear();
+        self.library_snapshot = None;
+        self.mixes_ready = false; self.mixes_loading = true; self.mixes.clear();
+        self.mixes_job_seq = self.mixes_job_seq.wrapping_add(1);
         self.library_rev = self.library_rev.wrapping_add(1);
 
         let cache_path = self.library_cache_path(&server);
@@ -1008,27 +1024,33 @@ impl App {
             let mut incremental = false;
             let mut known_album_counts: HashMap<String, i32> = HashMap::new();
             let mut known_song_ids: HashSet<String> = HashSet::new();
+            let mut snapshot_songs: Vec<Song> = Vec::new();
+            let mut snapshot_albums: Vec<Album> = Vec::new();
             if let Ok(bytes) = std::fs::read(&cache_path) {
                 if let Ok(cache) = serde_json::from_slice::<LibraryCache>(&bytes) {
-                    if !cache.songs.is_empty() {
+                    let LibraryCache { songs, albums } = cache;
+                    if !songs.is_empty() {
                         incremental = true;
-                        known_album_counts = cache
-                            .albums
+                        known_album_counts = albums
                             .iter()
                             .filter(|a| !a.id.is_empty())
                             .map(|a| (a.id.clone(), a.song_count))
                             .collect();
-                        known_song_ids = cache
-                            .songs
+                        known_song_ids = songs
                             .iter()
                             .filter(|s| !s.id.is_empty())
                             .map(|s| s.id.clone())
                             .collect();
+                        // Clone here on the worker: one copy streams to the UI,
+                        // one stays in the immutable snapshot for mix generation
+                        // and cache serialization.
                         let _ = tx.send(BackendMsg::LibraryCacheLoaded {
                             seq,
-                            songs: cache.songs,
-                            albums: cache.albums,
+                            songs: songs.clone(),
+                            albums: albums.clone(),
                         });
+                        snapshot_songs = songs;
+                        snapshot_albums = albums;
                     }
                 }
             }
@@ -1074,13 +1096,31 @@ impl App {
                     offset += 500;
                 }
                 if !new_songs.is_empty() || !updated_albums.is_empty() {
+                    // Mirror the same delta merge the UI will perform so the
+                    // worker-built snapshot matches library_songs/library_albums.
+                    for album in &updated_albums {
+                        if !album.id.is_empty() {
+                            if let Some(existing) = snapshot_albums.iter_mut().find(|a| a.id == album.id) {
+                                *existing = album.clone();
+                                continue;
+                            }
+                        }
+                        snapshot_albums.push(album.clone());
+                    }
+                    let mut known: HashSet<String> = snapshot_songs.iter().map(|s| s.id.clone()).filter(|id| !id.is_empty()).collect();
+                    for song in &new_songs {
+                        if song.id.is_empty() || known.insert(song.id.clone()) {
+                            snapshot_songs.push(song.clone());
+                        }
+                    }
                     let _ = tx.send(BackendMsg::LibraryDelta {
                         songs: new_songs,
                         albums: updated_albums,
                     });
                 }
                 let _ = tx.send(BackendMsg::PrefetchAlbumsDone);
-                let _ = tx.send(BackendMsg::PrefetchSongsDone { complete: true });
+                let snapshot = Arc::new(LibrarySnapshot { songs: snapshot_songs, albums: snapshot_albums });
+                let _ = tx.send(BackendMsg::PrefetchSongsDone { complete: true, snapshot });
             } else {
                 let mut albums_complete = true;
                 let mut offset = 0;
@@ -1088,6 +1128,7 @@ impl App {
                     match client.get_album_list2("alphabeticalByName", 500, offset) {
                         Ok(mut albums) => {
                             let n = albums.len();
+                            snapshot_albums.extend(albums.iter().cloned());
                             let _ = tx.send(BackendMsg::AlbumsPage(std::mem::take(&mut albums)));
                             if n < 500 { break; }
                             offset += 500;
@@ -1102,6 +1143,7 @@ impl App {
                     match client.search3_offset("", 0, 0, 500, 0, 0, offset) {
                         Ok(mut res) => {
                             let n = res.songs.len();
+                            snapshot_songs.extend(res.songs.iter().cloned());
                             let _ = tx.send(BackendMsg::SongsPage(std::mem::take(&mut res.songs)));
                             if n < 500 { break; }
                             offset += 500;
@@ -1109,8 +1151,10 @@ impl App {
                         Err(_) => { songs_complete = false; break; }
                     }
                 }
+                let snapshot = Arc::new(LibrarySnapshot { songs: snapshot_songs, albums: snapshot_albums });
                 let _ = tx.send(BackendMsg::PrefetchSongsDone {
                     complete: albums_complete && songs_complete,
+                    snapshot,
                 });
             }
         });
@@ -1773,14 +1817,16 @@ impl App {
     fn logout_cleanup(&mut self) {
         self.connected = false; self.connecting = false; self.client = None; self.images.configure(self.paths.clone(), None);
         self.audio.stop(); self.playing = false; self.current_song = None; self.queue.clear(); self.queue_pos = 0;
-        self.library_albums.clear(); self.library_artists.clear(); self.library_songs.clear(); self.library_rev = self.library_rev.wrapping_add(1); self.starred = Starred2::default();
+        self.library_albums.clear(); self.library_artists.clear(); self.library_songs.clear(); self.library_snapshot = None; self.library_rev = self.library_rev.wrapping_add(1); self.starred = Starred2::default();
+        self.mixes_loading = false; self.mixes_job_seq = self.mixes_job_seq.wrapping_add(1);
         self.home = HomeState::default(); self.playlists.clear(); self.playlists_loaded = false; self.prefetch_started = false;
         self.route = Route::Home; self.history = vec![Route::Home]; self.history_idx = 0;
     }
     pub fn logout(&mut self) {
         self.connected = false; self.connecting = false; self.client = None; self.images.configure(self.paths.clone(), None);
         self.audio.stop(); self.playing = false; self.current_song = None; self.queue.clear(); self.queue_pos = 0;
-        self.library_albums.clear(); self.library_artists.clear(); self.library_songs.clear(); self.library_rev = self.library_rev.wrapping_add(1); self.starred = Starred2::default();
+        self.library_albums.clear(); self.library_artists.clear(); self.library_songs.clear(); self.library_snapshot = None; self.library_rev = self.library_rev.wrapping_add(1); self.starred = Starred2::default();
+        self.mixes_loading = false; self.mixes_job_seq = self.mixes_job_seq.wrapping_add(1);
         self.home = HomeState::default(); self.playlists.clear(); self.playlists_loaded = false; self.prefetch_started = false;
         self.route = Route::Home; self.history = vec![Route::Home]; self.history_idx = 0;
         self.cfg.current_server.clear(); self.persist_config();
@@ -1904,6 +1950,8 @@ impl App {
             }
         }
         self.images.clear_cover_memory();
+        self.mpris_art_key.clear();
+        self.mpris_art_url.clear();
         self.set_note_success(i18n::t("Cache cleared."));
     }
     pub fn cache_size_bytes(&self) -> i64 {
@@ -2549,24 +2597,44 @@ impl App {
     pub fn regenerate_mixes(&mut self) {
         self.mixes_nonce = self.mixes_nonce.wrapping_add(1);
         self.mixes_ready = false;
+        self.mixes_loading = false;
         self.mixes.clear();
+        // Cancels any older in-flight result before requesting a fresh one.
         self.generate_mixes();
     }
     pub fn generate_mixes(&mut self) {
-        if self.mixes_ready || self.library_songs.is_empty() { return; }
+        if self.mixes_ready || self.mixes_loading || self.library_songs.is_empty() { return; }
+        let Some(snapshot) = self.library_snapshot.clone() else { return; };
+        if snapshot.songs.is_empty() { return; }
         let mut seed = self.current_server().map(|s| if s.id.is_empty() { s.url.clone() } else { s.id.clone() }).unwrap_or_else(|| "aura".into());
         if self.mixes_nonce > 0 {
             seed = format!("{}:{}", seed, self.mixes_nonce);
         }
-        self.mixes = discover::generate(
-            &self.library_songs,
-            &self.cfg.mix_preferences,
-            &self.home.newest,
-            &self.home.recent,
-            &self.home.frequent,
-            &seed,
-        );
-        self.mixes_ready = true;
+        self.mixes_job_seq = self.mixes_job_seq.wrapping_add(1);
+        let seq = self.mixes_job_seq;
+        let nonce = self.mixes_nonce;
+        let prefs = self.cfg.mix_preferences.clone();
+        let newest = self.home.newest.clone();
+        let recent = self.home.recent.clone();
+        let frequent = self.home.frequent.clone();
+        let tx = self.tx.clone();
+        self.mixes_loading = true;
+        let spawned = std::thread::Builder::new()
+            .name("aurora-mixes".into())
+            .spawn(move || {
+                let mixes = discover::generate(
+                    &snapshot.songs,
+                    &prefs,
+                    &newest,
+                    &recent,
+                    &frequent,
+                    &seed,
+                );
+                let _ = tx.send(BackendMsg::MixesGenerated { seq, nonce, mixes });
+            });
+        if spawned.is_err() {
+            self.mixes_loading = false;
+        }
     }
 
     fn radar_store_path(&self) -> PathBuf {
@@ -2817,11 +2885,20 @@ impl App {
                     self.library_songs.append(&mut s);
                     self.library_rev = self.library_rev.wrapping_add(1);
                 }
-                BackendMsg::PrefetchSongsDone { complete } => {
+                BackendMsg::PrefetchSongsDone { complete, snapshot } => {
                     self.songs_loaded = true;
+                    self.library_snapshot = Some(snapshot.clone());
+                    self.mixes_loading = false;
                     self.generate_mixes();
                     if complete {
-                        self.save_library_cache();
+                        self.save_library_cache(snapshot);
+                    }
+                }
+                BackendMsg::MixesGenerated { seq, nonce, mixes } => {
+                    if seq == self.mixes_job_seq && nonce == self.mixes_nonce {
+                        self.mixes = mixes;
+                        self.mixes_ready = true;
+                        self.mixes_loading = false;
                     }
                 }
                 BackendMsg::SearchDone { seq, query, result } => {
@@ -3109,6 +3186,191 @@ impl App {
         }
     }
 
+    fn update_discord_presence(&mut self) {
+        // Discord Rich Presence (also gated by Incognito Mode = !discord_enabled).
+        if self.cfg.discord_enabled && self.discord.is_none() {
+            self.discord = Some(crate::discord::DiscordRpc::start(&self.cfg.discord_client_id));
+            self.discord_art_key.clear();
+            self.discord_art_url.clear();
+            self.discord_cached_activity = None;
+            self.discord_activity_sent_at = None;
+        } else if !self.cfg.discord_enabled && self.discord.is_some() {
+            if let Some(d) = self.discord.take() { d.stop(); }
+            self.discord_art_key.clear();
+            self.discord_art_url.clear();
+            self.discord_cached_activity = None;
+            self.discord_activity_sent_at = None;
+        }
+        self.last_discord_enabled = self.cfg.discord_enabled;
+        if !self.cfg.discord_enabled {
+            return;
+        }
+        let mut pending: Option<Option<crate::discord::DiscordActivity>> = None;
+
+        if self.track_loaded && self.current_song.is_some() {
+            // Resolve artwork only when the cover identity changes; cache the
+            // resolved URL and reuse it for every subsequent frame.
+            let cover_changed = {
+                let cover_id = cover_id_ref(self.current_song.as_ref().unwrap());
+                self.discord_art_key != cover_id
+            };
+            if cover_changed {
+                let key = cover_id_ref(self.current_song.as_ref().unwrap()).to_string();
+                self.discord_art_key = key.clone();
+                self.discord_art_url.clear();
+                let client = self.client.clone();
+                let art_song = self.current_song.as_ref().unwrap().clone();
+                let lastfm_key = self
+                    .secrets
+                    .get("_app")
+                    .map(|s| s.lastfm_api_key.trim().to_string())
+                    .unwrap_or_default();
+                let tx = self.tx.clone();
+                std::thread::spawn(move || {
+                    let mut url = String::new();
+                    if let Some(c) = &client {
+                        if let Ok(u) = c.get_album_info_image(&art_song.album_id) {
+                            url = u;
+                        }
+                    }
+                    if url.is_empty() && !lastfm_key.is_empty() {
+                        url = fetch_lastfm_album_image(&lastfm_key, &art_song);
+                    }
+                    let _ = tx.send(BackendMsg::DiscordArtResolved { key, url });
+                });
+            }
+            let song = self.current_song.as_ref().unwrap();
+            let title = if song.title.trim().is_empty() { i18n::t("Unknown title") } else { song.title.as_str() };
+            let artist = if song.artist.trim().is_empty() { i18n::t("Unknown artist") } else { song.artist.as_str() };
+            let album = if song.album.trim().is_empty() { title } else { song.album.as_str() };
+            let art = if self.discord_art_url.trim().is_empty() { "icon" } else { self.discord_art_url.as_str() };
+            let dur = if self.duration_ms > 0 { self.duration_ms } else { song.duration as i64 * 1000 };
+            let pos = self.audio_position_ms().max(0);
+            let (small_image, small_text) = if self.playing { ("playing", i18n::t("Playing")) } else { ("paused", i18n::t("Paused")) };
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            let (start_ms, end_ms) = if self.playing && dur > 0 {
+                let start = ((now_ms - pos) / 1000) * 1000;
+                (start, start + dur)
+            } else { (0, 0) };
+
+            let changed = match &self.discord_cached_activity {
+                Some(Some(prev)) => {
+                    prev.details != title
+                        || prev.state != artist
+                        || prev.large_image != art
+                        || prev.large_image_text != album
+                        || prev.small_image != small_image
+                        || prev.small_image_text != small_text
+                        || (prev.start_ms - start_ms).abs() > 2500
+                        || (prev.start_ms > 0) != (start_ms > 0)
+                        || (prev.end_ms - prev.start_ms) != (end_ms - start_ms)
+                }
+                _ => true,
+            };
+            // The worker compares its own last-send timestamp too; firing a
+            // touch after 15s + a small margin guarantees the 15s refresh is
+            // accepted instead of racing just under the worker's threshold.
+            let periodic = self.discord_activity_sent_at.map_or(true, |t| t.elapsed() >= Duration::from_millis(15_100));
+            if changed || periodic {
+                pending = Some(Some(crate::discord::DiscordActivity {
+                    details: title.to_string(),
+                    state: artist.to_string(),
+                    large_image: art.to_string(),
+                    large_image_text: album.to_string(),
+                    small_image: small_image.into(),
+                    small_image_text: small_text.into(),
+                    start_ms,
+                    end_ms,
+                    kind: 2,
+                    status_display_type: 2,
+                }));
+            }
+        } else if !matches!(self.discord_cached_activity, Some(None)) {
+            pending = Some(None);
+        }
+
+        if let Some(activity) = pending {
+            if let Some(d) = &self.discord {
+                d.set_activity(activity.clone());
+            }
+            self.discord_cached_activity = Some(activity);
+            self.discord_activity_sent_at = Some(Instant::now());
+        }
+    }
+
+    fn sync_mpris_state(&mut self) {
+        if self.mpris.is_none() { return; }
+        let song = self.current_song.as_ref();
+        let has_song = song.is_some();
+        let playing = self.playing;
+        let stopped = !has_song || (!playing && !self.track_loaded);
+        let dur = if self.duration_ms > 0 { self.duration_ms } else { song.map(|s| s.duration as i64 * 1000).unwrap_or(0) };
+        let volume = self.cfg.volume.clamp(0.0, 1.0).cbrt();
+        let loop_status = match self.repeat.as_str() { "one" => "Track", "all" => "Playlist", _ => "None" };
+        let pos = self.audio_position_ms().max(0);
+        let cover_id = song.map(cover_id_ref).unwrap_or("");
+        let mut structural = !self.mpris_state_valid;
+        if self.mpris_art_key != cover_id {
+            self.mpris_art_key.clear();
+            self.mpris_art_key.push_str(cover_id);
+            self.mpris_art_url = if cover_id.is_empty() {
+                String::new()
+            } else {
+                crate::mpris::find_art_url(&self.paths.cover_dir, cover_id)
+            };
+            structural = true;
+        }
+        {
+            let st = &mut self.mpris_state;
+            if st.playing != playing { st.playing = playing; structural = true; }
+            if st.stopped != stopped { st.stopped = stopped; structural = true; }
+            if st.has_song != has_song { st.has_song = has_song; structural = true; }
+            if has_song {
+                let s = song.unwrap();
+                if st.song_id != s.id { st.song_id.clone_from(&s.id); structural = true; }
+                if st.title != s.title { st.title.clone_from(&s.title); structural = true; }
+                if st.artist != s.artist { st.artist.clone_from(&s.artist); structural = true; }
+                if st.album != s.album { st.album.clone_from(&s.album); structural = true; }
+            } else if !st.song_id.is_empty() || !st.title.is_empty() || !st.artist.is_empty() || !st.album.is_empty() {
+                st.song_id.clear(); st.title.clear(); st.artist.clear(); st.album.clear();
+                structural = true;
+            }
+            if st.duration_ms != dur { st.duration_ms = dur; structural = true; }
+            if (st.volume_percent - volume).abs() > 1e-6 { st.volume_percent = volume; structural = true; }
+            if st.shuffle != self.shuffle { st.shuffle = self.shuffle; structural = true; }
+            if st.loop_status != loop_status {
+                st.loop_status.clear();
+                st.loop_status.push_str(loop_status);
+                structural = true;
+            }
+            if st.art_url != self.mpris_art_url {
+                st.art_url.clone_from(&self.mpris_art_url);
+                structural = true;
+            }
+        }
+        if structural {
+            self.mpris_state.position_ms = pos;
+            self.mpris_pos_ms = pos;
+            self.mpris_pos_sync_at = Instant::now();
+            self.mpris_state_valid = true;
+            if let Some(m) = &self.mpris { m.sync(&self.mpris_state); }
+            return;
+        }
+        // Position-only changes: propagate on seek/drift or once per second
+        // while playing, avoiding a lock/state clone every frame.
+        let elapsed = self.mpris_pos_sync_at.elapsed();
+        let expected = self.mpris_pos_ms + if playing { elapsed.as_millis() as i64 } else { 0 };
+        let jumped = playing && (pos - expected).abs() > 750;
+        let periodic = playing && elapsed >= Duration::from_secs(1);
+        let paused_moved = !playing && pos != self.mpris_pos_ms;
+        if jumped || periodic || paused_moved {
+            self.mpris_state.position_ms = pos;
+            self.mpris_pos_ms = pos;
+            self.mpris_pos_sync_at = Instant::now();
+            if let Some(m) = &self.mpris { m.sync_position(pos); }
+        }
+    }
+
     fn update_misc(&mut self, ctx: &egui::Context) {
         // Now Playing transition alpha.
         let now = ctx.input(|i| i.time);
@@ -3119,74 +3381,7 @@ impl App {
         else if self.ui.np_alpha > target { self.ui.np_alpha = (self.ui.np_alpha - dt / 0.28).max(0.0); }
         if (self.ui.np_alpha - target).abs() > 0.001 { ctx.request_repaint_after(Duration::from_millis(16)); }
 
-        // Discord Rich Presence (also gated by Incognito Mode = !discord_enabled).
-        if self.cfg.discord_enabled && self.discord.is_none() {
-            self.discord = Some(crate::discord::DiscordRpc::start(&self.cfg.discord_client_id));
-            self.discord_art_key.clear();
-            self.discord_art_url.clear();
-        } else if !self.cfg.discord_enabled && self.discord.is_some() {
-            if let Some(d) = self.discord.take() { d.stop(); }
-            self.discord_art_key.clear();
-            self.discord_art_url.clear();
-        }
-        self.last_discord_enabled = self.cfg.discord_enabled;
-        let discord_activity = if self.cfg.discord_enabled {
-            if let Some(song) = self.current_song.as_ref().filter(|_| self.track_loaded).cloned() {
-                let cover_id = song.cover_id();
-                if self.discord_art_key != cover_id {
-                    self.discord_art_key = cover_id.clone();
-                    self.discord_art_url.clear();
-                    let key = cover_id.clone();
-                    let client = self.client.clone();
-                    let art_song = song.clone();
-                    let lastfm_key = self
-                        .secrets
-                        .get("_app")
-                        .map(|s| s.lastfm_api_key.trim().to_string())
-                        .unwrap_or_default();
-                    let tx = self.tx.clone();
-                    std::thread::spawn(move || {
-                        let mut url = String::new();
-                        if let Some(c) = &client {
-                            if let Ok(u) = c.get_album_info_image(&art_song.album_id) {
-                                url = u;
-                            }
-                        }
-                        if url.is_empty() && !lastfm_key.is_empty() {
-                            url = fetch_lastfm_album_image(&lastfm_key, &art_song);
-                        }
-                        let _ = tx.send(BackendMsg::DiscordArtResolved { key, url });
-                    });
-                }
-                let title = if song.title.trim().is_empty() { i18n::t("Unknown title").to_string() } else { song.title.clone() };
-                let artist = if song.artist.trim().is_empty() { i18n::t("Unknown artist").to_string() } else { song.artist.clone() };
-                let album = if song.album.trim().is_empty() { title.clone() } else { song.album.clone() };
-                let art = if self.discord_art_url.trim().is_empty() { "icon".to_string() } else { self.discord_art_url.clone() };
-                let dur = if self.duration_ms > 0 { self.duration_ms } else { song.duration as i64 * 1000 };
-                let pos = self.audio_position_ms().max(0);
-                let now_ms = chrono::Utc::now().timestamp_millis();
-                let (start_ms, end_ms) = if self.playing && dur > 0 {
-                    let start = ((now_ms - pos) / 1000) * 1000;
-                    (start, start + dur)
-                } else { (0, 0) };
-                let (small_image, small_text) = if self.playing { ("playing", i18n::t("Playing")) } else { ("paused", i18n::t("Paused")) };
-                Some(crate::discord::DiscordActivity {
-                    details: title,
-                    state: artist,
-                    large_image: art,
-                    large_image_text: album,
-                    small_image: small_image.into(),
-                    small_image_text: small_text.into(),
-                    start_ms,
-                    end_ms,
-                    kind: 2,
-                    status_display_type: 2,
-                })
-            } else { None }
-        } else { None };
-        if let Some(d) = &self.discord {
-            d.set_activity(discord_activity);
-        }
+        self.update_discord_presence();
 
         // MPRIS media controls (Linux D-Bus).
         let actions = self.mpris.as_ref().map(|m| m.drain_actions()).unwrap_or_default();
@@ -3226,29 +3421,7 @@ impl App {
                 }
             }
         }
-        if let Some(m) = &self.mpris {
-            let song = self.current_song.clone();
-            let cover_id = song.as_ref().map(|s| s.cover_id()).unwrap_or_default();
-            let dur = if self.duration_ms > 0 { self.duration_ms } else { song.as_ref().map(|s| s.duration as i64 * 1000).unwrap_or(0) };
-            let pos = self.audio_position_ms();
-            let stopped = song.is_none() || (!self.playing && !self.track_loaded);
-            let mstate = crate::mpris::MprisState {
-                playing: self.playing,
-                stopped,
-                has_song: song.is_some(),
-                song_id: song.as_ref().map(|s| s.id.clone()).unwrap_or_default(),
-                title: song.as_ref().map(|s| s.title.clone()).unwrap_or_default(),
-                artist: song.as_ref().map(|s| s.artist.clone()).unwrap_or_default(),
-                album: song.as_ref().map(|s| s.album.clone()).unwrap_or_default(),
-                duration_ms: dur,
-                position_ms: pos,
-                volume_percent: self.cfg.volume.clamp(0.0, 1.0).cbrt(),
-                shuffle: self.shuffle,
-                loop_status: match self.repeat.as_str() { "one" => "Track", "all" => "Playlist", _ => "None" }.to_string(),
-                art_url: crate::mpris::find_art_url(&self.paths.cover_dir, &cover_id),
-            };
-            m.sync(mstate);
-        }
+        self.sync_mpris_state();
 
         // Audio events and position.
         let events = self.audio.poll();
@@ -3283,7 +3456,7 @@ impl App {
         if self.lyrics.loading || self.ui.queue_open || self.ui.now_playing_open && self.playing {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
-        if self.connecting || self.home.loading || self.search.loading || self.playlists_loading || self.detail.loading || self.lyrics.loading || self.prefetch_started && !(self.albums_loaded && self.songs_loaded) {
+        if self.connecting || self.home.loading || self.search.loading || self.playlists_loading || self.detail.loading || self.lyrics.loading || self.mixes_loading || self.prefetch_started && !(self.albums_loaded && self.songs_loaded) {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
         let eq_now = eq_gains_for(&self.cfg.eq_preset, &self.cfg.eq_custom_bands);

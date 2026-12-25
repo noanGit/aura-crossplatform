@@ -1,13 +1,27 @@
 use eframe::egui::{self, Color32, ColorImage, TextureHandle, TextureId, TextureOptions};
 use image::imageops::FilterType;
-use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::api::SubsonicClient;
 use crate::model::{cover_file_name, Paths};
+
+/// Number of image decode/download workers. Keeping this small bounds heavy
+/// decode/HTTP work without spawning a thread per visible cover cell.
+const IMAGE_WORKERS: usize = 3;
+/// Maximum queued jobs; callers retry on a later frame when the queue is full.
+const MAX_IMAGE_JOBS: usize = 96;
+/// Bounded texture cache for covers and remote images.
+const COVER_CACHE_LIMIT: usize = 128;
+/// Stale failed keys are pruned and the map itself is capped.
+const FAILED_CACHE_LIMIT: usize = 512;
+const FAILED_TTL: Duration = Duration::from_secs(45);
+/// A pending key whose worker vanished should not block loading forever.
+const PENDING_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// Keep the on-disk cache in a few canonical sizes, while uploading textures
 /// resampled to their exact physical display size. Large covers fetch a
@@ -51,26 +65,258 @@ fn prepare_cover_texture(img: image::DynamicImage, target_px: i32) -> image::Rgb
     }
 }
 
+type CoverKey = (String, i32);
+
+/// Small insertion/access-ordered bounded map. Used to keep decoded cover and
+/// remote textures from growing without bound over long sessions.
+struct LruMap<K: Eq + std::hash::Hash + Clone, V> {
+    map: HashMap<K, (V, u64)>,
+    tick: u64,
+    cap: usize,
+}
+
+impl<K: Eq + std::hash::Hash + Clone, V> LruMap<K, V> {
+    fn new(cap: usize) -> Self {
+        Self { map: HashMap::new(), tick: 0, cap: cap.max(1) }
+    }
+
+    fn get(&mut self, key: &K) -> Option<&V> {
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        let (value, last) = self.map.get_mut(key)?;
+        *last = tick;
+        Some(value)
+    }
+
+    fn insert(&mut self, key: K, value: V) {
+        self.tick = self.tick.wrapping_add(1);
+        self.map.insert(key, (value, self.tick));
+        while self.map.len() > self.cap {
+            let oldest = self
+                .map
+                .iter()
+                .min_by_key(|(_, (_, tick))| *tick)
+                .map(|(key, _)| key.clone());
+            match oldest {
+                Some(key) => { self.map.remove(&key); }
+                None => break,
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        self.map.clear();
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.map.len()
+    }
+}
+
 enum ImgMsg {
-    Loaded { key: (String, i32), image: ColorImage },
-    Failed { key: (String, i32) },
+    Loaded { epoch: u64, key: CoverKey, image: ColorImage },
+    Failed { epoch: u64, key: CoverKey },
+}
+
+enum ImgJob {
+    Cover {
+        epoch: u64,
+        key: CoverKey,
+        cover_id: String,
+        disk_size: i32,
+        display_px: i32,
+        path: PathBuf,
+        client: Option<Arc<SubsonicClient>>,
+        ctx: egui::Context,
+    },
+    Remote {
+        epoch: u64,
+        key: CoverKey,
+        url: String,
+        display_px: i32,
+        path: PathBuf,
+        dir: PathBuf,
+        http: Option<Arc<reqwest::blocking::Client>>,
+        ctx: egui::Context,
+    },
+}
+
+struct JobQueue {
+    jobs: Mutex<VecDeque<ImgJob>>,
+    cv: Condvar,
+    closed: AtomicBool,
+}
+
+impl JobQueue {
+    fn new() -> Arc<Self> {
+        Arc::new(Self { jobs: Mutex::new(VecDeque::new()), cv: Condvar::new(), closed: AtomicBool::new(false) })
+    }
+
+    fn push(&self, job: ImgJob) -> bool {
+        if self.closed.load(Ordering::Relaxed) {
+            return false;
+        }
+        let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        if jobs.len() >= MAX_IMAGE_JOBS {
+            return false;
+        }
+        jobs.push_back(job);
+        self.cv.notify_one();
+        true
+    }
+
+    fn pop(&self) -> Option<ImgJob> {
+        let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if self.closed.load(Ordering::Relaxed) {
+                return None;
+            }
+            if let Some(job) = jobs.pop_front() {
+                return Some(job);
+            }
+            jobs = self.cv.wait(jobs).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    fn close(&self) {
+        self.closed.store(true, Ordering::Relaxed);
+        let _jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        self.cv.notify_all();
+    }
+}
+
+fn temp_download_path(path: &Path) -> PathBuf {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("image");
+    path.with_file_name(format!("{}.{}.{}.tmp", name, std::process::id(), n))
+}
+
+fn finish_image(
+    path: &Path,
+    display_px: i32,
+    key: CoverKey,
+    epoch: u64,
+    ctx: &egui::Context,
+    tx: &Sender<ImgMsg>,
+) {
+    match std::fs::read(path).ok().and_then(|b| image::load_from_memory(&b).ok()) {
+        Some(img) => {
+            let rgba = prepare_cover_texture(img, display_px);
+            let (w, h) = rgba.dimensions();
+            let image = ColorImage::from_rgba_unmultiplied([w as usize, h as usize], rgba.as_raw());
+            let _ = tx.send(ImgMsg::Loaded { epoch, key, image });
+        }
+        None => { let _ = tx.send(ImgMsg::Failed { epoch, key }); }
+    }
+    ctx.request_repaint();
+}
+
+fn worker_loop(queue: Arc<JobQueue>, tx: Sender<ImgMsg>, http: Option<Arc<reqwest::blocking::Client>>) {
+    while let Some(job) = queue.pop() {
+        match job {
+            ImgJob::Cover { epoch, key, cover_id, disk_size, display_px, path, client, ctx } => {
+                let exists = std::fs::metadata(&path).map(|m| m.len() > 0).unwrap_or(false);
+                if !exists {
+                    if let Some(c) = client {
+                        let _ = c.download_cover_file(&cover_id, disk_size, &path);
+                    }
+                }
+                finish_image(&path, display_px, key, epoch, &ctx, &tx);
+            }
+            ImgJob::Remote { epoch, key, url, display_px, path, dir, http: job_http, ctx } => {
+                let exists = std::fs::metadata(&path).map(|m| m.len() > 0).unwrap_or(false);
+                if !exists {
+                    let _ = std::fs::create_dir_all(&dir);
+                    let client = job_http.or_else(|| http.clone());
+                    if let Some(client) = client {
+                        if let Ok(resp) = client.get(&url).send() {
+                            if resp.status().is_success() {
+                                if let Ok(bytes) = resp.bytes() {
+                                    let tmp = temp_download_path(&path);
+                                    if std::fs::write(&tmp, &bytes).is_ok() {
+                                        if std::fs::rename(&tmp, &path).is_err() {
+                                            let _ = std::fs::remove_file(&tmp);
+                                        }
+                                    } else {
+                                        let _ = std::fs::write(&path, &bytes);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                finish_image(&path, display_px, key, epoch, &ctx, &tx);
+            }
+        }
+    }
+}
+
+fn prune_failed_map(map: &mut HashMap<CoverKey, Instant>, now: Instant) {
+    map.retain(|_, t| now.saturating_duration_since(*t) < FAILED_TTL);
+    while map.len() > FAILED_CACHE_LIMIT {
+        let oldest = map.iter().min_by_key(|(_, t)| **t).map(|(k, _)| k.clone());
+        match oldest {
+            Some(key) => { map.remove(&key); }
+            None => break,
+        }
+    }
 }
 
 pub struct ImageCache {
-    covers: HashMap<(String, i32), TextureHandle>,
+    covers: LruMap<CoverKey, TextureHandle>,
     icons: HashMap<String, TextureHandle>,
-    pending: HashSet<(String, i32)>,
-    failed: HashMap<(String, i32), Instant>,
-    tx: Sender<ImgMsg>,
+    pending: HashMap<CoverKey, Instant>,
+    failed: HashMap<CoverKey, Instant>,
+    last_prune: Instant,
+    epoch: u64,
+    queue: Arc<JobQueue>,
     rx: Receiver<ImgMsg>,
     client: Option<Arc<SubsonicClient>>,
+    http: Option<Arc<reqwest::blocking::Client>>,
     paths: Paths,
+}
+
+impl Drop for ImageCache {
+    fn drop(&mut self) {
+        self.queue.close();
+    }
 }
 
 impl ImageCache {
     pub fn new(paths: Paths) -> Self {
         let (tx, rx) = mpsc::channel();
-        Self { covers: HashMap::new(), icons: HashMap::new(), pending: HashSet::new(), failed: HashMap::new(), tx, rx, client: None, paths }
+        let queue = JobQueue::new();
+        let http = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(15))
+            .build()
+            .ok()
+            .map(Arc::new);
+        for i in 0..IMAGE_WORKERS {
+            let q = queue.clone();
+            let worker_tx = tx.clone();
+            let worker_http = http.clone();
+            let _ = std::thread::Builder::new()
+                .name(format!("aura-image-{}", i))
+                .spawn(move || worker_loop(q, worker_tx, worker_http));
+        }
+        Self {
+            covers: LruMap::new(COVER_CACHE_LIMIT),
+            icons: HashMap::new(),
+            pending: HashMap::new(),
+            failed: HashMap::new(),
+            last_prune: Instant::now(),
+            epoch: 0,
+            queue,
+            rx,
+            client: None,
+            http,
+            paths,
+        }
     }
     pub fn configure(&mut self, paths: Paths, client: Option<Arc<SubsonicClient>>) {
         self.paths = paths;
@@ -80,21 +326,41 @@ impl ImageCache {
         self.covers.clear();
         self.pending.clear();
         self.failed.clear();
+        // Jobs already running/queued belong to the old cache epoch; ignore
+        // their completions so they cannot repopulate a freshly cleared cache.
+        self.epoch = self.epoch.wrapping_add(1);
     }
     pub fn poll(&mut self, ctx: &egui::Context) {
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
-                ImgMsg::Loaded { key, image } => {
+                ImgMsg::Loaded { epoch, key, image } => {
+                    if epoch != self.epoch {
+                        continue;
+                    }
                     self.pending.remove(&key);
+                    self.failed.remove(&key);
                     let name = format!("cover:{}:{}", key.0, key.1);
                     let handle = ctx.load_texture(name, image, TextureOptions::LINEAR);
                     self.covers.insert(key, handle);
                 }
-                ImgMsg::Failed { key } => {
+                ImgMsg::Failed { epoch, key } => {
+                    if epoch != self.epoch {
+                        continue;
+                    }
                     self.pending.remove(&key);
-                    self.failed.insert(key, Instant::now());
+                    let now = Instant::now();
+                    self.failed.insert(key, now);
+                    if self.failed.len() > FAILED_CACHE_LIMIT {
+                        prune_failed_map(&mut self.failed, now);
+                    }
                 }
             }
+        }
+        if self.last_prune.elapsed() >= Duration::from_secs(1) {
+            let now = Instant::now();
+            self.last_prune = now;
+            prune_failed_map(&mut self.failed, now);
+            self.pending.retain(|_, t| now.saturating_duration_since(*t) < PENDING_TIMEOUT);
         }
     }
     pub fn cover_path(&self, cover_id: &str, size: i32) -> PathBuf {
@@ -102,40 +368,28 @@ impl ImageCache {
     }
     pub fn cover(&mut self, ctx: &egui::Context, cover_id: &str, size: f32) -> Option<TextureId> {
         if cover_id.is_empty() { return None; }
-        self.poll(ctx);
         let ppp = ctx.pixels_per_point().max(1.0);
         let display_px = ((size * ppp).round() as i32).clamp(16, 1024);
         let disk_size = canonical_cover_size(display_px);
         let key = (cover_id.to_string(), display_px);
         if let Some(tex) = self.covers.get(&key) { return Some(tex.id()); }
         if let Some(t) = self.failed.get(&key) { if t.elapsed() < Duration::from_secs(5) { return None; } }
-        if self.pending.contains(&key) { return None; }
+        if self.pending.contains_key(&key) { return None; }
         let path = self.cover_path(cover_id, disk_size);
-        let client = self.client.clone();
-        let tx = self.tx.clone();
-        let ctx2 = ctx.clone();
-        let key2 = key.clone();
-        let path2 = path.clone();
-        let cid = cover_id.to_string();
-        self.pending.insert(key.clone());
-        std::thread::spawn(move || {
-            let exists = std::fs::metadata(&path2).map(|m| m.len() > 0).unwrap_or(false);
-            if !exists {
-                if let Some(c) = client {
-                    let _ = c.download_cover_file(&cid, disk_size, &path2);
-                }
-            }
-            match std::fs::read(&path2).ok().and_then(|b| image::load_from_memory(&b).ok()) {
-                Some(img) => {
-                    let rgba = prepare_cover_texture(img, display_px);
-                    let (w, h) = rgba.dimensions();
-                    let image = ColorImage::from_rgba_unmultiplied([w as usize, h as usize], rgba.as_raw());
-                    let _ = tx.send(ImgMsg::Loaded { key: key2, image });
-                }
-                None => { let _ = tx.send(ImgMsg::Failed { key: key2 }); }
-            }
-            ctx2.request_repaint();
-        });
+        let job = ImgJob::Cover {
+            epoch: self.epoch,
+            key: key.clone(),
+            cover_id: cover_id.to_string(),
+            disk_size,
+            display_px,
+            path,
+            client: self.client.clone(),
+            ctx: ctx.clone(),
+        };
+        if !self.queue.push(job) {
+            return None;
+        }
+        self.pending.insert(key, Instant::now());
         None
     }
 
@@ -143,46 +397,29 @@ impl ImageCache {
     pub fn remote(&mut self, ctx: &egui::Context, url: &str, size: f32) -> Option<TextureId> {
         let url = url.trim();
         if url.is_empty() { return None; }
-        self.poll(ctx);
         let ppp = ctx.pixels_per_point().max(1.0);
         let display_px = ((size * ppp).round() as i32).clamp(24, 1024);
         let key = (format!("url:{}", url), display_px);
         if let Some(tex) = self.covers.get(&key) { return Some(tex.id()); }
         if let Some(t) = self.failed.get(&key) { if t.elapsed() < Duration::from_secs(8) { return None; } }
-        if self.pending.contains(&key) { return None; }
+        if self.pending.contains_key(&key) { return None; }
         let hash = format!("{:x}", md5::compute(url.as_bytes()));
         let dir = self.paths.cache_dir.join("remote");
         let path = dir.join(format!("{}.img", hash));
-        let tx = self.tx.clone();
-        let ctx2 = ctx.clone();
-        let key2 = key.clone();
-        let url_owned = url.to_string();
-        self.pending.insert(key.clone());
-        std::thread::spawn(move || {
-            let exists = std::fs::metadata(&path).map(|m| m.len() > 0).unwrap_or(false);
-            if !exists {
-                let _ = std::fs::create_dir_all(&dir);
-                if let Ok(client) = reqwest::blocking::Client::builder().timeout(Duration::from_secs(15)).build() {
-                    if let Ok(resp) = client.get(&url_owned).send() {
-                        if resp.status().is_success() {
-                            if let Ok(bytes) = resp.bytes() {
-                                let _ = std::fs::write(&path, &bytes);
-                            }
-                        }
-                    }
-                }
-            }
-            match std::fs::read(&path).ok().and_then(|b| image::load_from_memory(&b).ok()) {
-                Some(img) => {
-                    let rgba = prepare_cover_texture(img, display_px);
-                    let (w, h) = rgba.dimensions();
-                    let image = ColorImage::from_rgba_unmultiplied([w as usize, h as usize], rgba.as_raw());
-                    let _ = tx.send(ImgMsg::Loaded { key: key2, image });
-                }
-                None => { let _ = tx.send(ImgMsg::Failed { key: key2 }); }
-            }
-            ctx2.request_repaint();
-        });
+        let job = ImgJob::Remote {
+            epoch: self.epoch,
+            key: key.clone(),
+            url: url.to_string(),
+            display_px,
+            path,
+            dir,
+            http: self.http.clone(),
+            ctx: ctx.clone(),
+        };
+        if !self.queue.push(job) {
+            return None;
+        }
+        self.pending.insert(key, Instant::now());
         None
     }
 
@@ -256,4 +493,41 @@ pub enum IconColor {
     Muted,
     Dark,
     Custom(Color32),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lru_evicts_least_recently_used_and_refreshes_hits() {
+        let mut map = LruMap::new(2);
+        map.insert("a", 1);
+        map.insert("b", 2);
+        // Refresh "a" so "b" becomes the least recently used.
+        assert_eq!(map.get(&"a"), Some(&1));
+        map.insert("c", 3);
+        assert_eq!(map.len(), 2);
+        assert_eq!(map.get(&"b"), None);
+        assert_eq!(map.get(&"a"), Some(&1));
+        assert_eq!(map.get(&"c"), Some(&3));
+    }
+
+    #[test]
+    fn failed_pruning_removes_stale_and_bounds_size() {
+        let now = Instant::now();
+        let mut map: HashMap<CoverKey, Instant> = HashMap::new();
+        map.insert(("stale".into(), 72), now - FAILED_TTL - Duration::from_secs(1));
+        map.insert(("fresh".into(), 72), now);
+        prune_failed_map(&mut map, now);
+        assert!(!map.contains_key(&("stale".into(), 72)));
+        assert!(map.contains_key(&("fresh".into(), 72)));
+
+        let mut capped: HashMap<CoverKey, Instant> = HashMap::new();
+        for i in 0..(FAILED_CACHE_LIMIT + 16) {
+            capped.insert((format!("k{}", i), 72), now);
+        }
+        prune_failed_map(&mut capped, now);
+        assert_eq!(capped.len(), FAILED_CACHE_LIMIT);
+    }
 }

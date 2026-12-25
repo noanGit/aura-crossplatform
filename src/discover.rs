@@ -1,5 +1,6 @@
 //! Deterministic "Made For You" mix generation ported from Go's internal/discover.
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
 
@@ -8,14 +9,14 @@ use crate::state::Mix;
 
 struct Entry<'a> {
     song: &'a Song,
-    key: String,
+    key: Arc<str>,
 }
 
-struct Ranked {
+struct Ranked<'a> {
     idx: usize,
     score: f64,
     hash: f64,
-    key: String,
+    key: &'a str,
 }
 
 const PALETTES: [[&str; 3]; 12] = [
@@ -200,7 +201,7 @@ fn affinity_bonus(song: &Song) -> f64 {
     bonus
 }
 
-fn sort_ranked(mut items: Vec<Ranked>, descending: bool) -> Vec<Ranked> {
+fn sort_ranked<'a>(mut items: Vec<Ranked<'a>>, descending: bool) -> Vec<Ranked<'a>> {
     items.sort_by(|a, b| {
         let sc = if (a.score - b.score).abs() > 1e-12 {
             if descending { b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal) } else { a.score.partial_cmp(&b.score).unwrap_or(std::cmp::Ordering::Equal) }
@@ -214,13 +215,13 @@ fn sort_ranked(mut items: Vec<Ranked>, descending: bool) -> Vec<Ranked> {
     items
 }
 
-fn pick_ranked(scored: Vec<Ranked>, limit: usize, descending: bool, entries: &[Entry]) -> Vec<Song> {
+fn pick_ranked(scored: Vec<Ranked<'_>>, limit: usize, descending: bool, entries: &[Entry<'_>]) -> Vec<Song> {
     let limit = if limit == 0 { 50 } else { limit };
     let sorted = sort_ranked(scored, descending);
     let mut seen = HashSet::new();
     let mut songs = Vec::new();
     for item in sorted.into_iter().take(limit) {
-        if seen.insert(item.key.clone()) {
+        if seen.insert(item.key) {
             songs.push(entries[item.idx].song.clone());
         }
     }
@@ -263,28 +264,23 @@ fn time_bucket(hour: u32) -> (&'static str, &'static str, &'static str, (f64, f6
     }
 }
 
-struct SongEntryOwned {
-    song: Song,
-    key: String,
-}
-
 pub fn generate(songs: &[Song], prefs: &MixPreferences, newest: &[Album], recent: &[Album], frequent: &[Album], seed: &str) -> Vec<Mix> {
     let seed = normalized_seed(seed);
     let newest_ids: HashSet<String> = newest.iter().map(|a| a.id.trim().to_string()).filter(|s| !s.is_empty()).collect();
     let recent_ids: HashSet<String> = recent.iter().map(|a| a.id.trim().to_string()).filter(|s| !s.is_empty()).collect();
     let frequent_ids: HashSet<String> = frequent.iter().map(|a| a.id.trim().to_string()).filter(|s| !s.is_empty()).collect();
 
-    let mut seen = HashSet::new();
-    let mut entries: Vec<SongEntryOwned> = Vec::new();
+    let mut seen: HashSet<Arc<str>> = HashSet::new();
+    let mut entries: Vec<Entry> = Vec::new();
     for s in songs {
-        let key = song_key(s);
+        // Build borrowed entries directly from the library slice; only the
+        // per-song key string is allocated once (shared cheaply across seen/entries).
+        let key: Arc<str> = song_key(s).into();
         if !seen.insert(key.clone()) { continue; }
         if is_excluded_genre(&s.genre, &prefs.excluded_genres) { continue; }
-        entries.push(SongEntryOwned { song: s.clone(), key });
+        entries.push(Entry { song: s, key });
     }
     if entries.is_empty() { return Vec::new(); }
-    // Convert to borrowed-entry view.
-    let entries_ref: Vec<Entry> = entries.iter().map(|e| Entry { song: &e.song, key: e.key.clone() }).collect();
 
     let size = if prefs.length <= 0 { 50 } else { prefs.length.clamp(25, 100) } as usize;
     let mut mixes = Vec::new();
@@ -294,12 +290,12 @@ pub fn generate(songs: &[Song], prefs: &MixPreferences, newest: &[Album], recent
         let hour = chrono::Local::now().hour();
         let (key, title, subtitle, band) = time_bucket(hour);
         let mix_id = format!("time_{}", key);
-        let scored: Vec<Ranked> = entries_ref.iter().enumerate().map(|(i, e)| {
+        let scored: Vec<Ranked> = entries.iter().enumerate().map(|(i, e)| {
             let energy = energy_score(e.song);
-            let score = energy_fit(band, energy) + affinity_bonus(e.song) + hash_unit(&[&seed, &mix_id, "pick", &e.key]) * 0.35;
-            Ranked { idx: i, score, hash: hash_unit(&[&seed, &mix_id, "tie", &e.key]), key: e.key.clone() }
+            let score = energy_fit(band, energy) + affinity_bonus(e.song) + hash_unit(&[&seed, &mix_id, "pick", e.key.as_ref()]) * 0.35;
+            Ranked { idx: i, score, hash: hash_unit(&[&seed, &mix_id, "tie", e.key.as_ref()]), key: e.key.as_ref() }
         }).collect();
-        let songs = pick_ranked(scored, size, true, &entries_ref);
+        let songs = pick_ranked(scored, size, true, &entries);
         if !songs.is_empty() {
             mixes.push(new_mix(&mix_id, "time", title, subtitle, "Time of Day", key, songs));
         }
@@ -315,13 +311,13 @@ pub fn generate(songs: &[Song], prefs: &MixPreferences, newest: &[Album], recent
         for (raw, enabled, title, subtitle, band, genres) in moods {
             if !enabled { continue; }
             let mix_id = format!("mood_{}", raw);
-            let scored: Vec<Ranked> = entries_ref.iter().enumerate().map(|(i, e)| {
+            let scored: Vec<Ranked> = entries.iter().enumerate().map(|(i, e)| {
                 let mut score = energy_fit(band, energy_score(e.song)) + affinity_bonus(e.song);
                 if mood_genre_match(&e.song.genre, genres) { score += 0.45; }
-                score += hash_unit(&[&seed, &mix_id, "pick", &e.key]) * 0.35;
-                Ranked { idx: i, score, hash: hash_unit(&[&seed, &mix_id, "tie", &e.key]), key: e.key.clone() }
+                score += hash_unit(&[&seed, &mix_id, "pick", e.key.as_ref()]) * 0.35;
+                Ranked { idx: i, score, hash: hash_unit(&[&seed, &mix_id, "tie", e.key.as_ref()]), key: e.key.as_ref() }
             }).collect();
-            let songs = pick_ranked(scored, size, true, &entries_ref);
+            let songs = pick_ranked(scored, size, true, &entries);
             if !songs.is_empty() {
                 mixes.push(new_mix(&mix_id, "mood", title, subtitle, "Mood", raw, songs));
             }
@@ -331,7 +327,7 @@ pub fn generate(songs: &[Song], prefs: &MixPreferences, newest: &[Album], recent
     if prefs.genre_mixes {
         struct Stat { spellings: HashMap<String, i32>, count: i32, plays: i32, display: String }
         let mut stats: HashMap<String, Stat> = HashMap::new();
-        for e in &entries_ref {
+        for e in &entries {
             for token in normalize_genres(&e.song.genre) {
                 let key = token.to_lowercase();
                 let st = stats.entry(key).or_insert_with(|| Stat { spellings: HashMap::new(), count: 0, plays: 0, display: String::new() });
@@ -372,11 +368,11 @@ pub fn generate(songs: &[Song], prefs: &MixPreferences, newest: &[Album], recent
         }
         for (_key, display) in targets {
             let mix_id = format!("genre_{}", genre_slug(&display));
-            let scored: Vec<Ranked> = entries_ref.iter().enumerate().filter(|(_, e)| song_matches_genre(&e.song.genre, &display)).map(|(i, e)| {
-                let score = hash_unit(&[&seed, &mix_id, "pick", &e.key]);
-                Ranked { idx: i, score, hash: hash_unit(&[&seed, &mix_id, "tie", &e.key]), key: e.key.clone() }
+            let scored: Vec<Ranked> = entries.iter().enumerate().filter(|(_, e)| song_matches_genre(&e.song.genre, &display)).map(|(i, e)| {
+                let score = hash_unit(&[&seed, &mix_id, "pick", e.key.as_ref()]);
+                Ranked { idx: i, score, hash: hash_unit(&[&seed, &mix_id, "tie", e.key.as_ref()]), key: e.key.as_ref() }
             }).collect();
-            let songs = pick_ranked(scored, size, true, &entries_ref);
+            let songs = pick_ranked(scored, size, true, &entries);
             if !songs.is_empty() {
                 let subtitle = format!("Your {} favorites", display.to_lowercase());
                 mixes.push(new_mix(&mix_id, "genre", &format!("{} Mix", display), &subtitle, "Genre", &display, songs));
@@ -387,22 +383,22 @@ pub fn generate(songs: &[Song], prefs: &MixPreferences, newest: &[Album], recent
     if prefs.discover {
         let mix_id = "discovery";
         let mut unheard = 0;
-        let scored: Vec<Ranked> = entries_ref.iter().enumerate().map(|(i, e)| {
+        let scored: Vec<Ranked> = entries.iter().enumerate().map(|(i, e)| {
             let song = e.song;
             if song.play_count == 0 { unheard += 1; }
             let mut base = song.play_count as f64 * 30.0;
             if !song.starred.trim().is_empty() { base += 40.0; }
             if song.user_rating > 0 { base += song.user_rating as f64 * 3.0; }
             if (!song.album_id.is_empty()) && (newest_ids.contains(&song.album_id) || recent_ids.contains(&song.album_id)) { base -= 8.0; }
-            let score = base + hash_unit(&[&seed, mix_id, "pick", &e.key]) * 8.0;
-            Ranked { idx: i, score, hash: hash_unit(&[&seed, mix_id, "tie", &e.key]), key: e.key.clone() }
+            let score = base + hash_unit(&[&seed, mix_id, "pick", e.key.as_ref()]) * 8.0;
+            Ranked { idx: i, score, hash: hash_unit(&[&seed, mix_id, "tie", e.key.as_ref()]), key: e.key.as_ref() }
         }).collect();
         let ranked = sort_ranked(scored, false);
         let mut selected = Vec::new();
         let mut artist_counts: HashMap<String, i32> = HashMap::new();
         for item in ranked {
             if selected.len() >= size { break; }
-            let song = entries_ref[item.idx].song;
+            let song = entries[item.idx].song;
             let artist = if !song.artist_id.trim().is_empty() {
                 format!("id:{}", song.artist_id.trim().to_lowercase())
             } else if !song.artist.trim().is_empty() {
@@ -424,20 +420,81 @@ pub fn generate(songs: &[Song], prefs: &MixPreferences, newest: &[Album], recent
     // Retrospective
     {
         let mix_id = "retrospective";
-        let scored: Vec<Ranked> = entries_ref.iter().enumerate().map(|(i, e)| {
+        let scored: Vec<Ranked> = entries.iter().enumerate().map(|(i, e)| {
             let song = e.song;
             let mut base = song.play_count as f64 * 12.0;
             if !song.starred.trim().is_empty() { base += 35.0; }
             if song.user_rating > 0 { base += song.user_rating as f64 * 5.0; }
             if !song.album_id.is_empty() && frequent_ids.contains(&song.album_id) { base += 6.0; }
-            let score = base + hash_unit(&[&seed, mix_id, "pick", &e.key]) * 3.0;
-            Ranked { idx: i, score, hash: hash_unit(&[&seed, mix_id, "tie", &e.key]), key: e.key.clone() }
+            let score = base + hash_unit(&[&seed, mix_id, "pick", e.key.as_ref()]) * 3.0;
+            Ranked { idx: i, score, hash: hash_unit(&[&seed, mix_id, "tie", e.key.as_ref()]), key: e.key.as_ref() }
         }).collect();
-        let songs = pick_ranked(scored, size, true, &entries_ref);
+        let songs = pick_ranked(scored, size, true, &entries);
         if !songs.is_empty() {
             mixes.push(new_mix(mix_id, "retrospective", "Retrospective Mix", "Your most played and favorite songs", "Retrospective", "retrospective", songs));
         }
     }
 
     mixes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::MixPreferences;
+
+    fn song(id: &str, title: &str, artist: &str, album: &str, genre: &str) -> Song {
+        Song {
+            id: id.into(),
+            title: title.into(),
+            artist: artist.into(),
+            album: album.into(),
+            album_id: format!("al-{}", album),
+            artist_id: format!("ar-{}", artist),
+            genre: genre.into(),
+            cover_art: format!("cover-{}", album),
+            duration: 200,
+            play_count: 3,
+            user_rating: 4,
+            starred: "2024-01-01".into(),
+            ..Default::default()
+        }
+    }
+
+    fn prefs() -> MixPreferences {
+        MixPreferences {
+            time_of_day: false,
+            mood_chill: true,
+            mood_focus: false,
+            mood_feel_good: true,
+            mood_energy: false,
+            genre_mixes: true,
+            discover: true,
+            genres: vec!["Rock".into()],
+            excluded_genres: vec!["Metal".into()],
+            length: 25,
+        }
+    }
+
+    #[test]
+    fn generate_is_deterministic_and_filters_duplicate_keys_and_excluded_genres() {
+        let songs = vec![
+            song("1", "Omega", "Artist A", "Album One", "Indie Rock"),
+            // Same id as above: deduped exactly like the old SongEntryOwned loop.
+            song("1", "Omega Duplicate", "Artist A", "Album One", "Indie Rock"),
+            song("2", "Beta", "Artist B", "Album Two", "Ambient"),
+            song("3", "Gamma", "Artist C", "Album Three", "Metal"),
+            song("", "Untitled", "Artist D", "Album Four", "Pop"),
+        ];
+        let albums = vec![Album { id: "al-Album One".into(), name: "Album One".into(), song_count: 1, ..Default::default() }];
+        let a = generate(&songs, &prefs(), &albums, &[], &[], "deterministic-seed");
+        let b = generate(&songs, &prefs(), &albums, &[], &[], "deterministic-seed");
+        assert!(!a.is_empty());
+        assert_eq!(format!("{:?}", a), format!("{:?}", b));
+        for mix in &a {
+            assert!(mix.songs.iter().all(|s| s.genre != "Metal"));
+            assert!(mix.songs.iter().filter(|s| s.id == "1").count() <= 1);
+            assert!(mix.songs.iter().all(|s| s.title != "Omega Duplicate"));
+        }
+    }
 }

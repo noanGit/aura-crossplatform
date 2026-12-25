@@ -5600,6 +5600,7 @@ fn made_list_body(
     w: f32,
     mixes: &[Mix],
     mixes_ready: bool,
+    mixes_loading: bool,
     songs_loaded: bool,
 ) -> f32 {
     let mut y = origin.y;
@@ -5634,6 +5635,20 @@ fn made_list_body(
             w,
             "Loading your library...",
             "Building your mixes...",
+            None,
+        );
+        return y + 128.0 - origin.y;
+    }
+    if !mixes_ready && mixes_loading {
+        y += header_h + 18.0;
+        made_notice_card(
+            app,
+            ui,
+            th,
+            pos2(origin.x, y),
+            w,
+            "Building your mixes...",
+            "Built from what you've been listening to",
             None,
         );
         return y + 128.0 - origin.y;
@@ -5863,6 +5878,7 @@ fn mix_detail_view(app: &mut App, ui: &mut Ui, th: &Theme, origin: Pos2, w: f32,
 fn draw_made(app: &mut App, ui: &mut Ui, rect: Rect, th: &Theme, sc: f32) {
     let mixes = app.mixes.clone();
     let mixes_ready = app.mixes_ready;
+    let mixes_loading = app.mixes_loading;
     let songs_loaded = app.songs_loaded;
     let selected = app.ui.selected_mix_id.clone();
     let sel_mix = if selected.is_empty() || !mixes_ready {
@@ -5882,7 +5898,7 @@ fn draw_made(app: &mut App, ui: &mut Ui, rect: Rect, th: &Theme, sc: f32) {
         let h = if let Some(mix) = sel_mix.as_ref() {
             mix_detail_view(app, ui, th, origin, w, mix)
         } else {
-            made_list_body(app, ui, th, origin, w, &mixes, mixes_ready, songs_loaded)
+            made_list_body(app, ui, th, origin, w, &mixes, mixes_ready, mixes_loading, songs_loaded)
         };
         ui.add_space(h.max(0.0));
     });
