@@ -482,20 +482,15 @@ fn draw_sidebar_inner(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
         }
     }
 
-    // Brand wordmark (Aurora + "Based on Aura") at the top. Go's brandTop is
-    // headerTop - 4, and its total wordmark height (59px) places the search
-    // capsule at y = 159; reproduce those absolute metrics so the search
-    // capsule and nav list line up with the reference.
-    // In compact/narrow windows pull the brand wordmark up so it does not sit
-    // behind a large empty top margin; regular windows keep the reference
-    // spacing.
+    // Stylised Aurora wordmark at the top. In compact/narrow windows pull it
+    // up so it does not sit behind a large empty top margin; regular windows
+    // keep the reference spacing.
     let compact_header = overlay || h < 620.0;
     let header_top = rect.top() + if compact_header { 24.0 } else { 94.0 };
     let brand_top = header_top - 3.0;
     let brand_x = rect.left() + 14.0;
     let main_font = widgets::heading_font(40.0);
     let d1 = widgets::text_size(ui, crate::model::APP_BRAND, main_font.clone());
-    let sub_y = d1.y * 0.91;
     paint_text(
         ui,
         Rect::from_min_size(Pos2::new(brand_x, brand_top), d1),
@@ -504,13 +499,6 @@ fn draw_sidebar_inner(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
         theme.text,
         Align2::LEFT_TOP,
         false,
-    );
-    widgets::paint_brand_subline(
-        ui,
-        Pos2::new(brand_x, brand_top + sub_y),
-        11.0,
-        13.0,
-        theme.text_dim,
     );
 
     // Region geometry used for outside-click handling.
@@ -521,7 +509,8 @@ fn draw_sidebar_inner(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
     let icon_y = header_top + 10.0;
 
     let search_x = rect.left() + 14.0;
-    let search_y = brand_top + 68.0;
+    // Keep the search capsule close under the single-line Aurora wordmark.
+    let search_y = brand_top + d1.y;
     let search_w = (w - 28.0).max(40.0);
     let search_h = 38.0_f32;
     let search_rect = Rect::from_min_size(Pos2::new(search_x, search_y), Vec2::new(search_w, search_h));

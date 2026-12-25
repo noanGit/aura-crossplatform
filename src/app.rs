@@ -2726,6 +2726,33 @@ impl App {
                     for s in songs { self.download_song(&s); }
                 }
                 BackendMsg::UpdateChecked => {}
+                BackendMsg::UpdateCheckDone { result } => {
+                    self.ui.about_update_checking = false;
+                    match result {
+                        Ok(Some(rel)) => {
+                            self.update_release = Some(rel);
+                            self.ui.update_modal_open = true;
+                            self.update_downloading = false;
+                            self.update_progress = 0;
+                            self.update_error.clear();
+                            self.ui.about_update_status.clear();
+                            self.ui.about_update_status_error = false;
+                        }
+                        Ok(None) => {
+                            if !self.update_downloading {
+                                self.update_release = None;
+                            }
+                            self.ui.about_update_status =
+                                "Latest version is already installed.".into();
+                            self.ui.about_update_status_error = false;
+                        }
+                        Err(e) => {
+                            self.ui.about_update_status =
+                                format!("Update check failed: {}", e);
+                            self.ui.about_update_status_error = true;
+                        }
+                    }
+                }
                 BackendMsg::UpdateAvailable(rel) => {
                     if self.update_release.is_none() {
                         self.update_release = Some(rel);
@@ -3277,14 +3304,7 @@ impl App {
         let pad = 40.0;
         let title_y = rect.min.y + rect.height() * 0.30;
         widgets::paint_text(ui, Rect::from_min_size(Pos2::new(rect.min.x + pad, title_y), Vec2::new(panel_w - pad * 2.0, 96.0)), crate::model::APP_BRAND, widgets::heading_font(88.0), Color32::from_rgb(0xF2,0xF2,0xF4), egui::Align2::LEFT_TOP, false);
-        widgets::paint_brand_subline(
-            ui,
-            Pos2::new(rect.min.x + pad, title_y + 93.0),
-            19.0,
-            22.0,
-            Color32::from_rgb(0xA9,0xA9,0xB2),
-        );
-        widgets::paint_text_wrapped(ui, Rect::from_min_size(Pos2::new(rect.min.x + pad, title_y + 140.0), Vec2::new(panel_w - pad * 2.0, 90.0)), "Your library. Your server.\nNothing in between.", widgets::font(18.0), Color32::from_rgb(0xA9,0xA9,0xB2), egui::Align2::LEFT_TOP);
+        widgets::paint_text_wrapped(ui, Rect::from_min_size(Pos2::new(rect.min.x + pad, title_y + 104.0), Vec2::new(panel_w - pad * 2.0, 90.0)), "Your library. Your server.\nNothing in between.", widgets::font(18.0), Color32::from_rgb(0xA9,0xA9,0xB2), egui::Align2::LEFT_TOP);
         widgets::paint_text_wrapped(ui, Rect::from_min_size(Pos2::new(rect.min.x + pad, rect.max.y - 120.0), Vec2::new(panel_w - pad * 2.0, 70.0)), "Aurora plays a Navidrome or Subsonic library you already host.", widgets::font(13.0), Color32::from_rgb(0x7C,0x7C,0x84), egui::Align2::LEFT_TOP);
         let form_x = rect.min.x + panel_w + 58.0;
         let form_w = (rect.max.x - form_x - 58.0).min(900.0).max(300.0);

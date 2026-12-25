@@ -4,7 +4,7 @@ use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sens
 
 use crate::images::{IconColor, ImageCache};
 use crate::model::*;
-use crate::state::{App, DownloadJob};
+use crate::state::{App, BackendMsg, DownloadJob};
 use crate::theme::{self, Theme};
 use crate::widgets;
 
@@ -4378,23 +4378,45 @@ fn pane_about(app: &mut App, ui: &mut egui::Ui, theme: &Theme) -> bool {
             12.0,
         );
         let (_, ar) = ui.allocate_space(Vec2::new(w, 36.0));
-        let copy_r = Rect::from_min_size(ar.min, Vec2::new(auto_button_w("Copy", false), 36.0));
+        let checking = app.ui.about_update_checking;
+        let check_label = "Check for updates";
+        let check_r = Rect::from_min_size(
+            ar.min,
+            Vec2::new(auto_button_w(check_label, false), 36.0),
+        );
         if button_at(
             ui,
-            copy_r,
-            "about:copy",
-            "Copy",
+            check_r,
+            "about:check-updates",
+            check_label,
             None,
             BtnKind::Flat,
-            true,
+            !checking && !app.update_downloading,
             &mut app.images,
             theme,
         ) {
-            ui.ctx().copy_text(format!("{} {}", APP_NAME, APP_VERSION));
-            app.ui.settings_copied = true;
+            app.ui.about_update_checking = true;
+            app.ui.about_update_status.clear();
+            app.ui.about_update_status_error = false;
+            let tx = app.tx.clone();
+            std::thread::spawn(move || {
+                let result = crate::updater::check_latest(env!("CARGO_PKG_VERSION"));
+                let _ = tx.send(BackendMsg::UpdateCheckDone { result });
+            });
         }
-        if app.ui.settings_copied {
-            note_block(ui, "Version copied", OK_COLOR, 12.0);
+        if checking {
+            note_block(ui, "Checking for updates...", theme.text_dim, 12.0);
+        } else if !app.ui.about_update_status.is_empty() {
+            note_block(
+                ui,
+                &app.ui.about_update_status,
+                if app.ui.about_update_status_error {
+                    ERR_COLOR
+                } else {
+                    OK_COLOR
+                },
+                12.0,
+            );
         }
     });
     vspace(ui, 14.0);

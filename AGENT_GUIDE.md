@@ -24,4 +24,4 @@ UI conventions: dark `#121212` canvas, aurora glow background, 16dp grid, sideba
 
 Platform integration: Linux uses MPRIS2 via zbus (Linux-only dependency); other platforms use a no-op MPRIS stub. Discord RPC uses Unix sockets on Unix and `\\.\pipe\discord-ipc-N` named pipes on Windows. wgpu uses Vulkan on Linux and DX12 with Vulkan fallback on Windows.
 
-App identity: **Aurora** in system integration, **Aurora. Based on Aura.** in the UI/README, with credit and a link to https://github.com/adrbn/aura.
+App identity: **Aurora** in the UI, system integration, splash and sidebar wordmark. The longer **Aurora. Based on Aura.** credit appears only in the About pane and documentation, with a link to https://github.com/adrbn/aura.

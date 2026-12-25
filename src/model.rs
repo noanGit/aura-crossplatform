@@ -5,8 +5,6 @@ use std::path::{Path, PathBuf};
 pub const APP_NAME: &str = "Aurora";
 pub const APP_ID: &str = "dev.noan.Aurora";
 pub const APP_BRAND: &str = "Aurora";
-pub const APP_BASED_PREFIX: &str = "Based on ";
-pub const APP_BASED_ACCENT: &str = "Aura";
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

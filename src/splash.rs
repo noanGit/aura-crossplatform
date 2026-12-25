@@ -1,5 +1,5 @@
 //! Launch splash screen: a black canvas with a soft rose aurora glow, film
-//! grain, the Aurora app icon and animated "Aurora / Based on Aura" wordmark.
+//! grain, the Aurora app icon and animated "Aurora" wordmark.
 //! The animation timing and flow follow the Aura splash design.
 
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -27,8 +27,6 @@ struct SplashTiming {
     glow_dur: f32,
     name_delay: f32,
     name_dur: f32,
-    sub_delay: f32,
-    sub_dur: f32,
     min_dur: f32,
     fade_dur: f32,
     reduced: bool,
@@ -50,8 +48,6 @@ fn timing_for(reduced: bool) -> SplashTiming {
             glow_dur: 0.32,
             name_delay: 0.06,
             name_dur: 0.22,
-            sub_delay: 0.10,
-            sub_dur: 0.18,
             min_dur: 0.75,
             fade_dur: 0.30,
             reduced: true,
@@ -64,8 +60,6 @@ fn timing_for(reduced: bool) -> SplashTiming {
             glow_dur: 1.10,
             name_delay: 0.60,
             name_dur: 0.85,
-            sub_delay: 0.80,
-            sub_dur: 0.70,
             min_dur: 2.30,
             fade_dur: 0.70,
             reduced: false,
@@ -301,7 +295,6 @@ impl SplashState {
             tim.logo_dur * 1.15,
         )));
         let name_p = splash_progress(elapsed, tim.name_delay, tim.name_dur);
-        let sub_p = splash_progress(elapsed, tim.sub_delay, tim.sub_dur);
         let shift_p = if reduced { 1.0 } else { ease_out_cubic01(name_p) };
 
         if glow_p > 0.001 && self.blobs.len() >= 4 {
@@ -323,10 +316,9 @@ impl SplashState {
             self.draw_grain(&ctx, &painter, screen, elapsed, tim, &boxes, alpha);
         }
 
-        // ---- wordmark layout: icon on the left, Aurora / Based on Aura on the right ----
+        // ---- wordmark layout: icon on the left, Aurora on the right ----
         let min_dim = w.min(h);
         let aura_px = (min_dim * 0.115).clamp(44.0, 96.0);
-        let sub_px = (aura_px * 0.255).clamp(12.0, 24.0);
         let aura_galley = ui.fonts(|f| {
             f.layout_no_wrap(
                 APP_BRAND.to_string(),
@@ -334,27 +326,18 @@ impl SplashState {
                 Color32::WHITE,
             )
         });
-        let sub = widgets::layout_brand_subline(
-            ui,
-            sub_px,
-            (sub_px * 1.16).min(28.0),
-            Color32::WHITE,
-        );
         let aura_dims = aura_galley.size();
-        let sub_dims = sub.size;
 
         let logo_h = aura_dims.y * 0.72;
         let logo_w = logo_h; // square app icon tile
         let gap = logo_h * 0.26;
-        let text_w = aura_dims.x.max(sub_dims.x);
+        let text_w = aura_dims.x;
         let total_w = logo_w + gap + text_w;
         let final_logo_x = w * 0.5 - total_w * 0.5;
         let final_text_x = final_logo_x + logo_w + gap;
-        let sub_overlap = aura_px * 0.22;
-        let block_h = aura_dims.y + sub_dims.y - sub_overlap;
+        let block_h = aura_dims.y;
         let center_y = h * 0.46;
         let aura_y = center_y - block_h * 0.5;
-        let sub_y = aura_y + aura_dims.y - sub_overlap;
 
         let mut logo_x = final_logo_x;
         if !reduced {
@@ -387,36 +370,6 @@ impl SplashState {
                 (name_alpha * 255.0).round() as u8,
             ));
             clip_painter.add(shape);
-        }
-
-        let sub_alpha = smooth_motion01(clamp01(sub_p)) * alpha;
-        if sub_p > 0.0 && sub_alpha > 0.001 {
-            let sub_ease = if reduced { 1.0 } else { ease_out_cubic01(sub_p) };
-            let sub_x = if reduced {
-                final_text_x
-            } else {
-                final_text_x + (1.0 - sub_ease) * (-sub_dims.x - gap * 1.5)
-            };
-            let sub_color = Color32::from_rgba_unmultiplied(
-                255,
-                255,
-                255,
-                (0xE0 as f32 / 255.0 * sub_alpha * 255.0).round() as u8,
-            );
-            let prefix_shape = egui::epaint::TextShape::new(
-                Pos2::new(sub_x, sub_y) + sub.prefix_offset,
-                sub.prefix.clone(),
-                Color32::WHITE,
-            )
-            .with_override_text_color(sub_color);
-            let accent_shape = egui::epaint::TextShape::new(
-                Pos2::new(sub_x, sub_y) + sub.accent_offset,
-                sub.accent.clone(),
-                Color32::WHITE,
-            )
-            .with_override_text_color(sub_color);
-            clip_painter.add(prefix_shape);
-            clip_painter.add(accent_shape);
         }
 
         if logo_alpha > 0.001 {
