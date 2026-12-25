@@ -155,8 +155,9 @@ fn made_snapshot(ctx: &egui::Context, app: &App) -> Arc<MadeSnapshot> {
         m.palette.hash(&mut h);
         m.accent.hash(&mut h);
         m.songs.len().hash(&mut h);
-        if let Some(first) = m.songs.first() { first.id.hash(&mut h); }
-        if let Some(last) = m.songs.last() { last.id.hash(&mut h); }
+        for song in &m.songs {
+            song.id.hash(&mut h);
+        }
     }
     let sig = h.finish();
     cached_snapshot(ctx, egui::Id::new("aura_made_snapshot"), sig, || MadeSnapshot {
