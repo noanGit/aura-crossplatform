@@ -686,7 +686,7 @@ impl App {
             ui.wrapped_ref_month = now.month();
         }
         let mut app = Self {
-            paths: paths.clone(), cfg, secrets: HashMap::new(), client: None, connected: false, connecting: false, connect_error: String::new(), note: String::new(),
+            paths: paths.clone(), cfg, secrets: HashMap::new(), client: None, connected: false, connecting: false, connect_error: String::new(), note: String::new(), logs: Vec::new(),
             route: Route::Home, section_route: "home".into(), history: vec![Route::Home], history_idx: 0,
             detail: DetailState::default(), home: HomeState::default(), home_seq: 0,
             library_albums: vec![], library_artists: vec![], library_songs: vec![], library_rev: 0, ratings_rev: 0, sorted_library_cache: None, song_view_cache: HashMap::new(), starred: Starred2::default(),

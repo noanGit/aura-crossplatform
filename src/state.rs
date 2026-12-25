@@ -349,6 +349,12 @@ pub enum BackendMsg {
     LyricsServerTested { result: Result<(), String> },
 }
 
+#[derive(Clone, Debug)]
+pub struct LogEntry {
+    pub time: String,
+    pub message: String,
+}
+
 pub struct App {
     pub paths: Paths,
     pub cfg: Config,
@@ -358,6 +364,7 @@ pub struct App {
     pub connecting: bool,
     pub connect_error: String,
     pub note: String,
+    pub logs: Vec<LogEntry>,
     pub route: Route,
     pub section_route: String,
     pub history: Vec<Route>,
@@ -468,9 +475,26 @@ impl App {
     pub fn send(&self, msg: BackendMsg) {
         let _ = self.tx.send(msg);
     }
+    pub fn append_log(&mut self, message: impl Into<String>) {
+        let message = message.into().trim().to_string();
+        if message.is_empty() {
+            return;
+        }
+        if self.logs.len() >= 200 {
+            self.logs.remove(0);
+        }
+        self.logs.push(LogEntry {
+            time: chrono::Local::now().format("%H:%M:%S").to_string(),
+            message,
+        });
+    }
     pub fn set_note(&mut self, note: String) {
         self.note = note.into();
         self.ui.note_rev = self.ui.note_rev.wrapping_add(1);
+        if !self.note.trim().is_empty() {
+            let message = self.note.clone();
+            self.append_log(message);
+        }
     }
     pub fn theme(&self) -> crate::theme::Theme {
         crate::theme::Theme::from_config(&self.cfg)

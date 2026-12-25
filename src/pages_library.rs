@@ -7296,6 +7296,7 @@ fn radar_off_body(app: &mut App, ui: &mut Ui, th: &Theme, origin: Pos2, w: f32) 
         false,
         14.0,
     ) {
+        app.ui.settings_pane = "radar".to_string();
         app.open_settings();
     }
     header_h + 16.0 + h

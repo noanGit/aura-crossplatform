@@ -1283,6 +1283,11 @@ fn show_filtered_note(app: &App, ui: &mut egui::Ui, keys: &[&str], color: Color3
     }
     let low = n.to_lowercase();
     if keys.iter().any(|k| low.contains(k)) {
+        let color = if crate::chrome::note_looks_like_error(&n) {
+            ERR_COLOR
+        } else {
+            color
+        };
         note_block(ui, &n, color, 12.0);
     }
 }
@@ -3794,7 +3799,7 @@ fn pane_radar(app: &mut App, ui: &mut egui::Ui, theme: &Theme) -> bool {
     pane_heading(ui, "Release Radar", theme);
     vspace(ui, 14.0);
     card(ui, theme, Some("Release Radar"), |ui| {
-        if toggle_row(ui, "Show Radar on Home", "", app.cfg.radar_enabled, theme) {
+        if toggle_row(ui, "Enable Radar", "", app.cfg.radar_enabled, theme) {
             app.cfg.radar_enabled = !app.cfg.radar_enabled;
             dirty = true;
         }
@@ -4185,7 +4190,7 @@ fn pane_developer(app: &mut App, ui: &mut egui::Ui, theme: &Theme) -> bool {
         if toggle_row(
             ui,
             "Developer Options",
-            "Get It on the radar, Soulseek and lyrics saved to the server",
+            "Show logs and additional developer tools",
             app.cfg.beta_features_enabled,
             theme,
         ) {
@@ -4303,10 +4308,9 @@ fn pane_developer(app: &mut App, ui: &mut egui::Ui, theme: &Theme) -> bool {
     if app.cfg.beta_features_enabled {
         vspace(ui, 14.0);
         let log_lines: Vec<String> = app
-            .note
-            .lines()
-            .filter(|l| !l.trim().is_empty())
-            .map(|l| l.to_string())
+            .logs
+            .iter()
+            .map(|entry| format!("{} {}", entry.time, entry.message))
             .collect();
         card(ui, theme, Some("View Logs"), |ui| {
             if log_lines.is_empty() {
@@ -4386,6 +4390,7 @@ fn pane_developer(app: &mut App, ui: &mut egui::Ui, theme: &Theme) -> bool {
                 &mut app.images,
                 theme,
             ) {
+                app.logs.clear();
                 app.set_note(String::new());
                 app.ui.settings_copied = false;
             }

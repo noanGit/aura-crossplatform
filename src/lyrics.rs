@@ -7,9 +7,10 @@ use std::sync::Arc;
 use crate::model::{LyricLine, LyricsDocument};
 use crate::i18n;
 
-/// Pauses at the very start of the lyrics or between lines this long (in
-/// seconds) get a filling `♪ ♪ ♪` marker line.
-pub const GAP_MIN_SECS: f64 = 5.0;
+/// Pauses before the first sung line and between sung lines (in seconds)
+/// get a filling `♪ ♪ ♪` marker line.
+pub const INTRO_GAP_MIN_SECS: f64 = 5.0;
+pub const LINE_GAP_MIN_SECS: f64 = 10.0;
 pub const GAP_MARKER_TEXT: &str = "♪ ♪ ♪";
 pub const GAP_NOTE_COUNT: usize = 3;
 
@@ -39,7 +40,8 @@ impl DisplayRow {
 }
 
 /// Build the timed lyric rows, inserting a `♪ ♪ ♪` pause row whenever the
-/// intro or an interval between lines lasts at least [`GAP_MIN_SECS`].
+/// intro lasts at least [`INTRO_GAP_MIN_SECS`] or the interval between lines
+/// lasts at least [`LINE_GAP_MIN_SECS`].
 pub fn display_rows(doc: &LyricsDocument) -> Vec<DisplayRow> {
     if doc.lines.is_empty() {
         return Vec::new();
@@ -47,7 +49,7 @@ pub fn display_rows(doc: &LyricsDocument) -> Vec<DisplayRow> {
     let mut rows = Vec::new();
     if doc.timed {
         let first = doc.lines[0].time;
-        if first >= GAP_MIN_SECS {
+        if first >= INTRO_GAP_MIN_SECS {
             rows.push(DisplayRow {
                 kind: RowKind::Gap { start: 0.0, end: first },
                 text: GAP_MARKER_TEXT.to_string(),
@@ -67,7 +69,7 @@ pub fn display_rows(doc: &LyricsDocument) -> Vec<DisplayRow> {
         if doc.timed {
             if let Some(next) = doc.lines.get(i + 1) {
                 let delta = next.time - line.time;
-                if delta >= GAP_MIN_SECS {
+                if delta >= LINE_GAP_MIN_SECS {
                     let natural = natural_line_span(&text, delta);
                     let start = (line.time + natural)
                         .min(next.time - 0.4)
@@ -330,17 +332,18 @@ mod tests {
             lines: vec![
                 LyricLine { time: 6.0, text: "first line".into() },
                 LyricLine { time: 10.0, text: "second".into() },
-                LyricLine { time: 17.0, text: "third".into() },
-                LyricLine { time: 24.0, text: "fourth".into() },
+                LyricLine { time: 20.0, text: "third".into() },
+                LyricLine { time: 27.0, text: "fourth".into() },
             ],
             ..Default::default()
         };
         let rows = display_rows(&doc);
         let gap_count = rows.iter().filter(|r| r.is_gap()).count();
-        assert_eq!(gap_count, 3);
+        assert_eq!(gap_count, 2);
         assert!(rows[0].is_gap());
         assert_eq!(rows[0].text, GAP_MARKER_TEXT);
-        assert!(rows.iter().any(|r| matches!(r.kind, RowKind::Gap { start, end } if start > 10.0 && end == 17.0)));
+        assert!(rows.iter().any(|r| matches!(r.kind, RowKind::Gap { start, end } if start > 10.0 && end == 20.0)));
+        assert!(!rows.iter().any(|r| matches!(r.kind, RowKind::Gap { end, .. } if end == 10.0 || end == 27.0)));
         assert_eq!(active_row_index(&rows, 2.0), 0);
         assert!(rows[active_row_index(&rows, 14.0)].is_gap());
         let mid = gap_highlights(10.0, 22.0, 16.0);

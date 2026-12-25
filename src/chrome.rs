@@ -400,7 +400,7 @@ fn nav_total_height() -> f32 {
 
 /// Classifies footer status notes that represent errors (red dot) rather than
 /// neutral notifications (orange dot).
-fn note_looks_like_error(note: &str) -> bool {
+pub(crate) fn note_looks_like_error(note: &str) -> bool {
     let s = note.trim().to_ascii_lowercase();
     if s.is_empty() {
         return false;
@@ -937,6 +937,10 @@ fn draw_sidebar_inner(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
         app.ui.last_note_seen = note_now.clone();
         app.ui.note_shown_at = now;
     }
+    let pill_hovered = ui.rect_contains_pointer(pill_rect);
+    if pill_hovered && !note_now.is_empty() {
+        app.ui.note_shown_at = now;
+    }
     let note_remaining = if !note_now.is_empty() {
         NOTIFICATION_TTL - (now - app.ui.note_shown_at)
     } else {
@@ -950,6 +954,9 @@ fn draw_sidebar_inner(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
         .filter(|j| matches!(j.status.as_str(), "waiting" | "downloading"))
         .count();
     if active_downloads > app.ui.last_active_downloads {
+        app.ui.download_note_shown_at = now;
+    }
+    if pill_hovered && active_downloads > 0 {
         app.ui.download_note_shown_at = now;
     }
     app.ui.last_active_downloads = active_downloads;
@@ -1024,6 +1031,25 @@ fn draw_sidebar_inner(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
         ),
         theme.muted,
     );
+    if is_status {
+        let full_text = i18n::t(&footer_label).to_string();
+        const ABOVE_POINTER: &[egui::RectAlign] = &[];
+        let mut tooltip = egui::Tooltip::for_enabled(&pill_resp)
+            .at_pointer()
+            .gap(8.0);
+        tooltip.popup = tooltip
+            .popup
+            .align(egui::RectAlign::TOP)
+            .align_alternatives(ABOVE_POINTER);
+        tooltip.show(|ui| {
+            ui.set_max_width(420.0);
+            ui.add(
+                egui::Label::new(egui::RichText::new(full_text).size(13.0))
+                    .wrap()
+                    .selectable(true),
+            );
+        });
+    }
     if pill_resp.clicked() {
         app.ui.suggest_hidden = true;
         app.ui.suggestions.clear();
