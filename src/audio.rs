@@ -2,12 +2,11 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::Duration;
 
-use rodio::{Decoder, Player, Source};
-use rodio::mixer::Mixer;
+use rodio::{Decoder, MixerDeviceSink, Player, Source};
 use rodio::source::SeekError;
 
 #[derive(Clone, Debug)]
@@ -68,6 +67,9 @@ impl AudioEngine {
         let thread_state = ThreadState {
             player: None,
             player_pos: None,
+            player_rate: None,
+            output_sample_rate: 48_000,
+            output_channels: 2,
             rate: 1.0,
             volume: 1.0,
             playing: false,
@@ -210,6 +212,9 @@ fn smoothstep01(t: f32) -> f32 {
 struct ThreadState {
     player: Option<Player>,
     player_pos: Option<Arc<AtomicI64>>,
+    player_rate: Option<Arc<AtomicU32>>,
+    output_sample_rate: u32,
+    output_channels: u16,
     rate: f32,
     volume: f32,
     playing: bool,
@@ -249,6 +254,7 @@ impl ThreadState {
         // Dropping the Player signals its source to stop; the DeviceSink stays alive.
         self.player = None;
         self.player_pos = None;
+        self.player_rate = None;
         self.fade_out = None;
         self.fade_in_remaining = 0.0;
         self.fade_in_total = 0.0;
@@ -262,12 +268,12 @@ impl ThreadState {
         &mut self,
         path: &Path,
         duration_hint_ms: i64,
-        mixer: Option<&Mixer>,
+        sink: &mut Option<MixerDeviceSink>,
         sink_error: Option<&str>,
         fade_in_ms: u32,
         keep_old: bool,
     ) {
-        let Some(mixer) = mixer else {
+        if sink.is_none() {
             let msg = match sink_error {
                 Some(e) => format!("No audio output device: {e}"),
                 None => "No audio output device".to_string(),
@@ -276,7 +282,7 @@ impl ThreadState {
             self.pos.store(0, Ordering::Relaxed);
             self.emit(AudioEvent::Failed(msg));
             return;
-        };
+        }
 
         let decoder = match open_decoder(path) {
             Ok(d) => d,
@@ -287,34 +293,37 @@ impl ThreadState {
                 return;
             }
         };
-        self.load_decoder(decoder, duration_hint_ms, Some(mixer), fade_in_ms, keep_old);
+        self.load_decoder(decoder, duration_hint_ms, sink, sink_error, fade_in_ms, keep_old);
     }
 
     fn load_decoder<S>(
         &mut self,
         decoder: S,
         duration_hint_ms: i64,
-        mixer: Option<&Mixer>,
+        sink: &mut Option<MixerDeviceSink>,
+        sink_error: Option<&str>,
         fade_in_ms: u32,
         keep_old: bool,
     )
     where
         S: Source + Send + 'static,
     {
-        let Some(mixer) = mixer else {
-            let msg = "No audio output device".to_string();
+        if sink.is_none() {
+            let msg = match sink_error {
+                Some(e) => format!("No audio output device: {e}"),
+                None => "No audio output device".to_string(),
+            };
             self.stop_current();
             self.pos.store(0, Ordering::Relaxed);
             self.emit(AudioEvent::Failed(msg));
             return;
-        };
+        }
         let duration_ms = decoder
             .total_duration()
             .map(|d| d.as_millis() as i64)
             .unwrap_or(duration_hint_ms.max(0));
+        let source_rate = decoder.sample_rate().get();
 
-        let player = Player::connect_new(mixer);
-        player.set_speed(self.rate);
         let old_base = if self.pending_switch {
             self.cross_base_volume
         } else {
@@ -327,6 +336,27 @@ impl ThreadState {
             self.fade_out = None;
             None
         };
+        // Reconfigure the output sink to the track's native sample rate when
+        // possible. During a crossfade the outgoing player still needs the old
+        // sink, so in that case (and if the device rejects the rate) the
+        // ResampleSource above handles conversion continuously instead.
+        if old.is_none() && self.fade_out.is_none() {
+            let current_rate = sink
+                .as_ref()
+                .map(|s| s.config().sample_rate().get())
+                .unwrap_or(0);
+            if current_rate != source_rate {
+                if let Some(new_sink) = open_sink_at_rate(source_rate) {
+                    *sink = Some(new_sink);
+                }
+            }
+        }
+        if let Some(s) = sink.as_ref() {
+            self.output_sample_rate = s.config().sample_rate().get();
+            self.output_channels = s.config().channel_count().get();
+        }
+        let mixer = sink.as_ref().expect("sink checked above").mixer();
+        let player = Player::connect_new(mixer);
         self.pending_switch = false;
         if let Some(old_player) = old {
             let total = (fade_in_ms as f32 / 1000.0).max(0.05);
@@ -344,18 +374,27 @@ impl ThreadState {
         }
         let eq_src = EqSource::new(decoder, self.eq.clone());
         let tracker = Arc::new(AtomicI64::new(0));
-        player.append(PositionSource::new(eq_src, tracker.clone()));
+        let positioned = PositionSource::new(eq_src, tracker.clone());
+        let rate = Arc::new(AtomicU32::new(self.rate.to_bits()));
+        let resampled = ResampleSource::new(
+            positioned,
+            self.output_sample_rate,
+            self.output_channels,
+            rate.clone(),
+        );
+        player.append(resampled);
         player.play();
 
         self.player = Some(player);
         self.player_pos = Some(tracker);
+        self.player_rate = Some(rate);
         self.ended = false;
         self.pos.store(0, Ordering::Relaxed);
         self.set_playing(true);
         self.emit(AudioEvent::Loaded { duration_ms });
     }
 
-    fn handle(&mut self, cmd: Cmd, mixer: Option<&Mixer>, sink_error: Option<&str>) {
+    fn handle(&mut self, cmd: Cmd, sink: &mut Option<MixerDeviceSink>, sink_error: Option<&str>) {
         match cmd {
             Cmd::PlayUrl {
                 generation,
@@ -384,12 +423,12 @@ impl ThreadState {
 
                 if let Some(path) = local_path.as_ref() {
                     if path.is_file() {
-                        self.load_path(path, duration_hint_ms, mixer, sink_error, fade_in_ms, keep_old);
+                        self.load_path(path, duration_hint_ms, sink, sink_error, fade_in_ms, keep_old);
                         return;
                     }
                 }
 
-                if mixer.is_none() {
+                if sink.is_none() {
                     let msg = match sink_error {
                         Some(e) => format!("No audio output device: {e}"),
                         None => "No audio output device".to_string(),
@@ -402,7 +441,7 @@ impl ThreadState {
                 let dest = stream_cache_path(&url);
                 if let Ok(meta) = std::fs::metadata(&dest) {
                     if meta.is_file() && meta.len() > 0 {
-                        self.load_path(&dest, duration_hint_ms, mixer, sink_error, fade_in_ms, keep_old);
+                        self.load_path(&dest, duration_hint_ms, sink, sink_error, fade_in_ms, keep_old);
                         return;
                     }
                 }
@@ -475,7 +514,7 @@ impl ThreadState {
                     return;
                 }
                 match decoder {
-                    Ok(dec) => self.load_decoder(dec, duration_hint_ms, mixer, fade_in_ms, keep_old),
+                    Ok(dec) => self.load_decoder(dec, duration_hint_ms, sink, sink_error, fade_in_ms, keep_old),
                     Err(e) => {
                         self.stop_current();
                         self.pos.store(0, Ordering::Relaxed);
@@ -534,8 +573,7 @@ impl ThreadState {
             }
             Cmd::Seek(ms) => {
                 let ms = ms.max(0);
-                let rate = self.rate.max(0.25) as f64;
-                let raw = Duration::from_secs_f64((ms as f64 / 1000.0 / rate).max(0.0));
+                let raw = Duration::from_secs_f64((ms as f64 / 1000.0).max(0.0));
                 if let Some(player) = &self.player {
                     if player.try_seek(raw).is_ok() {
                         if let Some(tp) = &self.player_pos {
@@ -555,8 +593,8 @@ impl ThreadState {
                 // the outgoing track and must keep its pitch. The incoming
                 // player picks up `self.rate` when it is created.
                 if !self.pending_switch {
-                    if let Some(player) = &self.player {
-                        player.set_speed(rate);
+                    if let Some(player_rate) = &self.player_rate {
+                        player_rate.store(rate.to_bits(), Ordering::Relaxed);
                     }
                 }
             }
@@ -620,11 +658,23 @@ impl ThreadState {
     }
 }
 
+/// Open the default output at a specific native track sample rate if the
+/// device accepts that configuration. Returns None when unsupported so the
+/// caller can keep the current sink and let ResampleSource convert.
+fn open_sink_at_rate(sample_rate: u32) -> Option<MixerDeviceSink> {
+    let rate = std::num::NonZeroU32::new(sample_rate)?;
+    rodio::DeviceSinkBuilder::from_default_device()
+        .ok()?
+        .with_sample_rate(rate)
+        .open_stream()
+        .ok()
+}
+
 fn audio_thread_main(cmd_rx: Receiver<Cmd>, mut state: ThreadState) {
     // Owned by the audio thread and kept alive for its entire lifetime;
     // dropping it would stop playback. Constructed inside the thread because
     // the underlying device stream is not `Send`.
-    let (sink, sink_error) = match rodio::DeviceSinkBuilder::open_default_sink() {
+    let (mut sink, sink_error) = match rodio::DeviceSinkBuilder::open_default_sink() {
         Ok(sink) => (Some(sink), None),
         Err(e) => {
             let msg = format!("{e}");
@@ -632,15 +682,18 @@ fn audio_thread_main(cmd_rx: Receiver<Cmd>, mut state: ThreadState) {
             (None, Some(msg))
         }
     };
-    let mixer = sink.as_ref().map(|s| s.mixer());
+    if let Some(sink) = sink.as_ref() {
+        state.output_sample_rate = sink.config().sample_rate().get();
+        state.output_channels = sink.config().channel_count().get();
+    }
 
     loop {
         match cmd_rx.recv_timeout(Duration::from_millis(50)) {
             Ok(cmd) => {
-                state.handle(cmd, mixer, sink_error.as_deref());
+                state.handle(cmd, &mut sink, sink_error.as_deref());
                 // Drain any other queued commands promptly.
                 while let Ok(cmd) = cmd_rx.try_recv() {
-                    state.handle(cmd, mixer, sink_error.as_deref());
+                    state.handle(cmd, &mut sink, sink_error.as_deref());
                 }
                 state.tick();
             }
@@ -952,13 +1005,14 @@ fn stream_download_to_cache(
         let total = response.content_length();
         let mut file =
             File::create(part_path).map_err(|e| format!("Failed to create cache file: {e}"))?;
+        const START_BUFFER_BYTES: u64 = 256 * 1024;
+        let start_buffer = total
+            .map(|t| t.min(START_BUFFER_BYTES))
+            .unwrap_or(START_BUFFER_BYTES);
         {
             let mut st = progress.lock();
             st.total = total;
-            st.ready = true;
         }
-        progress.cv.notify_all();
-
         let mut buf = [0u8; 64 * 1024];
         loop {
             if desired.load(Ordering::SeqCst) != generation {
@@ -975,6 +1029,9 @@ fn stream_download_to_cache(
             {
                 let mut st = progress.lock();
                 st.downloaded += n as u64;
+                if !st.ready && st.downloaded >= start_buffer {
+                    st.ready = true;
+                }
             }
             progress.cv.notify_all();
         }
@@ -1159,6 +1216,161 @@ impl<I: Source> Source for PositionSource<I> {
     }
 }
 
+/// Converts decoded audio to the output device sample rate/channels and
+/// applies playback-rate (pitch) changes with continuous interpolation.
+///
+/// Doing this inside the playback source rather than leaving it to rodio's
+/// mixer is important: the mixer restarts its sample-rate converter at every
+/// reported source span (decoder packet) boundary, which introduces an audible
+/// discontinuity/click on every boundary whenever the file rate differs from
+/// the output device rate (e.g. 44.1 kHz files on a 48 kHz device).
+struct ResampleSource<I: Source> {
+    input: I,
+    in_channels: usize,
+    out_channels: usize,
+    in_rate: f64,
+    out_rate: f64,
+    rate: Arc<AtomicU32>,
+    current: Vec<f32>,
+    next: Vec<f32>,
+    out_frame: Vec<f32>,
+    out_ch: usize,
+    pos: f64,
+    step: f64,
+    initialized: bool,
+    ended: bool,
+}
+
+fn read_input_frame<I: Source>(input: &mut I, channels: usize, dst: &mut [f32]) -> bool {
+    for ch in 0..channels {
+        match input.next() {
+            Some(sample) => dst[ch] = sample,
+            None => return false,
+        }
+    }
+    true
+}
+
+impl<I: Source> ResampleSource<I> {
+    fn new(input: I, out_sample_rate: u32, out_channels: u16, rate: Arc<AtomicU32>) -> Self {
+        let in_channels = (input.channels().get() as usize).max(1);
+        let out_channels = (out_channels as usize).max(1);
+        let in_rate = (input.sample_rate().get() as f64).max(1.0);
+        let out_rate = (out_sample_rate.max(1)) as f64;
+        Self {
+            input,
+            in_channels,
+            out_channels,
+            in_rate,
+            out_rate,
+            rate,
+            current: vec![0.0; in_channels],
+            next: vec![0.0; in_channels],
+            out_frame: vec![0.0; out_channels],
+            out_ch: 0,
+            pos: 0.0,
+            step: in_rate / out_rate,
+            initialized: false,
+            ended: false,
+        }
+    }
+
+    fn reset_state(&mut self) {
+        self.current.fill(0.0);
+        self.next.fill(0.0);
+        self.out_frame.fill(0.0);
+        self.out_ch = 0;
+        self.pos = 0.0;
+        self.initialized = false;
+        self.ended = false;
+    }
+
+    fn prepare_frame(&mut self) -> bool {
+        if self.ended {
+            return false;
+        }
+        if !self.initialized {
+            if !read_input_frame(&mut self.input, self.in_channels, &mut self.current) {
+                self.ended = true;
+                return false;
+            }
+            if !read_input_frame(&mut self.input, self.in_channels, &mut self.next) {
+                self.ended = true;
+                return false;
+            }
+            self.initialized = true;
+            self.pos = 0.0;
+        } else {
+            while self.pos >= 1.0 {
+                self.current.copy_from_slice(&self.next);
+                if !read_input_frame(&mut self.input, self.in_channels, &mut self.next) {
+                    self.ended = true;
+                    return false;
+                }
+                self.pos -= 1.0;
+            }
+        }
+        let speed = f32::from_bits(self.rate.load(Ordering::Relaxed)).clamp(0.25, 4.0) as f64;
+        self.step = (self.in_rate * speed / self.out_rate).max(0.0);
+        let frac = self.pos as f32;
+        for out_ch in 0..self.out_channels {
+            let (cur, nxt) = if self.in_channels == 1 {
+                (self.current[0], self.next[0])
+            } else if out_ch < self.in_channels {
+                (self.current[out_ch], self.next[out_ch])
+            } else {
+                (0.0, 0.0)
+            };
+            self.out_frame[out_ch] = cur + (nxt - cur) * frac;
+        }
+        true
+    }
+}
+
+impl<I: Source> Iterator for ResampleSource<I> {
+    type Item = f32;
+
+    fn next(&mut self) -> Option<f32> {
+        if self.out_ch == 0 && !self.prepare_frame() {
+            return None;
+        }
+        let sample = self.out_frame[self.out_ch];
+        self.out_ch += 1;
+        if self.out_ch >= self.out_channels {
+            self.out_ch = 0;
+            self.pos += self.step;
+        }
+        Some(sample)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (0, None)
+    }
+}
+
+impl<I: Source> Source for ResampleSource<I> {
+    fn current_span_len(&self) -> Option<usize> { None }
+    fn channels(&self) -> rodio::ChannelCount {
+        std::num::NonZeroU16::new(self.out_channels as u16).expect("valid channel count")
+    }
+    fn sample_rate(&self) -> rodio::SampleRate {
+        std::num::NonZeroU32::new(self.out_rate as u32).expect("valid sample rate")
+    }
+    fn total_duration(&self) -> Option<Duration> {
+        let speed = f32::from_bits(self.rate.load(Ordering::Relaxed))
+            .clamp(0.25, 4.0)
+            .max(0.01);
+        self.input.total_duration().map(|d| d.div_f32(speed))
+    }
+    fn try_seek(&mut self, pos: Duration) -> Result<(), SeekError> {
+        let result = self.input.try_seek(pos);
+        if result.is_ok() {
+            self.reset_state();
+        }
+        result
+    }
+}
+
 struct EqSource<I: Source> {
     input: I,
     gains: Arc<Mutex<[f64; 5]>>,
@@ -1201,8 +1413,15 @@ impl<I: Source> Iterator for EqSource<I> {
         let v = self.input.next()?;
         self.counter = self.counter.wrapping_add(1);
         if self.counter & 0x3ff == 0 {
-            let next = self.gains.lock().ok().map(|g| *g);
-            if let Some(g) = next { self.configure(g); }
+            // Never block the audio callback on the UI thread's EQ lock; if
+            // it is busy, pick up the change on the next check a few ms later.
+            let next = match self.gains.try_lock() {
+                Ok(g) => Some(*g),
+                Err(_) => None,
+            };
+            if let Some(g) = next {
+                self.configure(g);
+            }
         }
         if self.flat { return Some(v); }
         let ch = self.chan % self.channels;
@@ -1226,4 +1445,74 @@ impl<I: Source> Source for EqSource<I> {
         if r.is_ok() { for b in self.bands.iter_mut() { b.reset(); } }
         r
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rodio::source::UniformSourceIterator;
+    use std::num::{NonZeroU16, NonZeroU32};
+
+    struct SpanSine {
+        rate: u32,
+        frame: u64,
+        total_frames: u64,
+        span_samples: usize,
+        ch: u8,
+    }
+
+    impl Iterator for SpanSine {
+        type Item = f32;
+        fn next(&mut self) -> Option<f32> {
+            if self.frame >= self.total_frames {
+                return None;
+            }
+            let t = self.frame as f64 / self.rate as f64;
+            let v = (t * 440.0 * std::f64::consts::TAU).sin() as f32 * 0.25;
+            self.ch ^= 1;
+            if self.ch == 0 {
+                self.frame += 1;
+            }
+            Some(v)
+        }
+    }
+
+    impl Source for SpanSine {
+        fn current_span_len(&self) -> Option<usize> { Some(self.span_samples) }
+        fn channels(&self) -> rodio::ChannelCount { NonZeroU16::new(2).unwrap() }
+        fn sample_rate(&self) -> rodio::SampleRate { NonZeroU32::new(self.rate).unwrap() }
+        fn total_duration(&self) -> Option<Duration> { None }
+    }
+
+    #[test]
+    fn resampling_is_continuous_across_decoder_spans() {
+        let rate = Arc::new(AtomicU32::new(1.0f32.to_bits()));
+        let source = SpanSine {
+            rate: 44_100,
+            frame: 0,
+            total_frames: 44_100,
+            span_samples: 2304, // 1152 stereo frames, like a typical MP3/AAC packet
+            ch: 0,
+        };
+        let resampled = ResampleSource::new(source, 48_000, 2, rate);
+        let mut output = UniformSourceIterator::new(
+            resampled,
+            NonZeroU16::new(2).unwrap(),
+            NonZeroU32::new(48_000).unwrap(),
+        );
+        let samples: Vec<f32> = output.by_ref().collect();
+        assert!(samples.len() >= 95_000, "resampled output too short: {}", samples.len());
+        let mut max_d2 = 0.0f32;
+        for frame in 1..(samples.len() / 2 - 1) {
+            let d2 = (samples[2 * (frame + 1)] - 2.0 * samples[2 * frame] + samples[2 * (frame - 1)]).abs();
+            max_d2 = max_d2.max(d2);
+        }
+        let natural = 0.25 * (TAU_F64 * 440.0 / 48_000.0).powi(2) as f32;
+        assert!(
+            max_d2 < natural * 3.0,
+            "resampler introduced discontinuity: max second difference {max_d2:.5}, natural {natural:.5}"
+        );
+    }
+
+    const TAU_F64: f64 = std::f64::consts::TAU;
 }
