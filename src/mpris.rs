@@ -56,6 +56,7 @@ mod linux {
     use std::collections::HashMap;
     use std::sync::mpsc::{channel, Receiver, Sender};
     use std::sync::{Arc, Mutex};
+    use std::time::Instant;
 
     use zbus::blocking::Connection;
     use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
@@ -219,6 +220,8 @@ mod linux {
             let st = self.shared.state.lock().unwrap();
             st.position_ms.max(0) * 1000
         }
+        #[zbus(signal)]
+        async fn seeked(emitter: &zbus::object_server::SignalEmitter<'_>, position: i64) -> zbus::Result<()>;
         #[zbus(property)]
         fn can_go_next(&self) -> bool { true }
         #[zbus(property)]
@@ -237,6 +240,7 @@ mod linux {
         shared: Arc<Shared>,
         conn: Connection,
         actions: Mutex<Receiver<MprisAction>>,
+        last_sync: Mutex<Instant>,
     }
 
     impl MprisServer {
@@ -250,7 +254,7 @@ mod linux {
                 .serve_at(ROOT_PATH, root).ok()?
                 .serve_at(ROOT_PATH, player).ok()?
                 .build().ok()?;
-            Some(Self { shared, conn, actions: Mutex::new(rx) })
+            Some(Self { shared, conn, actions: Mutex::new(rx), last_sync: Mutex::new(Instant::now()) })
         }
 
         pub fn drain_actions(&self) -> Vec<MprisAction> {
@@ -267,6 +271,12 @@ mod linux {
                 *st = next.clone();
                 old
             };
+            let elapsed_ms = {
+                let mut last = self.last_sync.lock().unwrap_or_else(|e| e.into_inner());
+                let elapsed = last.elapsed().as_millis().min(5_000) as i64;
+                *last = Instant::now();
+                elapsed
+            };
             let play_changed = (old.stopped || !old.has_song) != (next.stopped || !next.has_song)
                 || (old.has_song && old.playing != next.playing)
                 || old.stopped != next.stopped;
@@ -279,7 +289,14 @@ mod linux {
             let vol_changed = (old.volume_percent - next.volume_percent).abs() > 1e-6;
             let shuffle_changed = old.shuffle != next.shuffle;
             let loop_changed = old.loop_status != next.loop_status;
-            if !(status_changed || meta_changed || vol_changed || shuffle_changed || loop_changed) {
+            // Detect seeks in the app (including while paused) by comparing the
+            // new position with the position expected from normal playback.
+            let old_playing = !old.stopped && old.has_song && old.playing;
+            let expected_pos = old.position_ms.max(0) + if old_playing { elapsed_ms } else { 0 };
+            let position_jumped = (next.position_ms.max(0) - expected_pos).abs() > 500;
+            let track_changed = old.song_id != next.song_id || old.has_song != next.has_song;
+            let seeked = track_changed || position_jumped;
+            if !(status_changed || meta_changed || vol_changed || shuffle_changed || loop_changed || seeked) {
                 return;
             }
             if let Ok(iref) = self.conn.object_server().interface::<_, PlayerIface>(ROOT_PATH) {
@@ -290,6 +307,7 @@ mod linux {
                 if vol_changed { let _ = zbus::block_on(iface.volume_changed(emit)); }
                 if shuffle_changed { let _ = zbus::block_on(iface.shuffle_changed(emit)); }
                 if loop_changed { let _ = zbus::block_on(iface.loop_status_changed(emit)); }
+                if seeked { let _ = zbus::block_on(PlayerIface::seeked(emit, next.position_ms.max(0) * 1000)); }
             }
         }
     }
