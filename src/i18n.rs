@@ -17,24 +17,54 @@ const SEL_RU: u8 = 2;
 static CURRENT: AtomicU8 = AtomicU8::new(EN);
 static SELECTED: AtomicU8 = AtomicU8::new(SEL_SYSTEM);
 
-/// Resolve the OS locale to a supported UI language.
-fn system_language() -> &'static str {
-    let raw = ["LANGUAGE", "LC_ALL", "LC_MESSAGES", "LANG"]
+/// Raw locale string reported by the environment or the OS.
+///
+/// This is the single source of truth for locale detection: both the UI
+/// language and the lyric translation target derive from it.
+pub fn system_locale() -> String {
+    ["LANGUAGE", "LC_ALL", "LC_MESSAGES", "LANG"]
         .iter()
         .find_map(|key| {
             std::env::var(key)
                 .ok()
                 .filter(|value| !value.trim().is_empty())
         })
-        .unwrap_or_else(system_locale_fallback);
+        .unwrap_or_else(system_locale_fallback)
+}
+
+/// Extract the lowercase base language code from a raw locale string.
+/// Unset/C/POSIX locales fall back to `"en"`.
+pub fn locale_language_code(raw: &str) -> String {
     let first = raw.split(':').next().unwrap_or("");
-    let code: String = first
+    let base = first.split(['.', '@']).next().unwrap_or("");
+    let code = base
+        .split(['_', '-'])
+        .next()
+        .unwrap_or("")
         .trim()
-        .chars()
-        .take_while(|c| c.is_ascii_alphabetic())
-        .collect::<String>()
         .to_ascii_lowercase();
-    if code == "ru" { "ru" } else { "en" }
+    if code.is_empty() || code == "c" || code == "posix" {
+        "en".to_string()
+    } else {
+        code
+    }
+}
+
+/// Canonicalize a persisted/UI language setting.
+/// `""` / `"system"` / `"auto"` -> `"system"`, aliases for English/Russian map
+/// to their codes, and unknown values fall back to `"system"`.
+pub fn normalize_language_setting(setting: &str) -> &'static str {
+    match setting.trim().to_ascii_lowercase().as_str() {
+        "" | "system" | "auto" => "system",
+        "ru" | "russian" => "ru",
+        "en" | "english" => "en",
+        _ => "system",
+    }
+}
+
+/// Resolve the OS locale to a supported UI language.
+fn system_language() -> &'static str {
+    if locale_language_code(&system_locale()) == "ru" { "ru" } else { "en" }
 }
 
 #[cfg(target_os = "windows")]
@@ -54,12 +84,12 @@ fn system_locale_fallback() -> String {
 }
 
 /// Apply the config value (`""` / `"system"`, `"en"`, `"ru"`). Unknown values
-/// fall back to English, matching the Go implementation.
+/// normalize to `"system"` and follow the OS locale.
 pub fn init(setting: &str) {
-    let (selected, code) = match setting.trim().to_ascii_lowercase().as_str() {
-        "" | "system" | "auto" => (SEL_SYSTEM, system_language()),
-        "ru" | "russian" => (SEL_RU, "ru"),
-        _ => (SEL_EN, "en"),
+    let (selected, code) = match normalize_language_setting(setting) {
+        "ru" => (SEL_RU, "ru"),
+        "en" => (SEL_EN, "en"),
+        _ => (SEL_SYSTEM, system_language()),
     };
     SELECTED.store(selected, Ordering::Relaxed);
     CURRENT.store(if code == "ru" { RU } else { EN }, Ordering::Relaxed);
@@ -201,12 +231,41 @@ mod tests {
             crate::translation::target_language_label(),
             "App language · English"
         );
-        init("unknown");
-        assert_eq!(lang(), "en");
-        assert_eq!(language_override(), Some("en"));
         init("");
+        assert_eq!(language_override(), None);
+        let system_lang = lang();
+        let expected_target = locale_language_code(&system_locale());
+        assert_eq!(crate::translation::target_language().0, expected_target);
+        init("unknown");
+        assert_eq!(lang(), system_lang);
         assert_eq!(language_override(), None);
         CURRENT.store(prev, Ordering::Relaxed);
         SELECTED.store(prev_selected, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn parses_locale_language_codes() {
+        assert_eq!(locale_language_code("ru_RU.UTF-8"), "ru");
+        assert_eq!(locale_language_code("de_DE.UTF-8"), "de");
+        assert_eq!(locale_language_code("ru:en_US"), "ru");
+        assert_eq!(locale_language_code("zh-Hans-CN"), "zh");
+        assert_eq!(locale_language_code("pt_BR@latin"), "pt");
+        assert_eq!(locale_language_code("C.UTF-8"), "en");
+        assert_eq!(locale_language_code("POSIX"), "en");
+        assert_eq!(locale_language_code(""), "en");
+        assert_eq!(locale_language_code("  fr_FR "), "fr");
+    }
+
+    #[test]
+    fn normalizes_language_settings() {
+        for setting in ["", "system", "SYSTEM", "auto", " Auto ", "unknown", "fr"] {
+            assert_eq!(normalize_language_setting(setting), "system", "{setting:?}");
+        }
+        for setting in ["ru", "Russian", " RU "] {
+            assert_eq!(normalize_language_setting(setting), "ru", "{setting:?}");
+        }
+        for setting in ["en", "English", " EN "] {
+            assert_eq!(normalize_language_setting(setting), "en", "{setting:?}");
+        }
     }
 }

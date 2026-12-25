@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::api::{fetch_lyrics_sync, load_play_history, save_play_history, SubsonicClient};
@@ -1350,8 +1350,7 @@ impl App {
         self.begin_listen_session(&song);
         self.playing = true; self.track_loaded = false; self.position_ms = 0;
         self.duration_ms = song.duration as i64 * 1000;
-        self.lyrics = LyricsState::default();
-        self.load_translation_cache_if_needed();
+        self.reset_lyrics_state();
         self.cfg.last_queue = self.queue.clone();
         self.cfg.last_track = self.queue_pos;
         self.config_dirty = true;
@@ -1497,21 +1496,51 @@ impl App {
             .filter(|key| !key.is_empty())
     }
 
+    fn cancel_translation_in_flight(&mut self) {
+        if let Some(token) = self.lyrics.translation_cancel.take() {
+            token.store(true, Ordering::Relaxed);
+        }
+        self.lyrics.translation_seq = self.lyrics.translation_seq.wrapping_add(1);
+        self.lyrics.translation_loading = false;
+    }
+
+    fn reset_lyrics_state(&mut self) {
+        self.cancel_translation_in_flight();
+        let seq = self.lyrics.translation_seq;
+        self.lyrics = LyricsState::default();
+        self.lyrics.translation_seq = seq;
+    }
+
+    fn translation_cache_identity(&self, song: &Song, target_code: &str) -> (String, String) {
+        let fingerprint = crate::translation::lyrics_fingerprint(
+            self.lyrics.doc.lines.iter().map(|line| line.text.as_str()),
+        );
+        let key = crate::translation::cache_key(
+            &song.id,
+            &song.title,
+            &song.artist,
+            &song.album,
+            song.duration,
+            target_code,
+            &fingerprint,
+        );
+        (key, fingerprint)
+    }
+
     fn load_translation_cache_if_needed(&mut self) {
         let Some(song) = self.current_song.clone() else { return; };
+        if self.lyrics.doc.lines.is_empty() {
+            return;
+        }
         let (target_code, _) = crate::translation::target_language();
-        let key = format!(
-            "{}|{}|{}|{}|{}|{}",
-            song.id, song.title, song.artist, song.album, song.duration, target_code
-        );
+        let (key, fingerprint) = self.translation_cache_identity(&song, &target_code);
         if self.lyrics.translation_cache_key == key {
             return;
         }
+        self.cancel_translation_in_flight();
         self.lyrics.translation_cache_key = key;
-        self.lyrics.translation_seq = self.lyrics.translation_seq.wrapping_add(1);
-        self.lyrics.translation_loading = false;
         self.lyrics.translation_error.clear();
-        self.lyrics.translation = crate::translation::load_cached(
+        match crate::translation::load_cached(
             &self.paths.cache_dir,
             &song.id,
             &song.title,
@@ -1519,20 +1548,25 @@ impl App {
             &song.album,
             song.duration,
             &target_code,
-        );
+            &fingerprint,
+        ) {
+            Ok(cached) => self.lyrics.translation = cached,
+            Err(err) => {
+                self.lyrics.translation.clear();
+                self.append_log(format!("Translation cache load failed: {}", err));
+            }
+        }
     }
 
     /// Re-evaluate cached translations after the interface language changed.
     /// Invalidates any in-flight request for the previous target language.
     pub fn on_language_changed(&mut self) {
+        self.cancel_translation_in_flight();
         self.lyrics.translation_cache_key.clear();
-        self.lyrics.translation_seq = self.lyrics.translation_seq.wrapping_add(1);
-        if self.current_song.is_some() {
+        self.lyrics.translation.clear();
+        self.lyrics.translation_error.clear();
+        if self.current_song.is_some() && !self.lyrics.doc.lines.is_empty() {
             self.load_translation_cache_if_needed();
-        } else {
-            self.lyrics.translation.clear();
-            self.lyrics.translation_loading = false;
-            self.lyrics.translation_error.clear();
         }
     }
 
@@ -1541,6 +1575,9 @@ impl App {
         let on = self.cfg.translate_lyrics
             && (has_translation || self.lyrics.translation_loading);
         if on {
+            if self.lyrics.translation_loading || self.lyrics.translation_cancel.is_some() {
+                self.cancel_translation_in_flight();
+            }
             self.cfg.translate_lyrics = false;
             self.persist_config();
             return;
@@ -1572,32 +1609,48 @@ impl App {
             self.set_note(i18n::t("Lyrics are not loaded yet.").into());
             return;
         }
+        if crate::translation::request_in_flight() {
+            self.set_note(i18n::t("Another translation is already in progress.").into());
+            return;
+        }
         let Some(key) = self.gemini_api_key() else {
             self.set_note(i18n::t("Gemini API key is required. Add it in Settings → Lyrics Translation.").into());
             return;
         };
         let Some(song) = self.current_song.clone() else { return; };
         let (target_code, target_name) = crate::translation::target_language();
+        let song_lines: Vec<String> = self
+            .lyrics
+            .doc
+            .lines
+            .iter()
+            .filter(|line| !line.text.trim().is_empty())
+            .map(|line| line.text.clone())
+            .collect();
         let mut seen = std::collections::HashSet::new();
         let mut missing = Vec::new();
-        for line in &self.lyrics.doc.lines {
-            let text = line.text.as_str();
-            if text.trim().is_empty() || !text.chars().any(|c| c.is_alphabetic()) {
+        for text in &song_lines {
+            if !text.chars().any(|c| c.is_alphabetic()) {
                 continue;
             }
             if self.lyrics.translation.contains_key(text) {
                 continue;
             }
-            if seen.insert(text.to_string()) {
-                missing.push(text.to_string());
+            if seen.insert(text.clone()) {
+                missing.push(text.clone());
             }
         }
         if missing.is_empty() {
             return;
         }
+        if let Some(old) = self.lyrics.translation_cancel.take() {
+            old.store(true, Ordering::Relaxed);
+        }
         self.lyrics.translation_seq = self.lyrics.translation_seq.wrapping_add(1);
         let seq = self.lyrics.translation_seq;
         let track_key = self.lyrics.track_key.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.lyrics.translation_cancel = Some(cancel.clone());
         self.lyrics.translation_loading = true;
         self.lyrics.translation_error.clear();
         let tx = self.tx.clone();
@@ -1606,9 +1659,11 @@ impl App {
                 &key,
                 &song.title,
                 &song.artist,
+                &song_lines,
                 &missing,
                 &target_code,
                 &target_name,
+                &cancel,
             );
             let _ = tx.send(BackendMsg::LyricsTranslationDone {
                 track_key,
@@ -1623,6 +1678,7 @@ impl App {
         self.load_translation_cache_if_needed();
         let key = format!("{}|{}|{}|{}", song.title.trim().to_lowercase(), song.artist.trim().to_lowercase(), song.album.trim().to_lowercase(), song.duration);
         if self.lyrics.loading || (self.lyrics.track_key == key && !self.lyrics.doc.lines.is_empty()) { return; }
+        self.cancel_translation_in_flight();
         self.lyrics_loading_seq += 1;
         let seq = self.lyrics_loading_seq;
         self.lyrics.track_key = key.clone(); self.lyrics.loading = true; self.lyrics.message.clear();
@@ -1633,8 +1689,7 @@ impl App {
         });
     }
     pub fn refetch_lyrics(&mut self) {
-        self.lyrics = LyricsState::default();
-        self.lyrics.loading = true; self.lyrics.message.clear();
+        self.reset_lyrics_state();
         self.ensure_lyrics();
     }
     pub fn update_lyrics_active(&mut self) {
@@ -2785,37 +2840,75 @@ impl App {
                     if self.lyrics.track_key == track_key {
                         self.lyrics.loading = false;
                         match result {
-                            Ok(doc) => { self.lyrics.doc = doc; self.lyrics.message.clear(); self.update_lyrics_active(); }
+                            Ok(doc) => {
+                                self.lyrics.doc = doc;
+                                self.lyrics.message.clear();
+                                self.update_lyrics_active();
+                                if self.lyrics.doc.lines.is_empty() {
+                                    self.cancel_translation_in_flight();
+                                    self.lyrics.translation_cache_key.clear();
+                                    self.lyrics.translation.clear();
+                                    self.lyrics.translation_error.clear();
+                                } else {
+                                    self.load_translation_cache_if_needed();
+                                }
+                            }
                             Err(e) => { self.lyrics.message = e; }
                         }
                     }
                 }
                 BackendMsg::LyricsTranslationDone { track_key, seq, result } => {
                     if self.lyrics.track_key == track_key && self.lyrics.translation_seq == seq {
+                        let token = self.lyrics.translation_cancel.take();
+                        let active = token.as_ref().is_some_and(|t| !t.load(Ordering::Relaxed));
                         self.lyrics.translation_loading = false;
-                        match result {
-                            Ok(lines) => {
-                                for (original, translation) in lines {
-                                    self.lyrics.translation.insert(original, translation);
+                        if active {
+                            match result {
+                                Ok(lines) => {
+                                    let song = self.current_song.clone();
+                                    let target = crate::translation::target_language().0;
+                                    let identity = song.as_ref().map(|song| {
+                                        self.translation_cache_identity(song, &target)
+                                    });
+                                    let cancelled = token
+                                        .as_ref()
+                                        .is_some_and(|t| t.load(Ordering::Relaxed));
+                                    if cancelled {
+                                        // Cancelled before storing: drop the result.
+                                    } else if let (Some(song), Some((expected_key, fingerprint))) =
+                                        (song, identity)
+                                    {
+                                        if expected_key != self.lyrics.translation_cache_key {
+                                            // Lyrics or language changed while the request ran.
+                                        } else {
+                                            for (original, translation) in lines {
+                                                self.lyrics.translation.insert(original, translation);
+                                            }
+                                            self.lyrics.translation_error.clear();
+                                            let stored = crate::translation::store_cached(
+                                                &self.paths.cache_dir,
+                                                &song.id,
+                                                &song.title,
+                                                &song.artist,
+                                                &song.album,
+                                                song.duration,
+                                                &target,
+                                                &fingerprint,
+                                                &self.lyrics.translation,
+                                            );
+                                            if let Err(err) = stored {
+                                                self.append_log(format!(
+                                                    "Translation cache save failed: {}",
+                                                    err
+                                                ));
+                                            }
+                                        }
+                                    }
                                 }
-                                self.lyrics.translation_error.clear();
-                                if let Some(song) = self.current_song.clone() {
-                                    let (target_code, _) = crate::translation::target_language();
-                                    crate::translation::store_cached(
-                                        &self.paths.cache_dir,
-                                        &song.id,
-                                        &song.title,
-                                        &song.artist,
-                                        &song.album,
-                                        song.duration,
-                                        &target_code,
-                                        &self.lyrics.translation,
-                                    );
+                                Err(e) => {
+                                    self.lyrics.translation_error = e.clone();
+                                    self.set_note(i18n::tf("Translation error: {}", &[&e]));
                                 }
-                            }
-                            Err(e) => {
-                                self.lyrics.translation_error = e.clone();
-                                self.set_note(i18n::tf("Translation error: {}", &[&e]));
                             }
                         }
                     }

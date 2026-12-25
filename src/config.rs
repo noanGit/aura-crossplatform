@@ -25,6 +25,7 @@ pub fn load_config(paths: &Paths) -> Config {
     cfg.stream_quality = stream_q.to_string();
     cfg.max_bitrate = stream_br;
     cfg.download_quality = normalize_download_quality(&cfg.download_quality).to_string();
+    cfg.language = crate::i18n::normalize_language_setting(&cfg.language).to_string();
     if !cfg.zoom_factor.is_finite() {
         cfg.zoom_factor = 1.0;
     }
@@ -110,4 +111,42 @@ fn atomic_write(path: &Path, data: &[u8]) -> Result<(), String> {
 
     // Fallback to a direct write if temp+rename was unavailable.
     fs::write(path, data).map_err(|e| format!("write {}: {}", path.display(), e))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[test]
+    fn load_config_normalizes_language() {
+        static CTR: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "aurora-config-test-{}-{}",
+            std::process::id(),
+            CTR.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let paths = Paths {
+            config_dir: dir.clone(),
+            data_dir: dir.clone(),
+            cache_dir: dir.clone(),
+            downloads_dir: dir.clone(),
+            lyrics_dir: dir.clone(),
+            cover_dir: dir.clone(),
+            config_file: dir.join("config.json"),
+            secrets_file: dir.join("secrets.json"),
+        };
+        for (raw, expected) in [
+            ("russian", "ru"),
+            ("English", "en"),
+            ("auto", "system"),
+            ("", "system"),
+            ("fr", "system"),
+        ] {
+            fs::write(&paths.config_file, format!("{{\"language\":\"{raw}\"}}")).unwrap();
+            assert_eq!(load_config(&paths).language, expected, "{raw:?}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
