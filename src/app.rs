@@ -936,7 +936,7 @@ impl App {
         if let Some(client) = self.client.clone() {
             client.clear_api_cache();
         }
-        self.set_note_info(i18n::t("Refreshing server..."));
+        self.set_note_info_scoped(i18n::t("Refreshing server..."), NoteScope::Servers);
         self.load_home();
         self.start_prefetch();
     }
@@ -1771,7 +1771,7 @@ impl App {
         let pass = pass.into();
         let friendly = friendly.into();
         let url = url.trim().to_string();
-        if url.is_empty() || user.trim().is_empty() { self.set_note_error(i18n::t("Server URL and username are required.")); return; }
+        if url.is_empty() || user.trim().is_empty() { self.set_note_error_scoped(i18n::t("Server URL and username are required."), NoteScope::Servers); return; }
         let url = if url.starts_with("http://") || url.starts_with("https://") { url } else { format!("http://{}", url) };
         let id = make_id();
         let srv = Server { id: id.clone(), url: url.clone(), local_url: String::new(), username: user.trim().to_string(), friendly_name: friendly.trim().to_string(), password: String::new(), api_key: String::new(), headers: HashMap::new() };
@@ -1798,7 +1798,7 @@ impl App {
         if self.cfg.current_server == id {
             if let Some(srv) = self.current_server() { self.start_connect(srv); }
         }
-        self.set_note_success(i18n::t("Server updated."));
+        self.set_note_success_scoped(i18n::t("Server updated."), NoteScope::Servers);
         Ok(())
     }
     pub fn delete_server(&mut self, id: &str) -> Result<(), String> {
@@ -1811,7 +1811,7 @@ impl App {
             self.logout_cleanup();
         }
         self.persist_config();
-        self.set_note_success(i18n::t("Server removed."));
+        self.set_note_success_scoped(i18n::t("Server removed."), NoteScope::Servers);
         Ok(())
     }
     fn logout_cleanup(&mut self) {
@@ -2840,12 +2840,12 @@ impl App {
                                 self.load_home(); self.load_playlists(); self.start_prefetch();
                                 self.maybe_auto_refresh_radar();
                             }
-                            Err(e) => { self.connected = false; self.connecting = false; self.connect_error = e.clone(); self.set_note_error(e); }
+                            Err(e) => { self.connected = false; self.connecting = false; self.connect_error = e.clone(); self.set_note_error_scoped(e, NoteScope::Servers); }
                         }
                     } else {
                         match result {
-                            Ok(()) => self.set_note_success(i18n::t("Server ping OK.")),
-                            Err(e) => self.set_note_error(i18n::tf("Server ping failed: {}", &[&e])),
+                            Ok(()) => self.set_note_success_scoped(i18n::t("Server ping OK."), NoteScope::Servers),
+                            Err(e) => self.set_note_error_scoped(i18n::tf("Server ping failed: {}", &[&e]), NoteScope::Servers),
                         }
                     }
                 }

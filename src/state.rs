@@ -221,6 +221,7 @@ pub enum NoteScope {
     General,
     LastFm,
     Gemini,
+    Servers,
 }
 
 /// Typed status message used by background work and UI actions. Keeping the

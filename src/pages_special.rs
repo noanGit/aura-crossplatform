@@ -1544,12 +1544,21 @@ fn pane_servers(app: &mut App, ui: &mut egui::Ui, theme: &Theme) -> bool {
     let mut edit_id = temp_string(ui, "settings.server.edit_id");
     let connecting_label = i18n::t("Connecting to server...");
     let mut note = temp_string(ui, "settings.server.note");
-    let note_at_save = temp_string(ui, "settings.server.note_at_save");
-    // Only hand off the local "Connecting..." form state once the async
-    // connection produces a new status; all other app notes belong to their
-    // own pane and must not leak into this form.
-    if note == connecting_label && app.note != note_at_save && !app.connecting {
-        note = app.note.clone();
+    // Typed server-scoped notes only: while connecting show the local progress
+    // label, otherwise mirror the latest server note without inspecting text.
+    if app.connecting {
+        if note != connecting_label {
+            note = connecting_label.to_string();
+            set_temp_string(ui, "settings.server.note", note.clone());
+        }
+    } else if app.note_scope == NoteScope::Servers && !app.note.trim().is_empty() {
+        let current = app.note.trim().to_string();
+        if note != current {
+            note = current;
+            set_temp_string(ui, "settings.server.note", note.clone());
+        }
+    } else if note == connecting_label {
+        note.clear();
         set_temp_string(ui, "settings.server.note", note.clone());
     }
 
@@ -1674,7 +1683,6 @@ fn pane_servers(app: &mut App, ui: &mut egui::Ui, theme: &Theme) -> bool {
             });
             set_temp_string(ui, "settings.server.edit_id", edit_id.clone());
             set_temp_string(ui, "settings.server.note", String::new());
-            set_temp_string(ui, "settings.server.note_at_save", String::new());
             set_temp_string(ui, "settings.server.name", name);
             set_temp_string(ui, "settings.server.url", srv.url);
             set_temp_string(ui, "settings.server.user", srv.username);
@@ -1689,7 +1697,10 @@ fn pane_servers(app: &mut App, ui: &mut egui::Ui, theme: &Theme) -> bool {
         "Edit server"
     };
     let form_note = temp_string(ui, "settings.server.note");
-    let form_note_color = if !form_note.is_empty() && form_note == app.note.trim() {
+    let form_note_color = if !form_note.is_empty()
+        && app.note_scope == NoteScope::Servers
+        && form_note == app.note.trim()
+    {
         match app.note_level {
             NoteLevel::Error => ERR_COLOR,
             NoteLevel::Success => OK_COLOR,
@@ -1857,18 +1868,11 @@ fn pane_servers(app: &mut App, ui: &mut egui::Ui, theme: &Theme) -> bool {
         let user_trim = user.trim().to_string();
         if url_trim.is_empty() || user_trim.is_empty() {
             let msg = i18n::t("Server URL and username are required.").to_string();
-            app.set_note_error(msg.clone());
+            app.set_note_error_scoped(msg.clone(), NoteScope::Servers);
             set_temp_string(ui, "settings.server.note", msg);
-            set_temp_string(ui, "settings.server.note_at_save", app.note.clone());
         } else if cur_edit.is_empty() {
             app.save_new_server(url_trim, user_trim, pass, name.trim());
-            let after = app.note.clone();
-            set_temp_string(ui, "settings.server.note_at_save", after.clone());
-            if app.connecting {
-                set_temp_string(ui, "settings.server.note", connecting_label.to_string());
-            } else {
-                set_temp_string(ui, "settings.server.note", after);
-            }
+            set_temp_string(ui, "settings.server.note", String::new());
             set_temp_string(ui, "settings.server.name", String::new());
             set_temp_string(ui, "settings.server.url", String::new());
             set_temp_string(ui, "settings.server.user", String::new());
@@ -1895,10 +1899,8 @@ fn pane_servers(app: &mut App, ui: &mut egui::Ui, theme: &Theme) -> bool {
             if active {
                 app.refresh_server();
                 set_temp_string(ui, "settings.server.note", connecting_label.to_string());
-                set_temp_string(ui, "settings.server.note_at_save", app.note.clone());
             } else {
                 set_temp_string(ui, "settings.server.note", String::new());
-                set_temp_string(ui, "settings.server.note_at_save", app.note.clone());
             }
         }
     }
@@ -1925,7 +1927,6 @@ fn pane_servers(app: &mut App, ui: &mut egui::Ui, theme: &Theme) -> bool {
         ui.data_mut(|d| d.insert_temp(delete_confirm_id, false));
         set_temp_string(ui, "settings.server.edit_id", String::new());
         set_temp_string(ui, "settings.server.note", String::new());
-        set_temp_string(ui, "settings.server.note_at_save", String::new());
         set_temp_string(ui, "settings.server.name", String::new());
         set_temp_string(ui, "settings.server.url", String::new());
         set_temp_string(ui, "settings.server.user", String::new());
@@ -1938,15 +1939,12 @@ fn pane_servers(app: &mut App, ui: &mut egui::Ui, theme: &Theme) -> bool {
         ui.data_mut(|d| d.insert_temp(delete_confirm_id, false));
         set_temp_string(ui, "settings.server.edit_id", String::new());
         set_temp_string(ui, "settings.server.note", String::new());
-        set_temp_string(ui, "settings.server.note_at_save", String::new());
         set_temp_string(ui, "settings.server.name", String::new());
         set_temp_string(ui, "settings.server.url", String::new());
         set_temp_string(ui, "settings.server.user", String::new());
         set_temp_string(ui, "settings.server.pass", String::new());
     }
     vspace(ui, 14.0);
-    // A later frame may pick up the "Connecting..." note that was just set.
-    let _ = note;
     false
 }
 
