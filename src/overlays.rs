@@ -1240,15 +1240,19 @@ fn np_lyrics(
         if wheel.abs() > 0.0 && max_off > 0.0 {
             st.offset = (st.offset - wheel).clamp(0.0, max_off);
             st.scroll_target = st.offset;
-            st.browsing_until = time + 2.0;
+            if timed {
+                st.browsing_until = time + 2.0;
+            }
             ctx.request_repaint();
         }
-        let browsing_now = time < st.browsing_until;
-        if !browsing_now && prev_browsing {
+        // Only timed lyrics auto-follow the active line; plain lyrics stay at
+        // the user's manually scrolled position.
+        let browsing_now = timed && time < st.browsing_until;
+        if !browsing_now && prev_browsing && timed {
             force_center = true;
         }
         st.prev_browsing = browsing_now;
-        if force_center && !browsing_now {
+        if force_center && !browsing_now && timed {
             st.scroll_from = st.offset;
             st.scroll_target = target_off;
             st.scroll_start = time;
@@ -1258,7 +1262,7 @@ fn np_lyrics(
         }
         st.offset = st.offset.clamp(0.0, max_off);
     }
-    let browsing = time < st.browsing_until;
+    let browsing = timed && time < st.browsing_until;
     if browsing {
         let remain = ((st.browsing_until - time) * 1000.0).clamp(10.0, 200.0) as u64;
         ctx.request_repaint_after(Duration::from_millis(remain));

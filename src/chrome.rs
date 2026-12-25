@@ -2696,9 +2696,13 @@ pub fn draw_lyrics_view(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect, key:
         if scrolling {
             st.browsing_until = now + 2.0;
         }
-        let browsing = timed && now < st.browsing_until;
+        // Untimed (plain) lyrics have no active line to follow, so they are
+        // always in manual-browsing mode and keep the user's scroll offset.
+        let browsing = !timed || now < st.browsing_until;
         if browsing {
-            ui.ctx().request_repaint_after(Duration::from_millis(200));
+            if timed {
+                ui.ctx().request_repaint_after(Duration::from_millis(200));
+            }
             st.pending = None;
         }
         let prev_browsing = st.was_browsing;
