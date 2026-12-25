@@ -7,7 +7,7 @@ use crate::images::{IconColor, ImageCache};
 use crate::model::*;
 use crate::state::{
     App, MenuTarget, Mix, RadarRelease, RadarTrack, ShelfScrollState, SongSort, SongSortColumn,
-    SongSortDir, WrappedAlbum, WrappedArtist, WrappedGenre, WrappedSong, WrappedState,
+    SongSortDir, StatusNote, WrappedAlbum, WrappedArtist, WrappedGenre, WrappedSong, WrappedState,
 };
 use crate::theme::{self, Theme};
 use crate::widgets;
@@ -318,8 +318,14 @@ fn draw_top_heading(ui: &Ui, rect: Rect, text: &str, size: f32, color: Color32, 
     painter.text(pos2(x, rect.top()), align, text, font, color);
 }
 
+/// Draws empty-state copy; `text` must be static UI copy because it is
+/// translated through the dictionary.
 fn draw_empty_msg(ui: &Ui, x: f32, y: f32, w: f32, text: &str, th: &Theme) -> f32 {
-    let text = i18n::t(text);
+    draw_empty_msg_raw(ui, x, y, w, i18n::t(text), th)
+}
+
+/// Draws pre-localized or dynamic empty-state text without translating it.
+fn draw_empty_msg_raw(ui: &Ui, x: f32, y: f32, w: f32, text: &str, th: &Theme) -> f32 {
     if text.is_empty() {
         return 0.0;
     }
@@ -331,11 +337,12 @@ fn draw_empty_msg(ui: &Ui, x: f32, y: f32, w: f32, text: &str, th: &Theme) -> f3
     lines * body_line_h(16.0)
 }
 
+/// Static UI empty-message helper (translated).
 fn empty_message(ui: &mut Ui, th: &Theme, text: &str) {
     let text = i18n::t(text);
     let origin = ui.cursor().min;
     let w = ui.available_width().min(760.0).max(60.0);
-    let h = draw_empty_msg(ui, origin.x, origin.y, w, text, th);
+    let h = draw_empty_msg_raw(ui, origin.x, origin.y, w, text, th);
     ui.add_space(h + 8.0);
 }
 
@@ -366,7 +373,9 @@ fn draw_error_banner(
         Color32::from_rgba_unmultiplied(0xFF, 0x8A, 0x9A, 0x50),
     );
     let btn_w = if retry_label.is_empty() { 0.0 } else { 132.0 };
-    let msg = i18n::tf("Could not load: {}", &[i18n::t(err)]);
+    // `err` is a dynamic server/backend error string; only the surrounding
+    // template is UI copy and may be translated.
+    let msg = i18n::tf("Could not load: {}", &[err]);
     draw_row_text(
         ui,
         Rect::from_min_max(
@@ -571,7 +580,8 @@ fn cover_play_overlay(app: &mut App, ui: &mut Ui, th: &Theme, cover_rect: Rect, 
     circle_play(app, ui, th, cover_rect.center(), bs, icon, alpha)
 }
 
-/// Gio-style button (radius 8, secondary or accent).
+/// Gio-style button (radius 8, secondary or accent). `label` is static UI
+/// copy and is translated.
 #[allow(clippy::too_many_arguments)]
 fn go_button(
     app: &mut App,
@@ -744,6 +754,7 @@ fn action_buttons_flow(
     (total_h, clicked)
 }
 
+/// Header with an inline action; title/subtitle/label are static UI copy.
 fn header_with_action(
     app: &mut App,
     ui: &mut Ui,
@@ -800,11 +811,13 @@ fn header_with_action(
     clicked
 }
 
+/// Static section heading (translated UI copy).
 fn draw_section_title(ui: &mut Ui, th: &Theme, x: f32, y: f32, text: &str) -> f32 {
     flow_text_top(ui, x, y, i18n::t(text), 52.0, true, th.text);
     vavin_line_h(52.0)
 }
 
+/// Static page label heading (translated UI copy).
 fn section_title(ui: &mut Ui, th: &Theme, text: &str, first: bool) {
     if !first {
         ui.add_space(18.0);
@@ -998,6 +1011,9 @@ fn draw_paged_header(
     (y.max(58.0), go)
 }
 
+/// Draws a page header. `title` is static UI copy and is translated;
+/// `subtitle` is rendered verbatim because callers pass pre-localized text or
+/// dynamic data such as the search query.
 fn draw_page_header(
     ui: &Ui,
     x: f32,
@@ -1971,6 +1987,7 @@ fn quick_picks_at(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Shelf header; `title` is static UI copy and is translated.
 fn shelf_header(
     app: &mut App,
     ui: &mut Ui,
@@ -2686,6 +2703,7 @@ fn paint_sort_arrow(ui: &Ui, center: Pos2, dir: SongSortDir, color: Color32) {
         .add(egui::Shape::convex_polygon(vec![a, b, c], color, Stroke::NONE));
 }
 
+/// Song table sort header; `label` is static UI copy and is translated.
 fn draw_sortable_header(
     app: &mut App,
     ui: &mut Ui,
@@ -4469,9 +4487,12 @@ fn playlist_detail_view(
                                 let res = client.update_playlist(&pid, None, None, None, &[], &rem);
                                 let _ = tx.send(crate::state::BackendMsg::PlaylistMutation {
                                     note: if res.is_ok() {
-                                        i18n::t("Removed from playlist.").into()
+                                        StatusNote::success(i18n::t("Removed from playlist."))
                                     } else {
-                                        i18n::tf("Playlist error: {}", &[&res.unwrap_err().to_string()])
+                                        StatusNote::error(i18n::tf(
+                                            "Playlist error: {}",
+                                            &[&res.unwrap_err().to_string()],
+                                        ))
                                     },
                                     refresh: true,
                                 });
@@ -4630,7 +4651,8 @@ struct ActionSpec<'a> {
     text_size: f32,
 }
 
-/// Gio-style button with secondary / accent / flat variants.
+/// Gio-style button with secondary / accent / flat variants. `label` is
+/// static UI copy and is translated.
 #[allow(clippy::too_many_arguments)]
 fn styled_button(
     app: &mut App,
@@ -4886,6 +4908,17 @@ fn mix_category_label(mix: &Mix) -> String {
 fn mix_display_title(mix: &Mix) -> String {
     let title = mix.title.trim();
     let title = if title.is_empty() { "Mix" } else { title };
+    // Genre mix titles embed the server's genre spelling verbatim. Only the
+    // "Mix" template is UI copy; the genre itself must never be translated.
+    if mix.kind.trim().eq_ignore_ascii_case("genre") {
+        if let Some(stem) = title.strip_suffix(" Mix") {
+            let stem = stem.trim();
+            if !stem.is_empty() {
+                return i18n::tf("{} Mix", &[stem]);
+            }
+        }
+        return title.to_string();
+    }
     let translated = i18n::t(title);
     if translated == title {
         if let Some(stem) = title.strip_suffix(" Mix") {
@@ -4902,7 +4935,11 @@ fn mix_display_subtitle(mix: &Mix) -> String {
         .strip_prefix("Your ")
         .and_then(|rest| rest.strip_suffix(" favorites"))
     {
-        let genre = i18n::t(genre);
+        let genre = if mix.kind.trim().eq_ignore_ascii_case("genre") {
+            genre
+        } else {
+            i18n::t(genre)
+        };
         return i18n::tf("Your {} favorites", &[genre]);
     }
     i18n::t(raw).to_string()
@@ -5487,6 +5524,8 @@ fn mix_groups<'a>(mixes: &'a [Mix]) -> Vec<(String, &'static str, Vec<&'a Mix>)>
     groups
 }
 
+/// Made-for-you notice card; `title`/`body` are static UI copy and are
+/// translated.
 fn made_notice_card(
     app: &mut App,
     ui: &mut Ui,
@@ -6146,6 +6185,8 @@ fn wrapped_controls(
     h
 }
 
+/// `label` is static UI copy and is translated; `value` (artist/genre data)
+/// is rendered verbatim.
 fn wrapped_draw_fav(ui: &Ui, th: &Theme, x: f32, y: f32, cw: f32, label: &str, value: &str) {
     let label = i18n::t(label);
     let cw = cw.max(40.0);
@@ -6264,6 +6305,7 @@ fn wrapped_hero_panel(ui: &Ui, th: &Theme, origin: Pos2, w: f32, wrapped: &Wrapp
     h
 }
 
+/// `items` labels are static UI copy and are translated; values are verbatim.
 fn wrapped_stats_tiles(ui: &Ui, th: &Theme, origin: Pos2, w: f32, items: &[(&str, String)]) -> f32 {
     let cols = if w < 620.0 { 2usize } else { 3usize };
     let gap = 12.0f32;
@@ -7176,6 +7218,7 @@ fn draw_radar_trail_check(ui: &Ui, trail: Rect, color: Color32) {
     painter.line_segment([p1, p2], egui::Stroke::new(w, color));
 }
 
+/// Static radar message card; `title` and `note` are UI copy and translated.
 fn radar_message_card(
     ui: &mut Ui,
     th: &Theme,
@@ -7184,8 +7227,18 @@ fn radar_message_card(
     title: &str,
     note: &str,
 ) -> f32 {
-    let title = i18n::t(title);
-    let note = i18n::t(note);
+    radar_message_card_raw(ui, th, origin, w, i18n::t(title), i18n::t(note))
+}
+
+/// Non-translating radar message card for dynamic notes such as artist names.
+fn radar_message_card_raw(
+    ui: &mut Ui,
+    th: &Theme,
+    origin: Pos2,
+    w: f32,
+    title: &str,
+    note: &str,
+) -> f32 {
     let h = if w < 480.0 { 150.0 } else { 118.0 };
     let rect = Rect::from_min_size(origin, vec2(w, h));
     theme::glass_panel(ui.painter(), rect, 16.0, th);
@@ -7440,7 +7493,7 @@ fn play_radar_previews(app: &mut App, shuffle: bool) {
         }
     }
     if songs.is_empty() {
-        app.set_note(i18n::t("No previews available yet.").to_string());
+        app.set_note_error(i18n::t("No previews available yet."));
         return;
     }
     app.play_list(&songs, 0, shuffle);
@@ -7691,7 +7744,7 @@ fn radar_track_list_panel(
     if let Some(idx) = clicked_idx {
         if idx < tracks.len() {
             if !radar_preview_ok(&tracks[idx].preview) {
-                app.set_note(i18n::t("No preview for this song.").to_string());
+                app.set_note_error(i18n::t("No preview for this song."));
             } else if idx < songs.len() {
                 app.play_list(songs, idx, false);
             }
@@ -7917,7 +7970,7 @@ fn radar_release_body(
         let h = radar_track_list_panel(app, ui, th, pos2(x, y), w, release, &tracks, &all_songs);
         y += h;
     } else if loading {
-        let h = radar_message_card(ui, th, pos2(x, y), w, i18n::t("Loading tracks..."), &byline);
+        let h = radar_message_card_raw(ui, th, pos2(x, y), w, i18n::t("Loading tracks..."), &byline);
         y += h;
     } else if !err_text.is_empty() {
         let retry = draw_error_banner(app, ui, th, pos2(x, y), w, &err_text, "Try again");
@@ -7927,7 +7980,7 @@ fn radar_release_body(
             app.ensure_radar_tracks(&release.id);
         }
     } else {
-        let h = radar_message_card(ui, th, pos2(x, y), w, i18n::t("Loading tracks..."), &byline);
+        let h = radar_message_card_raw(ui, th, pos2(x, y), w, i18n::t("Loading tracks..."), &byline);
         y += h;
     }
     y - origin.y

@@ -198,6 +198,56 @@ pub enum MenuTarget {
     Tuner,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum NoteLevel {
+    #[default]
+    Info,
+    Success,
+    Error,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum NoteScope {
+    #[default]
+    General,
+    LastFm,
+    Gemini,
+}
+
+/// Typed status message used by background work and UI actions. Keeping the
+/// level and scope separate from the (already localized or dynamic) text lets
+/// the UI style statuses without inspecting their contents.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StatusNote {
+    pub level: NoteLevel,
+    pub scope: NoteScope,
+    pub text: String,
+}
+
+impl StatusNote {
+    pub fn new(level: NoteLevel, scope: NoteScope, text: impl Into<String>) -> Self {
+        Self { level, scope, text: text.into() }
+    }
+    pub fn info(text: impl Into<String>) -> Self {
+        Self::new(NoteLevel::Info, NoteScope::General, text)
+    }
+    pub fn success(text: impl Into<String>) -> Self {
+        Self::new(NoteLevel::Success, NoteScope::General, text)
+    }
+    pub fn error(text: impl Into<String>) -> Self {
+        Self::new(NoteLevel::Error, NoteScope::General, text)
+    }
+    pub fn info_in(scope: NoteScope, text: impl Into<String>) -> Self {
+        Self::new(NoteLevel::Info, scope, text)
+    }
+    pub fn success_in(scope: NoteScope, text: impl Into<String>) -> Self {
+        Self::new(NoteLevel::Success, scope, text)
+    }
+    pub fn error_in(scope: NoteScope, text: impl Into<String>) -> Self {
+        Self::new(NoteLevel::Error, scope, text)
+    }
+}
+
 #[derive(Default)]
 pub struct UiState {
     pub sidebar_open: bool,
@@ -326,12 +376,12 @@ pub enum BackendMsg {
         seq: u64,
         result: Result<HashMap<String, String>, String>,
     },
-    PlaylistMutation { note: String, refresh: bool },
+    PlaylistMutation { note: StatusNote, refresh: bool },
     FavoriteDone { kind: String, id: String, starred: bool, result: Result<(), String> },
     PingDone { server_id: String, result: Result<(), String> },
     GenresLoaded(Vec<GenreEntry>),
     MusicFoldersLoaded(Vec<MusicFolder>),
-    Note(String),
+    Note(StatusNote),
     Audio(AudioEvent),
     TrackStarted { duration_ms: i64 },
     DownloadProgress { id: String, progress: f64, done: u64, total: u64 },
@@ -353,6 +403,8 @@ pub enum BackendMsg {
 pub struct LogEntry {
     pub time: String,
     pub message: String,
+    pub level: NoteLevel,
+    pub scope: NoteScope,
 }
 
 pub struct App {
@@ -364,6 +416,8 @@ pub struct App {
     pub connecting: bool,
     pub connect_error: String,
     pub note: String,
+    pub note_level: NoteLevel,
+    pub note_scope: NoteScope,
     pub logs: Vec<LogEntry>,
     pub route: Route,
     pub section_route: String,
@@ -476,6 +530,14 @@ impl App {
         let _ = self.tx.send(msg);
     }
     pub fn append_log(&mut self, message: impl Into<String>) {
+        self.append_log_with(NoteLevel::Info, NoteScope::General, message);
+    }
+    pub fn append_log_with(
+        &mut self,
+        level: NoteLevel,
+        scope: NoteScope,
+        message: impl Into<String>,
+    ) {
         let message = message.into().trim().to_string();
         if message.is_empty() {
             return;
@@ -486,15 +548,49 @@ impl App {
         self.logs.push(LogEntry {
             time: chrono::Local::now().format("%H:%M:%S").to_string(),
             message,
+            level,
+            scope,
         });
     }
+    /// Sets an informational general note (level `Info`, scope `General`).
     pub fn set_note(&mut self, note: String) {
+        self.set_note_scoped(note, NoteLevel::Info, NoteScope::General);
+    }
+    pub fn set_note_scoped(
+        &mut self,
+        note: impl Into<String>,
+        level: NoteLevel,
+        scope: NoteScope,
+    ) {
         self.note = note.into();
+        self.note_level = level;
+        self.note_scope = scope;
         self.ui.note_rev = self.ui.note_rev.wrapping_add(1);
-        if !self.note.trim().is_empty() {
-            let message = self.note.clone();
-            self.append_log(message);
+        let message = self.note.trim().to_string();
+        if !message.is_empty() {
+            self.append_log_with(level, scope, message);
         }
+    }
+    pub fn set_note_info(&mut self, note: impl Into<String>) {
+        self.set_note_scoped(note, NoteLevel::Info, NoteScope::General);
+    }
+    pub fn set_note_success(&mut self, note: impl Into<String>) {
+        self.set_note_scoped(note, NoteLevel::Success, NoteScope::General);
+    }
+    pub fn set_note_error(&mut self, note: impl Into<String>) {
+        self.set_note_scoped(note, NoteLevel::Error, NoteScope::General);
+    }
+    pub fn set_note_info_scoped(&mut self, note: impl Into<String>, scope: NoteScope) {
+        self.set_note_scoped(note, NoteLevel::Info, scope);
+    }
+    pub fn set_note_success_scoped(&mut self, note: impl Into<String>, scope: NoteScope) {
+        self.set_note_scoped(note, NoteLevel::Success, scope);
+    }
+    pub fn set_note_error_scoped(&mut self, note: impl Into<String>, scope: NoteScope) {
+        self.set_note_scoped(note, NoteLevel::Error, scope);
+    }
+    pub fn apply_status_note(&mut self, note: StatusNote) {
+        self.set_note_scoped(note.text, note.level, note.scope);
     }
     pub fn theme(&self) -> crate::theme::Theme {
         crate::theme::Theme::from_config(&self.cfg)
@@ -578,4 +674,33 @@ impl App {
 fn local_hour() -> u32 {
     use chrono::Timelike;
     chrono::Local::now().hour()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn typed_notes_carry_level_and_scope() {
+        assert_eq!(NoteLevel::default(), NoteLevel::Info);
+        assert_eq!(NoteScope::default(), NoteScope::General);
+        assert_eq!(
+            StatusNote::success("done"),
+            StatusNote {
+                level: NoteLevel::Success,
+                scope: NoteScope::General,
+                text: "done".into(),
+            }
+        );
+        assert_eq!(
+            StatusNote::error_in(NoteScope::Gemini, "Ошибка перевода"),
+            StatusNote {
+                level: NoteLevel::Error,
+                scope: NoteScope::Gemini,
+                text: "Ошибка перевода".into(),
+            }
+        );
+        assert_eq!(StatusNote::info_in(NoteScope::LastFm, "connecting").scope, NoteScope::LastFm);
+        assert_eq!(StatusNote::error("failed").level, NoteLevel::Error);
+    }
 }

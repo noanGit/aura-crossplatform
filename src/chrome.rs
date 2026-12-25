@@ -12,7 +12,7 @@ use eframe::egui::{
 use crate::i18n;
 use crate::images::{IconColor, ImageCache};
 use crate::model::*;
-use crate::state::{App, MenuTarget};
+use crate::state::{App, MenuTarget, NoteLevel};
 use crate::theme::{self, Theme};
 use crate::widgets;
 
@@ -396,57 +396,6 @@ fn nav_total_height() -> f32 {
         }
     }
     h + 8.0
-}
-
-/// Classifies footer status notes that represent errors (red dot) rather than
-/// neutral notifications (orange dot).
-pub(crate) fn note_looks_like_error(note: &str) -> bool {
-    let s = note.trim().to_ascii_lowercase();
-    if s.is_empty() {
-        return false;
-    }
-    const MARKERS: &[&str] = &[
-        "error",
-        "failed",
-        "failure",
-        "could not",
-        "couldn't",
-        "unable",
-        "unavailable",
-        "required",
-        "invalid",
-        "denied",
-        "unauthorized",
-        "forbidden",
-        "not found",
-        "offline mode",
-        "no preview",
-        "no link",
-        "timed out",
-        "timeout",
-        "not connected",
-        "ошибка",
-        "не удалось",
-        "нужен",
-        "нужно",
-        "нужны",
-        "требуется",
-        "отклон",
-        "недоступ",
-        "не отвечает",
-        "не найден",
-        "офлайн-режим",
-        "нет подключения",
-        "не выполнен",
-        "вход не выполнен",
-        "квота",
-        "перегруж",
-    ];
-    if MARKERS.iter().any(|m| s.contains(m)) {
-        return true;
-    }
-    s.starts_with("gemini http")
-        || (s.starts_with("last.fm: ") && !s.starts_with("last.fm connected"))
 }
 
 pub fn draw_sidebar(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
@@ -923,10 +872,6 @@ fn draw_sidebar_inner(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
         let n = app.server_display_name();
         if n.trim().is_empty() { i18n::t("No server").to_string() } else { n }
     };
-    let server_line = app
-        .current_server()
-        .map(|s| format!("{} / {}", s.url, s.username))
-        .unwrap_or_default();
     // Footer notifications stay visible for 10 seconds after they are shown,
     // then fall back to the server name.
     const NOTIFICATION_TTL: f64 = 10.0;
@@ -967,23 +912,23 @@ fn draw_sidebar_inner(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
     };
     let download_visible = download_remaining > 0.0;
 
-    let (note, remaining) = if download_visible {
+    let (note, remaining, note_level) = if download_visible {
         (
             i18n::tf("Downloading {} songs...", &[&active_downloads.to_string()]),
             Some(download_remaining),
+            NoteLevel::Info,
         )
     } else if note_visible {
-        (note_now, Some(note_remaining))
+        (note_now, Some(note_remaining), app.note_level)
     } else {
-        (String::new(), None)
+        (String::new(), None, NoteLevel::Info)
     };
     if let Some(rem) = remaining {
         ui.ctx()
             .request_repaint_after(Duration::from_secs_f64(rem.clamp(0.01, NOTIFICATION_TTL)));
     }
-    let is_status =
-        !note.is_empty() && note != normal_name && note != server_line && note != i18n::t("Not connected");
-    let is_error = is_status && note_looks_like_error(&note);
+    let is_status = !note.is_empty();
+    let is_error = is_status && note_level == NoteLevel::Error;
     let footer_label = if is_status { note } else { normal_name };
 
     let pill_resp = ui
@@ -1000,7 +945,7 @@ fn draw_sidebar_inner(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
     let red = Color32::from_rgb(0xFF, 0x45, 0x3A);
     let dot_color = if is_error || !app.connected {
         red
-    } else if is_status {
+    } else if is_status && note_level == NoteLevel::Info {
         orange
     } else {
         green
@@ -1016,7 +961,7 @@ fn draw_sidebar_inner(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
             Pos2::new(pill_rect.left() + 26.0, pill_rect.top()),
             Pos2::new(pill_rect.right() - 24.0, pill_rect.bottom()),
         ),
-        i18n::t(&footer_label),
+        &footer_label,
         widgets::font(14.0),
         14.0,
         if is_status { theme.text_dim } else { theme.text },
@@ -1032,7 +977,7 @@ fn draw_sidebar_inner(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
         theme.muted,
     );
     if is_status {
-        let full_text = i18n::t(&footer_label).to_string();
+        let full_text = footer_label.clone();
         const ABOVE_POINTER: &[egui::RectAlign] = &[];
         let mut tooltip = egui::Tooltip::for_enabled(&pill_resp)
             .at_pointer()
@@ -1228,7 +1173,7 @@ pub fn draw_topbar(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
             paint_text_row(
                 ui,
                 note_rect,
-                i18n::t(&app.note),
+                &app.note,
                 widgets::font(12.0),
                 12.0,
                 theme.muted,

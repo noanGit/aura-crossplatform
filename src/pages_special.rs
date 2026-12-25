@@ -5,7 +5,7 @@ use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sens
 use crate::i18n;
 use crate::images::{IconColor, ImageCache};
 use crate::model::*;
-use crate::state::{App, BackendMsg, DownloadJob};
+use crate::state::{App, BackendMsg, DownloadJob, NoteLevel, NoteScope};
 use crate::theme::{self, Theme};
 use crate::widgets;
 
@@ -179,6 +179,8 @@ fn set_panel(
 
 /// A glass card with 16px inner padding and optional title, laid out with
 /// regular egui flow so heights auto-size. Returns the closure result.
+/// `title` is static UI copy and is translated; dynamic data must not be
+/// passed here.
 fn card<R>(
     ui: &mut egui::Ui,
     theme: &Theme,
@@ -211,6 +213,7 @@ fn card<R>(
     resp.inner
 }
 
+/// Static empty-state card; `title`/`desc` are UI copy and are translated.
 fn empty_state_card(ui: &mut egui::Ui, theme: &Theme, title: &str, desc: &str) {
     let title = i18n::t(title);
     let desc = i18n::t(desc);
@@ -245,8 +248,14 @@ fn empty_state_card(ui: &mut egui::Ui, theme: &Theme, title: &str, desc: &str) {
     );
 }
 
+/// Static UI note copy translated through the dictionary.
 fn note_block(ui: &mut egui::Ui, text: &str, color: Color32, size: f32) {
-    let text = i18n::t(text);
+    note_block_raw(ui, i18n::t(text), color, size);
+}
+
+/// Note block for already-localized or dynamic backend text; it is rendered
+/// verbatim so names and server errors can never be dictionary-translated.
+fn note_block_raw(ui: &mut egui::Ui, text: &str, color: Color32, size: f32) {
     if text.trim().is_empty() {
         return;
     }
@@ -276,6 +285,8 @@ fn sub_label(ui: &mut egui::Ui, text: &str, theme: &Theme) {
     );
 }
 
+/// Translates `label` as static UI copy; `value` is always rendered verbatim
+/// so dynamic values (server names, counts, paths) are never translated.
 fn value_row(ui: &mut egui::Ui, label: &str, value: &str, theme: &Theme) {
     let label = i18n::t(label);
     let w = ui.available_width().max(80.0);
@@ -304,6 +315,8 @@ fn value_row(ui: &mut egui::Ui, label: &str, value: &str, theme: &Theme) {
     );
 }
 
+/// Renders `title` verbatim (it may be a server folder name) and translates
+/// `detail` as static UI copy.
 fn text_only_row(ui: &mut egui::Ui, title: &str, detail: &str, theme: &Theme) {
     let detail = i18n::t(detail);
     let w = ui.available_width().max(80.0);
@@ -677,6 +690,7 @@ fn chips(
     picked
 }
 
+/// `title`, `detail` and option labels are static UI copy and are translated.
 #[allow(clippy::too_many_arguments)]
 fn choice_row(
     ui: &mut egui::Ui,
@@ -766,10 +780,16 @@ fn segmented(
     out
 }
 
-/// Rounded toggle row; returns true when the switch was clicked.
+/// Rounded toggle row translating `title` and `detail` as static UI copy;
+/// returns true when the switch was clicked.
 fn toggle_row(ui: &mut egui::Ui, title: &str, detail: &str, on: bool, theme: &Theme) -> bool {
     let title = i18n::t(title);
     let detail = i18n::t(detail);
+    toggle_row_raw(ui, title, detail, on, theme)
+}
+
+/// Non-translating toggle row for dynamic text such as server folder names.
+fn toggle_row_raw(ui: &mut egui::Ui, title: &str, detail: &str, on: bool, theme: &Theme) -> bool {
     let w = ui.available_width().max(60.0);
     let h = if detail.is_empty() { 46.0 } else { 58.0 };
     let (_, r) = ui.allocate_space(Vec2::new(w, h));
@@ -824,6 +844,7 @@ fn toggle_row(ui: &mut egui::Ui, title: &str, detail: &str, on: bool, theme: &Th
     resp.clicked()
 }
 
+/// `title` and `detail` are static UI copy and are translated.
 fn select_row(ui: &mut egui::Ui, title: &str, detail: &str, selected: bool, theme: &Theme) -> bool {
     let title = i18n::t(title);
     let detail = i18n::t(detail);
@@ -899,9 +920,16 @@ fn select_row(ui: &mut egui::Ui, title: &str, detail: &str, selected: bool, them
     resp.clicked()
 }
 
+/// Check row translating `title` and `detail` as static UI copy.
 fn check_row(ui: &mut egui::Ui, title: &str, detail: &str, checked: bool, theme: &Theme) -> bool {
     let title = i18n::t(title);
     let detail = i18n::t(detail);
+    check_row_raw(ui, title, detail, checked, theme)
+}
+
+/// Non-translating check row for dynamic text such as genre names and
+/// already-localized detail strings.
+fn check_row_raw(ui: &mut egui::Ui, title: &str, detail: &str, checked: bool, theme: &Theme) -> bool {
     let w = ui.available_width().max(80.0);
     let h = if detail.is_empty() { 42.0 } else { 52.0 };
     let (id, r) = ui.allocate_space(Vec2::new(w, h));
@@ -1042,6 +1070,7 @@ fn text_field(
     })
 }
 
+/// `label` and `hint` are static UI copy and are translated.
 #[allow(clippy::too_many_arguments)]
 fn field_row(
     ui: &mut egui::Ui,
@@ -1193,6 +1222,7 @@ fn step_header(ui: &mut egui::Ui, num: &str, text: &str, theme: &Theme) {
     );
 }
 
+/// `label` is static UI copy and is translated; `url` is used verbatim.
 fn link_row(
     ui: &mut egui::Ui,
     key: &str,
@@ -1276,20 +1306,19 @@ fn auto_button_w(label: &str, icon: bool) -> f32 {
     base.max(56.0)
 }
 
-fn show_filtered_note(app: &App, ui: &mut egui::Ui, keys: &[&str], color: Color32) {
-    let n = app.note.trim().to_string();
-    if n.is_empty() {
+/// Shows the current status note inside a scoped settings card. Scope and
+/// severity come from the typed note metadata, never from its localized text.
+fn show_filtered_note(app: &App, ui: &mut egui::Ui, scope: NoteScope, fallback_color: Color32) {
+    let n = app.note.trim();
+    if n.is_empty() || app.note_scope != scope {
         return;
     }
-    let low = n.to_lowercase();
-    if keys.iter().any(|k| low.contains(k)) {
-        let color = if crate::chrome::note_looks_like_error(&n) {
-            ERR_COLOR
-        } else {
-            color
-        };
-        note_block(ui, &n, color, 12.0);
-    }
+    let color = match app.note_level {
+        NoteLevel::Error => ERR_COLOR,
+        NoteLevel::Success => OK_COLOR,
+        NoteLevel::Info => fallback_color,
+    };
+    note_block_raw(ui, n, color, 12.0);
 }
 
 // ---------------------------------------------------------------------------
@@ -1513,29 +1542,15 @@ fn pane_servers(app: &mut App, ui: &mut egui::Ui, theme: &Theme) -> bool {
     vspace(ui, 14.0);
 
     let mut edit_id = temp_string(ui, "settings.server.edit_id");
+    let connecting_label = i18n::t("Connecting to server...");
     let mut note = temp_string(ui, "settings.server.note");
     let note_at_save = temp_string(ui, "settings.server.note_at_save");
-    if note == "Connecting to server..." && app.note != note_at_save && !app.connecting {
+    // Only hand off the local "Connecting..." form state once the async
+    // connection produces a new status; all other app notes belong to their
+    // own pane and must not leak into this form.
+    if note == connecting_label && app.note != note_at_save && !app.connecting {
         note = app.note.clone();
         set_temp_string(ui, "settings.server.note", note.clone());
-    }
-    if note.is_empty() && !app.note.trim().is_empty() {
-        let n = app.note.trim().to_string();
-        let low = n.to_lowercase();
-        let srv_name = app.server_display_name();
-        let srv_disp = app
-            .current_server()
-            .map(|s| format!("{}  /  {}", s.url, s.username))
-            .unwrap_or_default();
-        if (low.contains("server")
-            || low.contains("failed")
-            || low.contains("ошиб")
-            || low.contains("сервер"))
-            && n != srv_name
-            && n != srv_disp
-        {
-            note = n;
-        }
     }
 
     let servers = app.cfg.servers.clone();
@@ -1674,6 +1689,15 @@ fn pane_servers(app: &mut App, ui: &mut egui::Ui, theme: &Theme) -> bool {
         "Edit server"
     };
     let form_note = temp_string(ui, "settings.server.note");
+    let form_note_color = if !form_note.is_empty() && form_note == app.note.trim() {
+        match app.note_level {
+            NoteLevel::Error => ERR_COLOR,
+            NoteLevel::Success => OK_COLOR,
+            NoteLevel::Info => theme.muted,
+        }
+    } else {
+        theme.muted
+    };
     let delete_confirm_id = egui::Id::new("aura_server_delete_confirm");
     let mut delete_confirm = ui
         .data(|d| d.get_temp::<bool>(delete_confirm_id))
@@ -1820,7 +1844,7 @@ fn pane_servers(app: &mut App, ui: &mut egui::Ui, theme: &Theme) -> bool {
             }
         }
         if !form_note.is_empty() {
-            note_block(ui, &form_note, theme.muted, 12.0);
+            note_block_raw(ui, &form_note, form_note_color, 12.0);
         }
     });
     if do_save {
@@ -1832,19 +1856,16 @@ fn pane_servers(app: &mut App, ui: &mut egui::Ui, theme: &Theme) -> bool {
         let url_trim = raw_url.trim().to_string();
         let user_trim = user.trim().to_string();
         if url_trim.is_empty() || user_trim.is_empty() {
-            app.set_note(i18n::t("Server URL and username are required.").into());
-            set_temp_string(
-                ui,
-                "settings.server.note",
-                "Server URL and username are required.".into(),
-            );
+            let msg = i18n::t("Server URL and username are required.").to_string();
+            app.set_note_error(msg.clone());
+            set_temp_string(ui, "settings.server.note", msg);
             set_temp_string(ui, "settings.server.note_at_save", app.note.clone());
         } else if cur_edit.is_empty() {
             app.save_new_server(url_trim, user_trim, pass, name.trim());
             let after = app.note.clone();
             set_temp_string(ui, "settings.server.note_at_save", after.clone());
             if app.connecting {
-                set_temp_string(ui, "settings.server.note", "Connecting to server...".into());
+                set_temp_string(ui, "settings.server.note", connecting_label.to_string());
             } else {
                 set_temp_string(ui, "settings.server.note", after);
             }
@@ -1873,7 +1894,7 @@ fn pane_servers(app: &mut App, ui: &mut egui::Ui, theme: &Theme) -> bool {
             set_temp_string(ui, "settings.server.pass", String::new());
             if active {
                 app.refresh_server();
-                set_temp_string(ui, "settings.server.note", "Connecting to server...".into());
+                set_temp_string(ui, "settings.server.note", connecting_label.to_string());
                 set_temp_string(ui, "settings.server.note_at_save", app.note.clone());
             } else {
                 set_temp_string(ui, "settings.server.note", String::new());
@@ -2579,7 +2600,7 @@ fn pane_lyrics(app: &mut App, ui: &mut egui::Ui, theme: &Theme) -> bool {
                 let ok_col = Color32::from_rgb(0x32, 0xD7, 0x4B);
                 note_block(ui, "File Browser accepted the sign-in.", ok_col, 12.0);
             } else if !app.lyrics_server_check_error.is_empty() {
-                note_block(ui, &app.lyrics_server_check_error.clone(), ERR_COLOR, 12.0);
+                note_block_raw(ui, &app.lyrics_server_check_error, ERR_COLOR, 12.0);
             }
         }
         note_block(
@@ -2614,7 +2635,7 @@ fn pane_library(app: &mut App, ui: &mut egui::Ui, theme: &Theme) -> bool {
                 } else {
                     f.name.clone()
                 };
-                if toggle_row(ui, &title, "", selected, theme) {
+                if toggle_row_raw(ui, &title, "", selected, theme) {
                     let mut ids = selected_ids.clone();
                     if ids.is_empty() {
                         ids = all_ids.clone();
@@ -3416,7 +3437,7 @@ fn pane_made(app: &mut App, ui: &mut egui::Ui, theme: &Theme) -> bool {
                 for (value, count) in genres.iter() {
                     let checked = app.cfg.mix_preferences.genres.iter().any(|g| g == value);
                     let detail = i18n::nsongs((*count).max(0) as usize);
-                    if check_row(ui, value, &detail, checked, theme) {
+                    if check_row_raw(ui, value, &detail, checked, theme) {
                         let list = &mut app.cfg.mix_preferences.genres;
                         if checked {
                             list.retain(|g| g != value);
@@ -3773,12 +3794,7 @@ fn pane_lastfm(app: &mut App, ui: &mut egui::Ui, theme: &Theme) -> bool {
             app.cfg.lastfm_username.clear();
             dirty = true;
         }
-        show_filtered_note(
-            app,
-            ui,
-            &["last", "scrobbl", "failed", "error"],
-            theme.text_dim,
-        );
+        show_filtered_note(app, ui, NoteScope::LastFm, theme.text_dim);
         note_block(
             ui,
             "Both fields are required: the API key identifies the app, the username says whose scrobbles to read. Create a free API key at last.fm/api/account/create.",
@@ -4076,12 +4092,7 @@ fn pane_translation(app: &mut App, ui: &mut egui::Ui, theme: &Theme) -> bool {
                     app.ping_gemini();
                 }
             }
-            show_filtered_note(
-                app,
-                ui,
-                &["gemini", "key", "translat", "failed"],
-                theme.text_dim,
-            );
+            show_filtered_note(app, ui, NoteScope::Gemini, theme.text_dim);
             note_block(
                 ui,
                 "All you need is a Google account. The key is kept in your system's secure storage.",
@@ -4092,7 +4103,7 @@ fn pane_translation(app: &mut App, ui: &mut egui::Ui, theme: &Theme) -> bool {
     } else {
         card(ui, theme, Some("Gemini"), |ui| {
             note_block(ui, "Key saved", theme.text_dim, 12.0);
-            show_filtered_note(app, ui, &["gemini", "key", "translat", "failed"], OK_COLOR);
+            show_filtered_note(app, ui, NoteScope::Gemini, OK_COLOR);
             let w = ui.available_width().max(160.0);
             let (_, ar) = ui.allocate_space(Vec2::new(w, 36.0));
             let check_w = auto_button_w("Check the Key", false);
@@ -4466,7 +4477,7 @@ fn pane_about(app: &mut App, ui: &mut egui::Ui, theme: &Theme) -> bool {
         if checking {
             note_block(ui, "Checking for updates...", theme.text_dim, 12.0);
         } else if !app.ui.about_update_status.is_empty() {
-            note_block(
+            note_block_raw(
                 ui,
                 &app.ui.about_update_status,
                 if app.ui.about_update_status_error {
