@@ -3301,6 +3301,16 @@ impl App {
                 }
             }
         }
+        if self.mpris.is_some() {
+            // MPRIS clients read artwork from the on-disk cover cache. Make
+            // sure a high-resolution 640px rendition is available instead of
+            // exposing only the small player-bar thumbnail.
+            if let Some(cover_id) = self.current_song.as_ref().map(|s| s.cover_id()) {
+                if !cover_id.is_empty() {
+                    let _ = self.images.cover(ctx, &cover_id, 340.0);
+                }
+            }
+        }
         if let Some(m) = &self.mpris {
             let song = self.current_song.clone();
             let cover_id = song.as_ref().map(|s| s.cover_id()).unwrap_or_default();

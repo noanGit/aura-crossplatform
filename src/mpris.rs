@@ -39,7 +39,9 @@ pub struct MprisState {
 
 pub fn find_art_url(cover_dir: &Path, cover_id: &str) -> String {
     if cover_id.is_empty() { return String::new(); }
-    for size in [340, 320, 72, 150, 640] {
+    // Prefer the largest cached rendition (1024/640 canonical sizes) instead
+    // of returning a tiny list thumbnail that happens to be on disk first.
+    for size in [1024, 640, 340, 320, 168, 150, 72] {
         let p = cover_dir.join(cover_file_name(cover_id, size));
         if p.is_file() {
             if let Some(s) = p.to_str() {
@@ -330,4 +332,28 @@ impl MprisServer {
     }
 
     pub fn sync(&self, _next: MprisState) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn art_url_prefers_largest_cached_cover() {
+        let dir = std::env::temp_dir().join(format!(
+            "aurora-mpris-art-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(cover_file_name("cover-1", 72)), b"small").unwrap();
+        std::fs::write(dir.join(cover_file_name("cover-1", 640)), b"large").unwrap();
+        let url = find_art_url(&dir, "cover-1");
+        assert!(url.ends_with(&cover_file_name("cover-1", 640)), "{url}");
+        std::fs::write(dir.join(cover_file_name("cover-1", 1024)), b"full").unwrap();
+        let url = find_art_url(&dir, "cover-1");
+        assert!(url.ends_with(&cover_file_name("cover-1", 1024)), "{url}");
+        assert_eq!(find_art_url(&dir, ""), "");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
