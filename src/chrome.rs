@@ -1327,6 +1327,53 @@ fn wheel_steps(ui: &Ui) -> f32 {
     })
 }
 
+fn eight_d_button(
+    ui: &mut Ui,
+    theme: &Theme,
+    rect: Rect,
+    active: bool,
+    hover_bg: Option<Color32>,
+) -> Response {
+    let resp = ui
+        .allocate_rect(rect, Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text("8D Audio");
+    if let Some(b) = hover_bg {
+        let t = theme::animate_hover(ui.ctx(), resp.id, resp.hovered() || resp.is_pointer_button_down_on());
+        if t > 0.001 {
+            let bg = if resp.is_pointer_button_down_on() {
+                theme::with_alpha(b, b.a().saturating_add(0x0C))
+            } else {
+                b
+            };
+            let a = (bg.a() as f32 * t).round() as u8;
+            theme::fill_rrect(
+                ui.painter(),
+                rect,
+                8.0,
+                Color32::from_rgba_unmultiplied(bg.r(), bg.g(), bg.b(), a),
+            );
+        }
+    }
+    let hover_t = theme::animate_hover(ui.ctx(), resp.id, resp.hovered() || resp.is_pointer_button_down_on());
+    let col = if active {
+        theme.accent
+    } else {
+        theme::lerp_color(theme.text_dim, theme.accent, hover_t)
+    };
+    paint_text_row(
+        ui,
+        rect,
+        "8D",
+        widgets::font(12.0),
+        12.0,
+        col,
+        Align::Center,
+        0.35,
+    );
+    resp
+}
+
 pub fn draw_player_bar(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
     // The player bar follows the active appearance: dark #111 in dark mode,
     // #E5E5E5 in light mode, with matching foreground colours.
@@ -1360,7 +1407,7 @@ pub fn draw_player_bar(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
         let volume_w = 122.0_f32;
         let right_btn = 34.0_f32;
         let right_gap = 8.0_f32;
-        let right_icons_w = 4.0 * right_btn + 3.0 * right_gap;
+        let right_icons_w = 5.0 * right_btn + 4.0 * right_gap;
         let right_with_volume_w = right_icons_w + 12.0 + volume_w;
         // At the minimum window size the player bar switches to a compact
         // layout: hide the cover and the right-hand utility buttons instead of
@@ -1828,16 +1875,17 @@ pub fn draw_player_bar(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
             0.0,
         );
 
-        // --- Right: lyrics, tuner, queue, fullscreen, volume ---
+        // --- Right: lyrics, tuner, 8D, queue, fullscreen, volume ---
         let right_x = rect.left() + w - pad - right_w;
         let volume_shown = show_volume;
-        let icons: [(&str, &str, bool); 4] = [
+        let icons: [(&str, &str, bool); 5] = [
             (
                 "lyrics",
                 "lyrics",
                 app.ui.lyrics_open || app.ui.now_playing_open,
             ),
             ("tuner", "tuner", app.ui.tuner_open || app.pitch_semitones != 0),
+            ("8d", "", app.eight_d_enabled),
             ("queue", "queue", app.ui.queue_open),
             ("fullscreen", "fullscreen", app.ui.now_playing_open),
         ];
@@ -1858,16 +1906,20 @@ pub fn draw_player_bar(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
             for (i, (name, icon, active)) in icons.iter().enumerate() {
                 let tint = if *active { theme.accent } else { theme.text_dim };
                 let btn_rect = Rect::from_min_size(Pos2::new(gx, gy), Vec2::splat(right_btn));
-                let r = icon_button_custom(
-                    ui,
-                    &mut app.images,
-                    btn_rect,
-                    icon,
-                    19.0,
-                    tint,
-                    hover_bg,
-                    8.0,
-                );
+                let r = if *name == "8d" {
+                    eight_d_button(ui, &theme, btn_rect, *active, hover_bg)
+                } else {
+                    icon_button_custom(
+                        ui,
+                        &mut app.images,
+                        btn_rect,
+                        icon,
+                        19.0,
+                        tint,
+                        hover_bg,
+                        8.0,
+                    )
+                };
                 if r.clicked() {
                     match *name {
                         "lyrics" => app.toggle_lyrics(),
@@ -1876,6 +1928,7 @@ pub fn draw_player_bar(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
                                 app.toggle_tuner();
                             }
                         }
+                        "8d" => app.toggle_eight_d(),
                         "queue" => app.toggle_queue(),
                         "fullscreen" => {
                             if app.ui.now_playing_open || app.current_song.is_some() {

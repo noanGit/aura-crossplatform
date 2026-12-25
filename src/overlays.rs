@@ -4256,28 +4256,33 @@ fn tuner_button_rect(screen: Rect) -> Rect {
     }
     .min(screen.height() * 0.25);
     let bar_top = screen.max.y - bar_h;
-    let mut flank = if w >= 1180.0 {
+    let compact = w < 940.0;
+    let flank: f32 = if w >= 1180.0 {
         336.0
     } else if w >= 940.0 {
         220.0
-    } else if w >= 800.0 {
-        104.0
     } else {
-        84.0
+        104.0
     };
-    if 2.0 * flank + 2.0 * 22.0 + 320.0 > w {
-        flank = 84.0_f32.max((w - 360.0) / 2.0);
-    }
-    let show_volume = w >= 1080.0;
     let right_btn = 34.0_f32;
     let right_gap = 8.0_f32;
-    let mut group_w = 4.0 * right_btn + 3.0 * right_gap;
-    if show_volume {
-        group_w += 122.0 + 12.0;
-    }
-    let right_x = screen.min.x + w - 22.0 - flank;
-    let gx = right_x + flank - group_w;
+    let volume_w = 122.0_f32;
+    let right_icons_w = 5.0 * right_btn + 4.0 * right_gap;
+    let right_with_volume_w = right_icons_w + 12.0 + volume_w;
+    let right_w = if compact {
+        volume_w
+    } else {
+        flank.max(right_with_volume_w)
+    };
+    let group_w = if compact {
+        volume_w
+    } else {
+        right_with_volume_w
+    };
+    let right_x = screen.min.x + w - 22.0 - right_w;
+    let gx = right_x + right_w - group_w;
     let gy = bar_top + (bar_h - right_btn) / 2.0;
+    // Icon order: lyrics, tuner, 8D, queue, fullscreen.
     let tuner_x = gx + (right_btn + right_gap);
     Rect::from_min_size(Pos2::new(tuner_x, gy), Vec2::splat(right_btn))
 }

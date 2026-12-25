@@ -17,6 +17,7 @@ md5 = "0.7.0"
 sha2 = "0.10"
 rodio = { version = "0.23.0", default-features = false, features = ["playback", "mp3", "flac", "wav"] }
 wgpu = { version = "25.0.0", default-features = false, features = ["vulkan", "dx12", "wgsl"] }
+hrtf = "0.10.0"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 eframe = { version = "0.32.3", default-features = false, features = ["wgpu", "default_fonts", "x11", "wayland"] }
@@ -29,3 +30,7 @@ windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Secur
 opt-level = 2
 lto = "thin"
 strip = true
+
+[[bin]]
+name = "aurora-experimental"
+path = "src/main.rs"

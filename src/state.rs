@@ -393,6 +393,7 @@ pub struct App {
     pub position_ms: i64,
     pub duration_ms: i64,
     pub pitch_semitones: i32,
+    pub eight_d_enabled: bool,
     pub lyrics: LyricsState,
     pub lyrics_loading_seq: u64,
     pub downloads: Vec<DownloadJob>,
