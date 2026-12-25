@@ -541,8 +541,6 @@ pub struct App {
     pub last_discord_enabled: bool,
     pub discord_art_key: String,
     pub discord_art_url: String,
-    pub discord_cached_activity: Option<Option<crate::discord::DiscordActivity>>,
-    pub discord_activity_sent_at: Option<Instant>,
     pub crossfade_next: bool,
     pub splash: crate::splash::SplashState,
 }
