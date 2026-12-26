@@ -65,7 +65,14 @@ fn prepare_cover_texture(img: image::DynamicImage, target_px: i32) -> image::Rgb
     }
 }
 
-type CoverKey = (String, i32);
+type CoverKey = String;
+
+/// One texture per cover/URL identity. Smaller requests reuse a larger
+/// texture via GPU sampling; a later larger request upgrades it in place.
+struct CachedCover {
+    handle: TextureHandle,
+    px: i32,
+}
 
 /// Small insertion/access-ordered bounded map. Used to keep decoded cover and
 /// remote textures from growing without bound over long sessions.
@@ -115,7 +122,7 @@ impl<K: Eq + std::hash::Hash + Clone, V> LruMap<K, V> {
 }
 
 enum ImgMsg {
-    Loaded { epoch: u64, key: CoverKey, image: ColorImage },
+    Loaded { epoch: u64, key: CoverKey, px: i32, image: ColorImage },
     Failed { epoch: u64, key: CoverKey },
 }
 
@@ -209,7 +216,7 @@ fn finish_image(
             let rgba = prepare_cover_texture(img, display_px);
             let (w, h) = rgba.dimensions();
             let image = ColorImage::from_rgba_unmultiplied([w as usize, h as usize], rgba.as_raw());
-            let _ = tx.send(ImgMsg::Loaded { epoch, key, image });
+            let _ = tx.send(ImgMsg::Loaded { epoch, key, px: display_px, image });
         }
         None => { let _ = tx.send(ImgMsg::Failed { epoch, key }); }
     }
@@ -268,9 +275,9 @@ fn prune_failed_map(map: &mut HashMap<CoverKey, Instant>, now: Instant) {
 }
 
 pub struct ImageCache {
-    covers: LruMap<CoverKey, TextureHandle>,
+    covers: LruMap<CoverKey, CachedCover>,
     icons: HashMap<String, TextureHandle>,
-    pending: HashMap<CoverKey, Instant>,
+    pending: HashMap<CoverKey, (i32, Instant)>,
     failed: HashMap<CoverKey, Instant>,
     last_prune: Instant,
     epoch: u64,
@@ -333,15 +340,15 @@ impl ImageCache {
     pub fn poll(&mut self, ctx: &egui::Context) {
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
-                ImgMsg::Loaded { epoch, key, image } => {
+                ImgMsg::Loaded { epoch, key, px, image } => {
                     if epoch != self.epoch {
                         continue;
                     }
                     self.pending.remove(&key);
                     self.failed.remove(&key);
-                    let name = format!("cover:{}:{}", key.0, key.1);
+                    let name = format!("{}:{}", key, px);
                     let handle = ctx.load_texture(name, image, TextureOptions::LINEAR);
-                    self.covers.insert(key, handle);
+                    self.covers.insert(key, CachedCover { handle, px });
                 }
                 ImgMsg::Failed { epoch, key } => {
                     if epoch != self.epoch {
@@ -360,7 +367,7 @@ impl ImageCache {
             let now = Instant::now();
             self.last_prune = now;
             prune_failed_map(&mut self.failed, now);
-            self.pending.retain(|_, t| now.saturating_duration_since(*t) < PENDING_TIMEOUT);
+            self.pending.retain(|_, (_, t)| now.saturating_duration_since(*t) < PENDING_TIMEOUT);
         }
     }
     pub fn cover_path(&self, cover_id: &str, size: i32) -> PathBuf {
@@ -370,11 +377,42 @@ impl ImageCache {
         if cover_id.is_empty() { return None; }
         let ppp = ctx.pixels_per_point().max(1.0);
         let display_px = ((size * ppp).round() as i32).clamp(16, 1024);
-        let disk_size = canonical_cover_size(display_px);
-        let key = (cover_id.to_string(), display_px);
-        if let Some(tex) = self.covers.get(&key) { return Some(tex.id()); }
-        if let Some(t) = self.failed.get(&key) { if t.elapsed() < Duration::from_secs(5) { return None; } }
+        let key = format!("cover:{}", cover_id);
+        let cached = self.covers.get(&key).map(|c| (c.handle.id(), c.px));
+        if let Some((id, cached_px)) = cached {
+            if cached_px >= display_px {
+                return Some(id);
+            }
+            // A larger rendition is needed (e.g. a list thumbnail was cached
+            // before the album grid). Keep showing the old texture while the
+            // upgrade runs so the cover never flickers back to a placeholder.
+            if self.pending.contains_key(&key)
+                || self.failed.get(&key).is_some_and(|t| t.elapsed() < Duration::from_secs(5))
+            {
+                return Some(id);
+            }
+            let disk_size = canonical_cover_size(display_px);
+            let path = self.cover_path(cover_id, disk_size);
+            let job = ImgJob::Cover {
+                epoch: self.epoch,
+                key: key.clone(),
+                cover_id: cover_id.to_string(),
+                disk_size,
+                display_px,
+                path,
+                client: self.client.clone(),
+                ctx: ctx.clone(),
+            };
+            if self.queue.push(job) {
+                self.pending.insert(key, (display_px, Instant::now()));
+            }
+            return Some(id);
+        }
+        if self.failed.get(&key).is_some_and(|t| t.elapsed() < Duration::from_secs(5)) {
+            return None;
+        }
         if self.pending.contains_key(&key) { return None; }
+        let disk_size = canonical_cover_size(display_px);
         let path = self.cover_path(cover_id, disk_size);
         let job = ImgJob::Cover {
             epoch: self.epoch,
@@ -389,7 +427,7 @@ impl ImageCache {
         if !self.queue.push(job) {
             return None;
         }
-        self.pending.insert(key, Instant::now());
+        self.pending.insert(key, (display_px, Instant::now()));
         None
     }
 
@@ -399,9 +437,38 @@ impl ImageCache {
         if url.is_empty() { return None; }
         let ppp = ctx.pixels_per_point().max(1.0);
         let display_px = ((size * ppp).round() as i32).clamp(24, 1024);
-        let key = (format!("url:{}", url), display_px);
-        if let Some(tex) = self.covers.get(&key) { return Some(tex.id()); }
-        if let Some(t) = self.failed.get(&key) { if t.elapsed() < Duration::from_secs(8) { return None; } }
+        let key = format!("url:{}", url);
+        let cached = self.covers.get(&key).map(|c| (c.handle.id(), c.px));
+        if let Some((id, cached_px)) = cached {
+            if cached_px >= display_px {
+                return Some(id);
+            }
+            if self.pending.contains_key(&key)
+                || self.failed.get(&key).is_some_and(|t| t.elapsed() < Duration::from_secs(8))
+            {
+                return Some(id);
+            }
+            let hash = format!("{:x}", md5::compute(url.as_bytes()));
+            let dir = self.paths.cache_dir.join("remote");
+            let path = dir.join(format!("{}.img", hash));
+            let job = ImgJob::Remote {
+                epoch: self.epoch,
+                key: key.clone(),
+                url: url.to_string(),
+                display_px,
+                path,
+                dir,
+                http: self.http.clone(),
+                ctx: ctx.clone(),
+            };
+            if self.queue.push(job) {
+                self.pending.insert(key, (display_px, Instant::now()));
+            }
+            return Some(id);
+        }
+        if self.failed.get(&key).is_some_and(|t| t.elapsed() < Duration::from_secs(8)) {
+            return None;
+        }
         if self.pending.contains_key(&key) { return None; }
         let hash = format!("{:x}", md5::compute(url.as_bytes()));
         let dir = self.paths.cache_dir.join("remote");
@@ -419,7 +486,7 @@ impl ImageCache {
         if !self.queue.push(job) {
             return None;
         }
-        self.pending.insert(key, Instant::now());
+        self.pending.insert(key, (display_px, Instant::now()));
         None
     }
 
@@ -517,15 +584,15 @@ mod tests {
     fn failed_pruning_removes_stale_and_bounds_size() {
         let now = Instant::now();
         let mut map: HashMap<CoverKey, Instant> = HashMap::new();
-        map.insert(("stale".into(), 72), now - FAILED_TTL - Duration::from_secs(1));
-        map.insert(("fresh".into(), 72), now);
+        map.insert("stale".into(), now - FAILED_TTL - Duration::from_secs(1));
+        map.insert("fresh".into(), now);
         prune_failed_map(&mut map, now);
-        assert!(!map.contains_key(&("stale".into(), 72)));
-        assert!(map.contains_key(&("fresh".into(), 72)));
+        assert!(!map.contains_key("stale"));
+        assert!(map.contains_key("fresh"));
 
         let mut capped: HashMap<CoverKey, Instant> = HashMap::new();
         for i in 0..(FAILED_CACHE_LIMIT + 16) {
-            capped.insert((format!("k{}", i), 72), now);
+            capped.insert(format!("k{}", i), now);
         }
         prune_failed_map(&mut capped, now);
         assert_eq!(capped.len(), FAILED_CACHE_LIMIT);

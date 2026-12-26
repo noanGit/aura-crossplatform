@@ -1761,10 +1761,17 @@ fn album_grid_at(
     let total_h = rows as f32 * card_h + rows.saturating_sub(1) as f32 * gap;
     let area = Rect::from_min_size(origin, vec2(w, total_h.max(1.0)));
     abs_ui(ui, area, |ui| {
+        // Only paint cards intersecting the scroll viewport. Large artist
+        // pages can contain hundreds of albums; requesting all off-screen
+        // covers every frame thrashes the bounded texture cache (flicker).
+        let clip = ui.clip_rect().expand2(vec2(0.0, 40.0));
         for (i, al) in albums.iter().enumerate() {
             let x = (i % cols) as f32 * (cover + gap);
             let y = (i / cols) as f32 * (card_h + gap);
             let rect = Rect::from_min_size(pos2(origin.x + x, origin.y + y), vec2(cover, card_h));
+            if !rect.intersects(clip) {
+                continue;
+            }
             album_card_in(app, ui, th, rect, al, cover, 7.0, 27.0);
         }
     });
@@ -3463,8 +3470,17 @@ fn song_table_block(
                 sort_key,
             );
         }
-        for (i, _song) in songs.iter().enumerate() {
-            let y = origin.y + 38.0 + i as f32 * row_h;
+        // Cull rows outside the scroll viewport. Besides avoiding wasted text
+        // work this prevents hundreds of off-screen cover requests from
+        // evicting the covers currently visible on large artist pages.
+        let rows_top = origin.y + 38.0;
+        let clip = ui.clip_rect().expand2(vec2(0.0, row_h));
+        let first = (((clip.top() - rows_top) / row_h).floor() as i64)
+            .clamp(0, songs.len() as i64) as usize;
+        let end = (((clip.bottom() - rows_top) / row_h).ceil() as i64)
+            .clamp(0, songs.len() as i64) as usize;
+        for i in first..end {
+            let y = rows_top + i as f32 * row_h;
             let num = if show_track_numbers && songs[i].track > 0 {
                 songs[i].track
             } else {
