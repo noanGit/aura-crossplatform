@@ -1881,8 +1881,7 @@ pub fn draw_player_bar(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
 
         // --- Right: lyrics, tuner, queue, fullscreen, volume ---
         // Match the compact fullscreen controls: same 18 px glyphs / 30 px hit
-        // targets, vertically aligned with the transport row.
-        let controls_row_cy = start_y + play_size / 2.0;
+        // targets, vertically centred in the player bar.
         let right_x = rect.left() + w - pad - right_w;
         let volume_shown = show_volume;
         let icons: [(&str, &str, bool); 4] = [
@@ -1907,7 +1906,7 @@ pub fn draw_player_bar(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
             group_w += volume_w;
         }
         let mut gx = right_x + right_w - group_w;
-        let gy = controls_row_cy - right_btn / 2.0;
+        let gy = rect.top() + (h - right_btn) / 2.0;
         if show_right_icons {
             for (i, (name, icon, active)) in icons.iter().enumerate() {
                 let tint = if *active { theme.accent } else { theme.text_dim };
@@ -1949,9 +1948,9 @@ pub fn draw_player_bar(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
             if show_right_icons {
                 gx += 12.0;
             }
-            let vol_rect = Rect::from_min_size(
-                Pos2::new(gx, controls_row_cy - 14.0),
-                Vec2::new(volume_w, 28.0),
+            let vol_rect = Rect::from_min_max(
+                Pos2::new(gx, rect.top()),
+                Pos2::new(gx + volume_w, rect.bottom()),
             );
             widgets::paint_icon_centered(
                 ui,

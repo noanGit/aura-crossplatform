@@ -791,7 +791,7 @@ fn np_controls(
         );
 
         let w = rect.width();
-        let pad = 28.0_f32;
+        let pad = 22.0_f32;
         let center_w = (w - 2.0 * pad).min(820.0).max(180.0);
         let center_x = rect.center().x - center_w / 2.0;
 
