@@ -28,15 +28,10 @@ pub struct Theme {
     pub track_bg: Color32,
 }
 
-/// Display/heading family. English uses Vavin; Russian localization uses
-/// EB Garamond, which has proper Cyrillic glyphs, everywhere Vavin is used.
-pub fn heading_family() -> FontFamily {
-    if crate::i18n::lang() == "ru" {
-        FontFamily::Name(Arc::from("heading_ru"))
-    } else {
-        FontFamily::Name(Arc::from("heading"))
-    }
-}
+/// Display/heading family: Vavin for every glyph it supports, with
+/// EB Garamond as the per-glyph fallback (e.g. Cyrillic) and Go as the last
+/// resort.
+pub fn heading_family() -> FontFamily { FontFamily::Name(Arc::from("heading")) }
 pub fn bold_family() -> FontFamily { FontFamily::Name(Arc::from("bold")) }
 
 
@@ -80,8 +75,7 @@ pub fn install_fonts(ctx: &egui::Context) {
     if let Some(go_bold) = crate::assets::asset_bytes("fonts/Go-Bold.ttf") {
         fonts.font_data.insert("go_bold".into(), Arc::new(FontData::from_static(go_bold)));
     }
-    let heading_en = FontFamily::Name(Arc::from("heading"));
-    let heading_ru = FontFamily::Name(Arc::from("heading_ru"));
+    let heading = FontFamily::Name(Arc::from("heading"));
     let eb_garamond = if let Some(bytes) = crate::assets::asset_bytes("fonts/EBGaramond.ttf") {
         fonts
             .font_data
@@ -90,13 +84,12 @@ pub fn install_fonts(ctx: &egui::Context) {
     } else {
         false
     };
-    fonts.families.insert(heading_en.clone(), vec!["vavin_reg".into(), "go_reg".into()]);
-    let mut ru_chain = Vec::new();
+    let mut heading_chain = vec!["vavin_reg".into()];
     if eb_garamond {
-        ru_chain.push("eb_garamond".into());
+        heading_chain.push("eb_garamond".into());
     }
-    ru_chain.extend(["vavin_reg".into(), "go_reg".into()]);
-    fonts.families.insert(heading_ru.clone(), ru_chain);
+    heading_chain.push("go_reg".into());
+    fonts.families.insert(heading.clone(), heading_chain);
     fonts.families.insert(bold_family(), vec!["go_bold".into(), "go_reg".into()]);
     if let Some(list) = fonts.families.get_mut(&FontFamily::Proportional) {
         list.clear();
@@ -109,8 +102,7 @@ pub fn install_fonts(ctx: &egui::Context) {
     if let Some(cjk) = crate::assets::asset_bytes("fonts/SourceHanSansJP-Regular.otf") {
         fonts.font_data.insert("cjk".into(), Arc::new(FontData::from_static(cjk)));
         if let Some(list) = fonts.families.get_mut(&FontFamily::Proportional) { list.push("cjk".into()); }
-        if let Some(list) = fonts.families.get_mut(&heading_en) { list.push("cjk".into()); }
-        if let Some(list) = fonts.families.get_mut(&heading_ru) { list.push("cjk".into()); }
+        if let Some(list) = fonts.families.get_mut(&heading) { list.push("cjk".into()); }
     }
     if let Some(cjk_bold) = crate::assets::asset_bytes("fonts/SourceHanSansJP-Bold.otf") {
         fonts.font_data.insert("cjk_bold".into(), Arc::new(FontData::from_static(cjk_bold)));
