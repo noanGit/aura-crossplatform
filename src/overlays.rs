@@ -599,6 +599,9 @@ fn np_song_view(ctx: &egui::Context, app: &App) -> Option<Arc<NpSongView>> {
     Some(view)
 }
 
+const NP_LYRICS_SHEET_MAX_W: f32 = 860.0;
+const NP_LYRICS_PAD_X: f32 = 52.0;
+
 /// Draws the fullscreen Now Playing view inside `rect` (the area above the
 /// persistent player bar). The caller animates `app.ui.np_alpha` toward 1 while
 /// `now_playing_open` and toward 0 otherwise.
@@ -651,6 +654,21 @@ pub fn draw_now_playing(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
         let left_w = (cover + 120.0).min(w);
         let right_w = (w - left_w).max(0.0);
 
+        // Centre the cover between the left edge of the overlay and the left
+        // edge of the lyric text column (the lyrics sheet is centred in its
+        // own right-hand region).
+        let art_w = if right_w > 0.0 {
+            let sheet_w = right_w.min(NP_LYRICS_SHEET_MAX_W);
+            let sheet_rel_x = left_w + (right_w - sheet_w) * 0.5;
+            (sheet_rel_x + NP_LYRICS_PAD_X).clamp(cover, w)
+        } else {
+            w
+        };
+        let art_clip = Rect::from_min_size(
+            Pos2::new(rect.min.x, area.min.y),
+            Vec2::new(art_w, body_h),
+        );
+
         // --- Left column: artwork + title/artist --------------------------
         np_artwork(
             app,
@@ -658,8 +676,8 @@ pub fn draw_now_playing(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
             &painter,
             &ctx,
             &theme,
-            body_clip,
-            left_w,
+            art_clip,
+            art_w,
             area.min.y,
             cover,
             opacity,
@@ -1525,8 +1543,8 @@ fn np_lyrics(
     let h = right.height();
     let line_size = (h * 0.085).clamp(48.0, 80.0).round();
     let spacing = 30.0_f32;
-    let pad_x = 52.0_f32;
-    let sheet_w = right.width().min(860.0);
+    let pad_x = NP_LYRICS_PAD_X;
+    let sheet_w = right.width().min(NP_LYRICS_SHEET_MAX_W);
     let sheet_x = right.min.x + (right.width() - sheet_w) / 2.0;
     let sheet_rect = Rect::from_min_size(Pos2::new(sheet_x, right.min.y), Vec2::new(sheet_w, h));
     let inner_w = (sheet_w - 2.0 * pad_x).max(60.0);
