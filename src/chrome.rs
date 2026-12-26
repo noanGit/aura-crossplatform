@@ -2472,6 +2472,7 @@ fn lyrics_view_layout(
     sig_mix(&mut sig, spacing.to_bits() as u64);
     sig_mix(&mut sig, show_translations as u64);
     sig_mix(&mut sig, ui.ctx().pixels_per_point().to_bits() as u64);
+    sig_mix(&mut sig, crate::theme::font_cache_key(ui.ctx()));
     if show_translations {
         sig_translations(&mut sig, &app.lyrics.translation);
     }

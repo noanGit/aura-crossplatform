@@ -31,6 +31,36 @@ pub struct Theme {
 pub fn heading_family() -> FontFamily { FontFamily::Name(Arc::from("heading")) }
 pub fn bold_family() -> FontFamily { FontFamily::Name(Arc::from("bold")) }
 
+
+/// Identity key for the current egui font atlas. Cached galleys embed glyph
+/// UVs from the atlas, so they must be rebuilt whenever egui recreates fonts
+/// (theme/coverage change, added font, DPI change, atlas growth/full reset).
+/// We hold a clone of the atlas Arc in context data so a newly allocated atlas
+/// can never reuse the same address and be mistaken for the old one.
+pub fn font_cache_key(ctx: &egui::Context) -> u64 {
+    use std::any::Any;
+    use std::sync::Arc;
+    let atlas = ctx.fonts(|f| f.texture_atlas());
+    let ptr = Arc::as_ptr(&atlas) as usize;
+    let retained: Arc<dyn Any + Send + Sync> = atlas;
+    let id = egui::Id::new("aura_font_atlas_epoch");
+    ctx.data_mut(|d| {
+        if let Some((old_ptr, epoch, keep)) =
+            d.get_temp::<(usize, u64, Arc<dyn Any + Send + Sync>)>(id)
+        {
+            if old_ptr == ptr {
+                return epoch;
+            }
+            let next = epoch.wrapping_add(1);
+            d.insert_temp(id, (ptr, next, retained));
+            next
+        } else {
+            d.insert_temp(id, (ptr, 1u64, retained));
+            1
+        }
+    })
+}
+
 pub fn install_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
     if let Some(vavin_reg) = crate::assets::asset_bytes("fonts/VavinCondensed-Regular-Latin.ttf") {

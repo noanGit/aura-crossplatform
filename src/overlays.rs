@@ -951,6 +951,7 @@ fn np_lyrics_layout(
     np_sig_mix(&mut sig, show_translations as u64);
     np_sig_mix(&mut sig, fonts_ready as u64);
     np_sig_mix(&mut sig, ctx.pixels_per_point().to_bits() as u64);
+    np_sig_mix(&mut sig, crate::theme::font_cache_key(ctx));
     if show_translations {
         np_sig_translations(&mut sig, &app.lyrics.translation);
     }
