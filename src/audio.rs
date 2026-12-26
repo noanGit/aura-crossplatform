@@ -1663,6 +1663,7 @@ impl RingHistory {
 
 const PITCH_MIN_RATIO: f64 = 0.5;
 const PITCH_MAX_RATIO: f64 = 2.0;
+const PHASE_LOCK_MIN_HZ: f64 = 250.0;
 
 struct PitchEngine {
     channels: usize,
@@ -1715,7 +1716,10 @@ struct PitchEngine {
 impl PitchEngine {
     fn new(channels: usize, sample_rate: f64, ratio: f64) -> Self {
         let sample_rate = sample_rate.max(1.0);
-        let exp = (sample_rate * 0.04).log2().round().clamp(10.0, 12.0) as u32;
+        // ~80 ms analysis window (4096 at 44.1/48 kHz). Low bass notes need the
+        // extra frequency resolution; at 2048 their fundamentals near DC lose
+        // energy and sound thin under pitch shifting.
+        let exp = (sample_rate * 0.08).log2().round().clamp(10.0, 13.0) as u32;
         let n = 1usize << exp;
         let hop = n / 4;
         let bins = n / 2 + 1;
@@ -1930,22 +1934,26 @@ impl PitchEngine {
                     self.synth_phase[c][k] = self.phase[c][k];
                 }
             } else {
-                for pi in 0..self.peaks.len() {
-                    let p = self.peaks[pi];
-                    let expected_freq = std::f64::consts::TAU * p as f64 / n as f64;
+                for k in 0..bins {
+                    let expected_freq = std::f64::consts::TAU * k as f64 / n as f64;
                     let expected = expected_freq * hop as f64;
                     let delta = wrap_phase(
-                        self.phase[c][p] - self.prev_phase[c][p] - expected,
+                        self.phase[c][k] - self.prev_phase[c][k] - expected,
                     );
                     let inst = expected_freq + delta / hop as f64;
-                    self.synth_phase[c][p] =
-                        wrap_phase(self.synth_phase[c][p] + inst * hop_synth);
+                    self.synth_phase[c][k] =
+                        wrap_phase(self.synth_phase[c][k] + inst * hop_synth);
                 }
-                for k in 0..bins {
+                // Nearby bass partials often share a single main lobe, so
+                // locking their regions to one peak frequency modulates them
+                // against each other and hollows out the low end. Only apply
+                // identity phase locking above the bass range, where peaks
+                // are well resolved.
+                let lock_min =
+                    ((PHASE_LOCK_MIN_HZ * n as f64 / self.sample_rate).ceil() as usize).min(bins);
+                for k in lock_min..bins {
                     let p = self.peak_for_bin[k];
-                    if p == usize::MAX {
-                        self.synth_phase[c][k] = self.phase[c][k];
-                    } else {
+                    if p != usize::MAX && p >= lock_min {
                         let rot = self.synth_phase[c][p] - self.phase[c][p];
                         self.synth_phase[c][k] = wrap_phase(self.phase[c][k] + rot);
                     }
@@ -2279,6 +2287,55 @@ mod tests {
         fn total_duration(&self) -> Option<Duration> { None }
     }
 
+    struct VecSource {
+        data: Vec<f32>,
+        index: usize,
+        rate: u32,
+    }
+
+    impl Iterator for VecSource {
+        type Item = f32;
+        fn next(&mut self) -> Option<f32> {
+            let x = self.data.get(self.index).copied();
+            if x.is_some() {
+                self.index += 1;
+            }
+            x
+        }
+    }
+
+    impl Source for VecSource {
+        fn current_span_len(&self) -> Option<usize> { None }
+        fn channels(&self) -> rodio::ChannelCount { NonZeroU16::new(2).unwrap() }
+        fn sample_rate(&self) -> rodio::SampleRate { NonZeroU32::new(self.rate).unwrap() }
+        fn total_duration(&self) -> Option<Duration> { None }
+    }
+
+    fn tone_amplitude(
+        samples: &[f32],
+        channels: usize,
+        rate: u32,
+        freq: f64,
+        skip_s: f64,
+        len_s: f64,
+    ) -> f64 {
+        let frames = samples.len() / channels;
+        let skip = ((skip_s * rate as f64) as usize).min(frames);
+        let count = ((len_s * rate as f64) as usize).min(frames - skip);
+        let w = TAU_F64 * freq / rate as f64;
+        let mut re = 0.0_f64;
+        let mut im = 0.0_f64;
+        let mut window_sum = 0.0_f64;
+        for i in 0..count {
+            let win = 0.5 - 0.5 * (TAU_F64 * i as f64 / count as f64).cos();
+            let x = samples[(skip + i) * channels] as f64 * win;
+            re += x * (w * i as f64).cos();
+            im += x * (w * i as f64).sin();
+            window_sum += win;
+        }
+        re.hypot(im) * 2.0 / window_sum
+    }
+
     #[test]
     fn resampling_is_continuous_across_decoder_spans() {
         let rate = Arc::new(AtomicU32::new(1.0f32.to_bits()));
@@ -2389,6 +2446,67 @@ mod tests {
         switched.extend(source.by_ref());
         assert_eq!(switched.len() as u64, frames * 2, "switching algorithms dropped audio");
         assert!(switched.iter().all(|s| s.is_finite()));
+    }
+
+    fn render_tones(tones: &[(f64, f64)], rate: u32, frames: u64) -> Vec<f32> {
+        let mut input = Vec::with_capacity((frames * 2) as usize);
+        for i in 0..frames {
+            let t = i as f64 / rate as f64;
+            let s: f64 = tones
+                .iter()
+                .map(|(freq, amp)| amp * (t * freq * TAU_F64).sin())
+                .sum();
+            input.push(s as f32);
+            input.push(s as f32);
+        }
+        input
+    }
+
+    #[test]
+    fn complex_pitch_shift_keeps_bass() {
+        let rate = 44_100u32;
+        let frames = 22_050u64; // 0.5 s
+        for (freq, semitones) in [(41.2_f64, 3.0_f64), (41.2, -6.0), (55.0, -3.0), (55.0, 6.0)] {
+            let input = render_tones(&[(freq, 0.25), (freq * 2.0, 0.125)], rate, frames);
+            let params = PitchParams::new(true, 2.0_f32.powf(semitones as f32 / 12.0));
+            let output: Vec<f32> = PitchShiftSource::new(
+                VecSource { data: input.clone(), index: 0, rate },
+                params,
+            )
+            .collect();
+            assert_eq!(output.len(), input.len(), "bass shift changed duration");
+            let expected = freq * 2.0_f64.powf(semitones / 12.0);
+            let before = tone_amplitude(&input, 2, rate, freq, 0.10, 0.30);
+            let after = tone_amplitude(&output, 2, rate, expected, 0.10, 0.30);
+            let ratio = after / before;
+            assert!(
+                (0.85..=1.15).contains(&ratio),
+                "bass fundamental {freq} Hz at {semitones:+.0} st dropped to {ratio:.2}x (expected {expected:.1} Hz)"
+            );
+        }
+
+        // Overlapping low notes (bass + kick / low chord) must not cancel out.
+        let chord = [41.2_f64, 55.0, 82.4, 440.0];
+        for semitones in [3.0_f64, -6.0] {
+            let tones: Vec<(f64, f64)> = chord.iter().map(|&f| (f, 0.12)).collect();
+            let input = render_tones(&tones, rate, frames);
+            let params = PitchParams::new(true, 2.0_f32.powf(semitones as f32 / 12.0));
+            let output: Vec<f32> = PitchShiftSource::new(
+                VecSource { data: input.clone(), index: 0, rate },
+                params,
+            )
+            .collect();
+            for freq in chord {
+                let expected = freq * 2.0_f64.powf(semitones / 12.0);
+                let before = tone_amplitude(&input, 2, rate, freq, 0.10, 0.30);
+                let after = tone_amplitude(&output, 2, rate, expected, 0.10, 0.30);
+                let ratio = after / before;
+                assert!(
+                    ratio >= 0.65,
+                    "chord tone {freq} Hz at {semitones:+.0} st dropped to {ratio:.2}x"
+                );
+            }
+        }
     }
 
     const TAU_F64: f64 = std::f64::consts::TAU;
