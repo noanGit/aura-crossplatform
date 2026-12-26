@@ -1014,14 +1014,16 @@ fn np_controls(
         let show_volume = w >= 1080.0;
         let icon_btn = 30.0_f32;
         let icon_gap = 6.0_f32;
-        let volume_w = 132.0_f32;
+        // Keep the fullscreen button and volume slider on exactly the same
+        // horizontal grid as the normal bottom bar.
+        let volume_w = 122.0_f32;
         let mut right_w = 0.0;
         if show_icons {
             right_w += icon_btn * 2.0 + icon_gap;
         }
         if show_volume {
             if show_icons {
-                right_w += 14.0;
+                right_w += 12.0;
             }
             right_w += volume_w;
         }
@@ -1044,11 +1046,11 @@ fn np_controls(
                 gx += icon_btn + icon_gap;
             }
         }
-        // The loop added one gap after the last icon; compensate below so the
-        // volume group keeps the intended 14 px separation.
         if show_volume {
             if show_icons {
-                gx += 14.0 - icon_gap;
+                // The loop added one gap after the last icon; compensate so the
+                // separator is the same 12 px used by the bottom player bar.
+                gx += 12.0 - icon_gap;
             }
             let vol_rect = Rect::from_min_size(
                 Pos2::new(gx, row_cy - 14.0),
