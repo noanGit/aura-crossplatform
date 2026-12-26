@@ -461,6 +461,9 @@ pub struct App {
     pub fav_overrides: HashMap<String, bool>,
     pub album_fav_overrides: HashMap<String, bool>,
     pub artist_fav_overrides: HashMap<String, bool>,
+    pub starred_song_ids: HashSet<String>,
+    pub starred_album_ids: HashSet<String>,
+    pub starred_artist_ids: HashSet<String>,
     pub ratings: HashMap<String, i32>,
     pub queue: Vec<Song>,
     pub queue_pos: i32,
@@ -620,14 +623,17 @@ impl App {
     }
     pub fn is_song_starred(&self, song: &Song) -> bool {
         if let Some(v) = self.fav_overrides.get(&song.id) { return *v; }
+        if !song.id.is_empty() && self.starred_song_ids.contains(&song.id) { return true; }
         !song.starred.is_empty()
     }
     pub fn is_album_starred(&self, album: &Album) -> bool {
         if let Some(v) = self.album_fav_overrides.get(&album.id) { return *v; }
+        if !album.id.is_empty() && self.starred_album_ids.contains(&album.id) { return true; }
         !album.starred.is_empty()
     }
     pub fn is_artist_starred(&self, artist: &Artist) -> bool {
         if let Some(v) = self.artist_fav_overrides.get(&artist.id) { return *v; }
+        if !artist.id.is_empty() && self.starred_artist_ids.contains(&artist.id) { return true; }
         !artist.starred.is_empty()
     }
     pub fn find_artist_id(&self, name: &str) -> String {

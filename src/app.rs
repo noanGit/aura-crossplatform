@@ -710,7 +710,7 @@ impl App {
             albums_loaded: false, songs_loaded: false, artists_loaded: false, favorites_loaded: false, prefetch_started: false, prefetch_seq: 0,
             playlists: vec![], playlists_loaded: false, playlists_loading: false, playlists_error: String::new(),
             search: SearchState::default(), search_seq: 0,
-            fav_overrides: HashMap::new(), album_fav_overrides: HashMap::new(), artist_fav_overrides: HashMap::new(), ratings: HashMap::new(),
+            fav_overrides: HashMap::new(), album_fav_overrides: HashMap::new(), artist_fav_overrides: HashMap::new(), starred_song_ids: HashSet::new(), starred_album_ids: HashSet::new(), starred_artist_ids: HashSet::new(), ratings: HashMap::new(),
             queue: vec![], queue_pos: 0, shuffle: false, repeat: "off".into(), current_song: None, playing: false, track_loaded: false,
             position_ms: 0, duration_ms: 0, pitch_semitones: 0, lyrics: LyricsState::default(), lyrics_loading_seq: 0, downloads: vec![], download_raw: HashMap::new(), download_cancel: HashMap::new(), mixes: vec![], mixes_ready: false, mixes_loading: false, mixes_nonce: 0, mixes_job_seq: 0,
             wrapped: WrappedState::default(), radar_releases: vec![], radar_loaded: false, radar_loading: false, radar_auto_requested: false, radar_error: String::new(), radar_in_library: HashSet::new(), radar_hidden: HashSet::new(), radar_unfollowed: Vec::new(), lyrics_server_testing: false, lyrics_server_check_ok: false, lyrics_server_check_error: String::new(), radar_track_lists: HashMap::new(), radar_track_loading: HashSet::new(), radar_track_errors: HashMap::new(), radar_store_seq: 0, startup_loaded: false, history_records: vec![], play_history_path: paths.data_dir.join("play-history.json"),
@@ -1008,7 +1008,7 @@ impl App {
         let seq = self.prefetch_seq;
         self.prefetch_started = true;
         self.albums_loaded = false; self.songs_loaded = false; self.artists_loaded = false; self.favorites_loaded = false;
-        self.library_albums.clear(); self.library_artists.clear(); self.library_songs.clear(); self.starred = Starred2::default();
+        self.library_albums.clear(); self.library_artists.clear(); self.library_songs.clear(); self.starred = Starred2::default(); self.starred_song_ids.clear(); self.starred_album_ids.clear(); self.starred_artist_ids.clear();
         self.library_snapshot = None;
         self.mixes_ready = false; self.mixes_loading = true; self.mixes.clear();
         self.mixes_job_seq = self.mixes_job_seq.wrapping_add(1);
@@ -1527,8 +1527,8 @@ impl App {
     pub fn toggle_favorite(&mut self, song: &Song) {
         let target = !self.is_song_starred(song);
         self.fav_overrides.insert(song.id.clone(), target);
-        if target { if !self.starred.songs.iter().any(|s| s.id == song.id) { let mut s = song.clone(); s.starred = "1".into(); self.starred.songs.push(s); } }
-        else { self.starred.songs.retain(|s| s.id != song.id); }
+        if target { self.starred_song_ids.insert(song.id.clone()); if !self.starred.songs.iter().any(|s| s.id == song.id) { let mut s = song.clone(); s.starred = "1".into(); self.starred.songs.push(s); } }
+        else { self.starred_song_ids.remove(&song.id); self.starred.songs.retain(|s| s.id != song.id); }
         if let Some(cur) = &mut self.current_song { if cur.id == song.id { cur.starred = if target { "1".into() } else { String::new() }; } }
         if let Some(client) = self.client.clone() {
             let id = song.id.clone(); let tx = self.tx.clone(); let kind = "song".to_string();
@@ -1547,15 +1547,15 @@ impl App {
     pub fn toggle_album_favorite(&mut self, album: &Album) {
         let target = !self.is_album_starred(album);
         self.album_fav_overrides.insert(album.id.clone(), target);
-        if target { if !self.starred.albums.iter().any(|a| a.id == album.id) { let mut a = album.clone(); a.starred = "1".into(); self.starred.albums.push(a); } }
-        else { self.starred.albums.retain(|a| a.id != album.id); }
+        if target { self.starred_album_ids.insert(album.id.clone()); if !self.starred.albums.iter().any(|a| a.id == album.id) { let mut a = album.clone(); a.starred = "1".into(); self.starred.albums.push(a); } }
+        else { self.starred_album_ids.remove(&album.id); self.starred.albums.retain(|a| a.id != album.id); }
         if let Some(client) = self.client.clone() { let id = album.id.clone(); let tx = self.tx.clone(); std::thread::spawn(move || { let res = if target { client.star(&id, "album") } else { client.unstar(&id, "album") }; let _ = tx.send(BackendMsg::FavoriteDone { kind: "album".into(), id, starred: target, result: res }); }); }
     }
     pub fn toggle_artist_favorite(&mut self, artist: &Artist) {
         let target = !self.is_artist_starred(artist);
         self.artist_fav_overrides.insert(artist.id.clone(), target);
-        if target { if !self.starred.artists.iter().any(|a| a.id == artist.id) { let mut a = artist.clone(); a.starred = "1".into(); self.starred.artists.push(a); } }
-        else { self.starred.artists.retain(|a| a.id != artist.id); }
+        if target { self.starred_artist_ids.insert(artist.id.clone()); if !self.starred.artists.iter().any(|a| a.id == artist.id) { let mut a = artist.clone(); a.starred = "1".into(); self.starred.artists.push(a); } }
+        else { self.starred_artist_ids.remove(&artist.id); self.starred.artists.retain(|a| a.id != artist.id); }
         if let Some(client) = self.client.clone() { let id = artist.id.clone(); let tx = self.tx.clone(); std::thread::spawn(move || { let res = if target { client.star(&id, "artist") } else { client.unstar(&id, "artist") }; let _ = tx.send(BackendMsg::FavoriteDone { kind: "artist".into(), id, starred: target, result: res }); }); }
     }
 
@@ -1843,7 +1843,7 @@ impl App {
     fn logout_cleanup(&mut self) {
         self.connected = false; self.connecting = false; self.client = None; self.images.configure(self.paths.clone(), None);
         self.audio.stop(); self.playing = false; self.current_song = None; self.queue.clear(); self.queue_pos = 0;
-        self.library_albums.clear(); self.library_artists.clear(); self.library_songs.clear(); self.library_snapshot = None; self.library_rev = self.library_rev.wrapping_add(1); self.starred = Starred2::default();
+        self.library_albums.clear(); self.library_artists.clear(); self.library_songs.clear(); self.library_snapshot = None; self.library_rev = self.library_rev.wrapping_add(1); self.starred = Starred2::default(); self.starred_song_ids.clear(); self.starred_album_ids.clear(); self.starred_artist_ids.clear();
         self.mixes_loading = false; self.mixes_job_seq = self.mixes_job_seq.wrapping_add(1);
         self.home = HomeState::default(); self.playlists.clear(); self.playlists_loaded = false; self.prefetch_started = false;
         self.route = Route::Home; self.history = vec![Route::Home]; self.history_idx = 0;
@@ -1851,7 +1851,7 @@ impl App {
     pub fn logout(&mut self) {
         self.connected = false; self.connecting = false; self.client = None; self.images.configure(self.paths.clone(), None);
         self.audio.stop(); self.playing = false; self.current_song = None; self.queue.clear(); self.queue_pos = 0;
-        self.library_albums.clear(); self.library_artists.clear(); self.library_songs.clear(); self.library_snapshot = None; self.library_rev = self.library_rev.wrapping_add(1); self.starred = Starred2::default();
+        self.library_albums.clear(); self.library_artists.clear(); self.library_songs.clear(); self.library_snapshot = None; self.library_rev = self.library_rev.wrapping_add(1); self.starred = Starred2::default(); self.starred_song_ids.clear(); self.starred_album_ids.clear(); self.starred_artist_ids.clear();
         self.mixes_loading = false; self.mixes_job_seq = self.mixes_job_seq.wrapping_add(1);
         self.home = HomeState::default(); self.playlists.clear(); self.playlists_loaded = false; self.prefetch_started = false;
         self.route = Route::Home; self.history = vec![Route::Home]; self.history_idx = 0;
@@ -2879,7 +2879,13 @@ impl App {
                         self.home.error = error.unwrap_or_default();
                     }
                 }
-                BackendMsg::StarredLoaded(s) => { self.starred = s; self.favorites_loaded = true; }
+                BackendMsg::StarredLoaded(s) => {
+                    self.starred = s;
+                    self.starred_song_ids = self.starred.songs.iter().filter(|s| !s.id.is_empty()).map(|s| s.id.clone()).collect();
+                    self.starred_album_ids = self.starred.albums.iter().filter(|a| !a.id.is_empty()).map(|a| a.id.clone()).collect();
+                    self.starred_artist_ids = self.starred.artists.iter().filter(|a| !a.id.is_empty()).map(|a| a.id.clone()).collect();
+                    self.favorites_loaded = true;
+                }
                 BackendMsg::ArtistsLoaded(a) => { self.library_artists = a; self.artists_loaded = true; }
                 BackendMsg::PlaylistsLoaded(res) => {
                     self.playlists_loading = false;
