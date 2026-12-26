@@ -4377,10 +4377,22 @@ fn album_detail_view(
             ..Default::default()
         });
     }
+    let starred = app.is_album_starred(album);
+    let fav_label = if starred {
+        "Remove from favorites"
+    } else {
+        "Add to favorites"
+    };
+    let fav_w = (widgets::text_size(ui, i18n::t(fav_label), widgets::font(15.0)).x
+        + 15.0
+        + 8.0
+        + 46.0)
+        .ceil();
     let btns = [
         ("Play", Some("play"), 104.0, false),
         ("Shuffle", Some("shuffle"), 148.0, false),
         ("Download Album", Some("download"), 216.0, false),
+        (fav_label, Some("heart"), fav_w, starred),
     ];
     let (bh, clicked) = action_buttons_flow(app, ui, th, pos2(x, y), w, 38.0, &btns);
     y += bh + 16.0;
@@ -4397,6 +4409,9 @@ fn album_detail_view(
         }
         Some(2) => {
             app.download_album(album);
+        }
+        Some(3) => {
+            app.toggle_album_favorite(album);
         }
         _ => {}
     }
