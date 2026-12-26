@@ -4832,7 +4832,7 @@ fn pitch_semitone_label(semitones: i32) -> String {
     }
 }
 
-fn tuner_button_rect(screen: Rect) -> Rect {
+fn player_bar_tuner_button(screen: Rect) -> Rect {
     let w = screen.width();
     let bar_h = if screen.height() < 620.0 {
         94.0_f32
@@ -4841,30 +4841,79 @@ fn tuner_button_rect(screen: Rect) -> Rect {
     }
     .min(screen.height() * 0.25);
     let bar_top = screen.max.y - bar_h;
-    let mut flank = if w >= 1180.0 {
-        336.0
-    } else if w >= 940.0 {
-        220.0
-    } else if w >= 800.0 {
-        104.0
+    let pad = 22.0_f32;
+    let volume_w = 122.0_f32;
+    let right_btn = 30.0_f32;
+    let right_gap = 6.0_f32;
+    let right_icons_w = 4.0 * right_btn + 3.0 * right_gap;
+    let right_with_volume_w = right_icons_w + 12.0 + volume_w;
+    let compact = w < 940.0;
+    let (right_w, show_icons) = if compact {
+        (volume_w, false)
     } else {
-        84.0
+        let flank = if w >= 1180.0 { 336.0_f32 } else { 220.0_f32 };
+        (flank.max(right_with_volume_w), true)
     };
-    if 2.0 * flank + 2.0 * 22.0 + 320.0 > w {
-        flank = 84.0_f32.max((w - 360.0) / 2.0);
-    }
-    let show_volume = w >= 1080.0;
-    let right_btn = 34.0_f32;
-    let right_gap = 8.0_f32;
-    let mut group_w = 4.0 * right_btn + 3.0 * right_gap;
-    if show_volume {
-        group_w += 122.0 + 12.0;
-    }
-    let right_x = screen.min.x + w - 22.0 - flank;
-    let gx = right_x + flank - group_w;
+    let right_x = screen.min.x + w - pad - right_w;
     let gy = bar_top + (bar_h - right_btn) / 2.0;
-    let tuner_x = gx + (right_btn + right_gap);
-    Rect::from_min_size(Pos2::new(tuner_x, gy), Vec2::splat(right_btn))
+    if show_icons {
+        let group_w = right_icons_w + 12.0 + volume_w;
+        let gx = right_x + right_w - group_w;
+        // Icons are ordered: lyrics, queue, tuner, fullscreen.
+        let tuner_x = gx + 2.0 * (right_btn + right_gap);
+        Rect::from_min_size(Pos2::new(tuner_x, gy), Vec2::splat(right_btn))
+    } else {
+        // Compact layout hides the utility icons; keep a sensible fallback
+        // anchor at the right edge if the popover was already open.
+        let x = (right_x - right_btn).max(screen.min.x + pad);
+        Rect::from_min_size(Pos2::new(x, gy), Vec2::splat(right_btn))
+    }
+}
+
+fn np_tuner_button(screen: Rect) -> Rect {
+    let h = screen.height();
+    let controls_h = if h < 520.0 { 112.0_f32 } else { 124.0_f32 };
+    let body_h = (h - controls_h).max(80.0);
+    let controls = Rect::from_min_size(
+        Pos2::new(screen.min.x, screen.min.y + body_h),
+        Vec2::new(screen.width(), controls_h),
+    );
+    let w = controls.width();
+    let pad = 22.0_f32;
+    let icon_btn = 30.0_f32;
+    let icon_gap = 6.0_f32;
+    let volume_w = 122.0_f32;
+    let show_icons = w >= 760.0;
+    let show_volume = w >= 1080.0;
+    let mut right_w = 0.0_f32;
+    if show_icons {
+        right_w += icon_btn * 2.0 + icon_gap;
+    }
+    if show_volume {
+        if show_icons {
+            right_w += 12.0;
+        }
+        right_w += volume_w;
+    }
+    let gx = controls.right() - pad - right_w;
+    let row_cy = controls.top() + 68.0;
+    let x = if show_icons {
+        gx
+    } else {
+        (controls.right() - pad - icon_btn).max(controls.left() + pad)
+    };
+    Rect::from_min_size(
+        Pos2::new(x, row_cy - icon_btn / 2.0),
+        Vec2::splat(icon_btn),
+    )
+}
+
+fn tuner_button_rect(app: &App, screen: Rect) -> Rect {
+    if app.ui.np_alpha > 0.001 {
+        np_tuner_button(screen)
+    } else {
+        player_bar_tuner_button(screen)
+    }
 }
 
 fn tuner_panel_rect(screen: Rect, btn: Rect) -> Rect {
@@ -4873,7 +4922,7 @@ fn tuner_panel_rect(screen: Rect, btn: Rect) -> Rect {
         pw = (screen.width() - 16.0).max(1.0);
     }
     let ph = 206.0_f32.min((screen.height() - 16.0).max(40.0));
-    let mut x = btn.min.x - pw + btn.width();
+    let mut x = btn.center().x - pw / 2.0;
     let mut y = btn.min.y - ph - 10.0;
     if y < screen.min.y + 8.0 {
         y = btn.max.y + 10.0;
@@ -5152,7 +5201,7 @@ pub fn draw_tuner_overlay(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
     }
     let theme = app.theme();
     let screen = rect;
-    let btn = tuner_button_rect(screen);
+    let btn = tuner_button_rect(app, screen);
     let panel = tuner_panel_rect(screen, btn);
     if tuner_popup(app, &ctx, &theme, screen, panel, "aura_tuner_overlay") {
         app.ui.tuner_open = false;
@@ -5466,7 +5515,7 @@ pub fn draw_menus_and_modals(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect)
             if app.ui.tuner_open {
                 return;
             }
-            let btn = tuner_button_rect(screen);
+            let btn = tuner_button_rect(app, screen);
             let panel = tuner_panel_rect(screen, btn);
             let _ = pos;
             if tuner_popup(app, &ctx, &theme, screen, panel, "aura_menu_tuner") {
