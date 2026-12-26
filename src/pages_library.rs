@@ -4528,7 +4528,7 @@ fn artist_detail_view(
     }
     let tracks = app.artist_songs(artist);
     y += 26.0;
-    y += draw_section_title(ui, th, x, y, "Tracks");
+    y += draw_section_title(ui, th, x, y, "Songs");
     y += 10.0;
     if tracks.is_empty() {
         let msg = if app.prefetch_started && !app.songs_loaded {
