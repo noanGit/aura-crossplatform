@@ -29,8 +29,8 @@ pub struct Theme {
 }
 
 /// Display/heading family: Vavin for every glyph it supports, with
-/// EB Garamond as the per-glyph fallback (e.g. Cyrillic) and Go as the last
-/// resort.
+/// Aurora Garamond (a Cyrillic-condensed EB Garamond derivative) as the
+/// per-glyph fallback (e.g. Cyrillic) and Go as the last resort.
 pub fn heading_family() -> FontFamily { FontFamily::Name(Arc::from("heading")) }
 pub fn bold_family() -> FontFamily { FontFamily::Name(Arc::from("bold")) }
 
@@ -76,17 +76,19 @@ pub fn install_fonts(ctx: &egui::Context) {
         fonts.font_data.insert("go_bold".into(), Arc::new(FontData::from_static(go_bold)));
     }
     let heading = FontFamily::Name(Arc::from("heading"));
-    let eb_garamond = if let Some(bytes) = crate::assets::asset_bytes("fonts/EBGaramond.ttf") {
-        fonts
-            .font_data
-            .insert("eb_garamond".into(), Arc::new(FontData::from_static(bytes)));
-        true
-    } else {
-        false
-    };
+    let aurora_garamond =
+        if let Some(bytes) = crate::assets::asset_bytes("fonts/AuroraGaramond.ttf") {
+            fonts.font_data.insert(
+                "aurora_garamond".into(),
+                Arc::new(FontData::from_static(bytes)),
+            );
+            true
+        } else {
+            false
+        };
     let mut heading_chain = vec!["vavin_reg".into()];
-    if eb_garamond {
-        heading_chain.push("eb_garamond".into());
+    if aurora_garamond {
+        heading_chain.push("aurora_garamond".into());
     }
     heading_chain.push("go_reg".into());
     fonts.families.insert(heading.clone(), heading_chain);
