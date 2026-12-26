@@ -71,13 +71,71 @@ pub fn target_language() -> (String, String) {
 }
 
 pub fn target_language_label() -> String {
-    let (_, name) = target_language();
-    let name = i18n::t(&name);
+    let (code, _) = target_language();
+    let name = native_language_name(&code);
     if i18n::language_override().is_some() {
-        i18n::tf("App language · {}", &[name])
+        i18n::tf("App language · {}", &[name.as_str()])
     } else {
-        i18n::tf("System language · {}", &[name])
+        i18n::tf("System language · {}", &[name.as_str()])
     }
+}
+
+/// Language names shown in the UI are always endonyms (the language's own
+/// name for itself), regardless of the current interface language.
+pub fn native_language_name(code: &str) -> String {
+    let name = match code {
+        "en" => "English",
+        "ru" => "Русский",
+        "uk" => "Українська",
+        "be" => "Беларуская",
+        "de" => "Deutsch",
+        "fr" => "Français",
+        "es" => "Español",
+        "it" => "Italiano",
+        "pt" => "Português",
+        "ja" => "日本語",
+        "ko" => "한국어",
+        "zh" => "中文",
+        "tr" => "Türkçe",
+        "pl" => "Polski",
+        "nl" => "Nederlands",
+        "sv" => "Svenska",
+        "da" => "Dansk",
+        "fi" => "Suomi",
+        "cs" => "Čeština",
+        "sk" => "Slovenčina",
+        "hu" => "Magyar",
+        "ro" => "Română",
+        "bg" => "Български",
+        "el" => "Ελληνικά",
+        "he" => "עברית",
+        "ar" => "العربية",
+        "fa" => "فارسی",
+        "hi" => "हिन्दी",
+        "id" => "Bahasa Indonesia",
+        "ms" => "Bahasa Melayu",
+        "vi" => "Tiếng Việt",
+        "th" => "ไทย",
+        "ka" => "ქართული",
+        "hy" => "Հայերեն",
+        "az" => "Azərbaycanca",
+        "kk" => "Қазақша",
+        "uz" => "Oʻzbekcha",
+        "sr" => "Српски",
+        "hr" => "Hrvatski",
+        "sl" => "Slovenščina",
+        "lt" => "Lietuvių",
+        "lv" => "Latviešu",
+        "et" => "Eesti",
+        "no" | "nb" | "nn" => "Norsk",
+        "ca" => "Català",
+        "eu" => "Euskara",
+        "gl" => "Galego",
+        "af" => "Afrikaans",
+        "sw" => "Kiswahili",
+        other => return english_language_name(other),
+    };
+    name.to_string()
 }
 
 fn english_language_name(code: &str) -> String {
@@ -632,6 +690,15 @@ pub fn store_cached(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn language_names_use_endonyms_for_display() {
+        assert_eq!(native_language_name("en"), "English");
+        assert_eq!(native_language_name("ru"), "Русский");
+        assert_eq!(native_language_name("de"), "Deutsch");
+        assert_eq!(native_language_name("ja"), "日本語");
+        assert_eq!(english_language_name("ru"), "Russian");
+    }
 
     #[test]
     fn parses_numbered_gemini_answer() {

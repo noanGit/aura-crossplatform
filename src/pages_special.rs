@@ -3928,7 +3928,7 @@ fn pane_appearance(app: &mut App, ui: &mut egui::Ui, theme: &Theme) -> bool {
         };
         let lang_opts = [
             ("system", i18n::t("System default")),
-            ("en", i18n::t("English")),
+            ("en", "English"),
             ("ru", "Русский"),
         ];
         if let Some(v) = choice_row(
