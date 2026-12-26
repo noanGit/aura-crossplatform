@@ -4510,6 +4510,32 @@ fn artist_detail_view(
         y += 10.0;
         y += album_grid_at(app, ui, th, pos2(x, y), w, &albums);
     }
+    let tracks = app.artist_songs(artist);
+    y += 26.0;
+    y += draw_section_title(ui, th, x, y, "Tracks");
+    y += 10.0;
+    if tracks.is_empty() {
+        let msg = if app.prefetch_started && !app.songs_loaded {
+            "Loading songs..."
+        } else {
+            "No songs found."
+        };
+        y += draw_empty_msg(ui, x, y, w, msg, th);
+    } else {
+        let table_key = format!("detail:artist:{}", artist.id);
+        y += song_table_block(
+            app,
+            ui,
+            th,
+            pos2(x, y),
+            w,
+            &tracks,
+            false,
+            false,
+            false,
+            &table_key,
+        );
+    }
     y - origin.y
 }
 

@@ -1360,8 +1360,34 @@ impl App {
         let songs: Vec<Song> = self.library_songs.iter().filter(|s| s.album_id == album.id).cloned().collect();
         if !songs.is_empty() { self.play_list(&songs, 0, false); } else { self.play_album_id(&album.id); }
     }
+    fn song_matches_artist(song: &Song, artist: &Artist) -> bool {
+        let id = artist.id.trim();
+        if !id.is_empty()
+            && (song.artist_id.trim() == id
+                || song.artists.iter().any(|a| a.id.trim() == id))
+        {
+            return true;
+        }
+        let name = artist.name.trim();
+        if name.is_empty() {
+            return false;
+        }
+        song.artist.trim().eq_ignore_ascii_case(name)
+            || song.artists.iter().any(|a| a.name.trim().eq_ignore_ascii_case(name))
+            || song
+                .artist
+                .split(';')
+                .any(|part| part.trim().eq_ignore_ascii_case(name))
+    }
+    pub fn artist_songs(&self, artist: &Artist) -> Vec<Song> {
+        self.library_songs
+            .iter()
+            .filter(|s| Self::song_matches_artist(s, artist))
+            .cloned()
+            .collect()
+    }
     pub fn play_artist(&mut self, artist: &Artist) {
-        let songs: Vec<Song> = self.library_songs.iter().filter(|s| s.artist_id == artist.id || s.artist.eq_ignore_ascii_case(&artist.name)).cloned().collect();
+        let songs = self.artist_songs(artist);
         if !songs.is_empty() { self.play_list(&songs, 0, false); return; }
         let Some(client) = self.client.clone() else { return; };
         let name = artist.name.clone(); let tx = self.tx.clone();
