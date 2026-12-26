@@ -45,6 +45,10 @@ struct LibraryCacheRef<'a> {
 
 fn smooth01(t: f32) -> f32 { let t = t.clamp(0.0, 1.0); t * t * (3.0 - 2.0 * t) }
 
+/// Page transition timing: 0.2 s total split into a fast fade-out and fade-in.
+const ROUTE_FADE_OUT_SECS: f32 = 0.10;
+const ROUTE_FADE_IN_SECS: f32 = 0.10;
+
 // Go-compatible downloads storage (downloads/downloads.json)
 
 fn downloads_json_path(paths: &Paths) -> PathBuf {
@@ -1192,8 +1196,7 @@ impl App {
     pub fn open_album(&mut self, album: Album) {
         let id = album.id.clone();
         if id.is_empty() { return; }
-        self.select_route(Route::Detail(DetailKind::Album, id.clone()));
-        self.load_detail(DetailKind::Album, id);
+        self.select_route(Route::Detail(DetailKind::Album, id));
     }
     pub fn open_album_by_id(&mut self, id: &str) {
         self.open_album(Album { id: id.to_string(), ..Default::default() });
@@ -1242,58 +1245,110 @@ impl App {
         let mut id = artist.id.clone();
         if id.is_empty() { id = self.find_artist_id(&artist.name); }
         if id.is_empty() { return; }
-        self.select_route(Route::Detail(DetailKind::Artist, id.clone()));
-        self.load_detail(DetailKind::Artist, id);
+        self.select_route(Route::Detail(DetailKind::Artist, id));
     }
     pub fn open_artist_by_id(&mut self, id: &str) {
         self.open_artist(Artist { id: id.to_string(), ..Default::default() });
     }
     pub fn open_playlist(&mut self, id: String) {
         if id.is_empty() { return; }
-        self.select_route(Route::Detail(DetailKind::Playlist, id.clone()));
-        self.load_detail(DetailKind::Playlist, id);
+        self.select_route(Route::Detail(DetailKind::Playlist, id));
     }
 
-    pub fn select_route(&mut self, route: Route) {
-        if self.route == route {
-            return;
-        }
-        if self.history_idx + 1 < self.history.len() {
-            self.history.truncate(self.history_idx + 1);
-        }
-        self.history.push(route.clone());
-        self.history_idx = self.history.len().saturating_sub(1);
-        self.route = route;
-        self.section_route = self.route.section().to_string();
-        self.ui.page_route = self.route.clone();
-        match &self.route {
-            Route::Home => { if !self.home.loaded || self.home.error.len() > 0 { self.load_home(); } }
+    fn enter_route(&mut self, route: &Route) {
+        self.section_route = route.section().to_string();
+        self.ui.page_route = route.clone();
+        match route {
+            Route::Home => {
+                if !self.home.loaded || !self.home.error.is_empty() {
+                    self.load_home();
+                }
+            }
             Route::Radar => { self.maybe_auto_refresh_radar(); }
             Route::Wrapped => { self.recompute_wrapped(); }
-            Route::Settings => { /* persisted values already in cfg */ }
+            Route::Detail(kind, id) => { self.load_detail(kind.clone(), id.clone()); }
             _ => {}
         }
+    }
+    fn commit_route_change(&mut self, target: Route, history_target: Option<usize>) {
+        if let Some(idx) = history_target {
+            if idx >= self.history.len() { return; }
+            self.history_idx = idx;
+            self.route = self.history[idx].clone();
+        } else {
+            if self.route == target { return; }
+            if self.history_idx + 1 < self.history.len() {
+                self.history.truncate(self.history_idx + 1);
+            }
+            self.history.push(target);
+            self.history_idx = self.history.len().saturating_sub(1);
+            self.route = self.history[self.history_idx].clone();
+        }
+        let route = self.route.clone();
+        self.enter_route(&route);
+    }
+    fn route_fade_alpha_at(fade: &crate::state::RouteFade, now: Instant) -> f32 {
+        let elapsed = now.saturating_duration_since(fade.start).as_secs_f32();
+        match fade.phase {
+            crate::state::RouteFadePhase::Out => {
+                let t = (elapsed / ROUTE_FADE_OUT_SECS).clamp(0.0, 1.0);
+                let e = t * t * (3.0 - 2.0 * t);
+                fade.from_alpha * (1.0 - e)
+            }
+            crate::state::RouteFadePhase::In => {
+                let t = (elapsed / ROUTE_FADE_IN_SECS).clamp(0.0, 1.0);
+                let e = t * t * (3.0 - 2.0 * t);
+                fade.from_alpha + (1.0 - fade.from_alpha) * e
+            }
+        }
+    }
+    fn begin_route_transition(&mut self, target: Route, history_target: Option<usize>) {
+        let now = Instant::now();
+        let active = self.ui.route_fade.clone();
+        if history_target.is_none() && target == self.route {
+            if let Some(fade) = active.clone() {
+                if fade.phase == crate::state::RouteFadePhase::Out {
+                    // Navigating back to the page that is currently fading out:
+                    // cancel the switch and fade it back in.
+                    let alpha = Self::route_fade_alpha_at(&fade, now);
+                    self.ui.route_fade = Some(crate::state::RouteFade {
+                        target: self.route.clone(),
+                        phase: crate::state::RouteFadePhase::In,
+                        start: now,
+                        from_alpha: alpha,
+                        history_target: None,
+                    });
+                }
+            }
+            return;
+        }
+        if crate::splash::motion_reduced(&self.cfg.motion) {
+            self.ui.route_fade = None;
+            self.commit_route_change(target, history_target);
+            return;
+        }
+        let from_alpha = active
+            .as_ref()
+            .map(|fade| Self::route_fade_alpha_at(fade, now))
+            .unwrap_or(1.0);
+        self.ui.route_fade = Some(crate::state::RouteFade {
+            target,
+            phase: crate::state::RouteFadePhase::Out,
+            start: now,
+            from_alpha,
+            history_target,
+        });
+    }
+    pub fn select_route(&mut self, route: Route) {
+        self.begin_route_transition(route, None);
     }
     pub fn go_history(&mut self, delta: i32) {
         let target = self.history_idx as i32 + delta;
         if target < 0 || target as usize >= self.history.len() { return; }
         let new_idx = target as usize;
         if new_idx == self.history_idx { return; }
-        self.history_idx = new_idx;
-        self.route = self.history[self.history_idx].clone();
-        self.section_route = self.route.section().to_string();
-        self.ui.page_route = self.route.clone();
-        match &self.route {
-            Route::Home => { if !self.home.loaded || !self.home.error.is_empty() { self.load_home(); } }
-            Route::Radar => { self.maybe_auto_refresh_radar(); }
-            Route::Wrapped => { self.recompute_wrapped(); }
-            Route::Detail(kind, id) => {
-                let kind = kind.clone();
-                let id = id.clone();
-                self.load_detail(kind, id);
-            }
-            _ => {}
-        }
+        let route = self.history[new_idx].clone();
+        self.begin_route_transition(route, Some(new_idx));
     }
     pub fn back(&mut self) { self.go_history(-1); }
     pub fn forward(&mut self) { self.go_history(1); }
@@ -1846,7 +1901,7 @@ impl App {
         self.library_albums.clear(); self.library_artists.clear(); self.library_songs.clear(); self.library_snapshot = None; self.library_rev = self.library_rev.wrapping_add(1); self.starred = Starred2::default(); self.starred_song_ids.clear(); self.starred_album_ids.clear(); self.starred_artist_ids.clear();
         self.mixes_loading = false; self.mixes_job_seq = self.mixes_job_seq.wrapping_add(1);
         self.home = HomeState::default(); self.playlists.clear(); self.playlists_loaded = false; self.prefetch_started = false;
-        self.route = Route::Home; self.history = vec![Route::Home]; self.history_idx = 0;
+        self.route = Route::Home; self.history = vec![Route::Home]; self.history_idx = 0; self.ui.route_fade = None;
     }
     pub fn logout(&mut self) {
         self.connected = false; self.connecting = false; self.client = None; self.images.configure(self.paths.clone(), None);
@@ -1854,7 +1909,7 @@ impl App {
         self.library_albums.clear(); self.library_artists.clear(); self.library_songs.clear(); self.library_snapshot = None; self.library_rev = self.library_rev.wrapping_add(1); self.starred = Starred2::default(); self.starred_song_ids.clear(); self.starred_album_ids.clear(); self.starred_artist_ids.clear();
         self.mixes_loading = false; self.mixes_job_seq = self.mixes_job_seq.wrapping_add(1);
         self.home = HomeState::default(); self.playlists.clear(); self.playlists_loaded = false; self.prefetch_started = false;
-        self.route = Route::Home; self.history = vec![Route::Home]; self.history_idx = 0;
+        self.route = Route::Home; self.history = vec![Route::Home]; self.history_idx = 0; self.ui.route_fade = None;
         self.cfg.current_server.clear(); self.persist_config();
     }
     pub fn ping_lastfm(&mut self) {
@@ -3527,6 +3582,47 @@ impl App {
         None
     }
 
+    fn advance_route_fade(&mut self, ctx: &egui::Context) -> f32 {
+        let Some(fade) = self.ui.route_fade.clone() else { return 1.0; };
+        let now = Instant::now();
+        match fade.phase {
+            crate::state::RouteFadePhase::Out => {
+                let t = (now.saturating_duration_since(fade.start).as_secs_f32()
+                    / ROUTE_FADE_OUT_SECS)
+                    .clamp(0.0, 1.0);
+                if t >= 1.0 {
+                    self.commit_route_change(fade.target.clone(), fade.history_target);
+                    if crate::splash::motion_reduced(&self.cfg.motion) {
+                        self.ui.route_fade = None;
+                        return 1.0;
+                    }
+                    self.ui.route_fade = Some(crate::state::RouteFade {
+                        target: self.route.clone(),
+                        phase: crate::state::RouteFadePhase::In,
+                        start: now,
+                        from_alpha: 0.0,
+                        history_target: None,
+                    });
+                    ctx.request_repaint_after(Duration::from_millis(16));
+                    return 0.0;
+                }
+                ctx.request_repaint_after(Duration::from_millis(16));
+                Self::route_fade_alpha_at(&fade, now)
+            }
+            crate::state::RouteFadePhase::In => {
+                let t = (now.saturating_duration_since(fade.start).as_secs_f32()
+                    / ROUTE_FADE_IN_SECS)
+                    .clamp(0.0, 1.0);
+                if t >= 1.0 {
+                    self.ui.route_fade = None;
+                    return 1.0;
+                }
+                ctx.request_repaint_after(Duration::from_millis(16));
+                Self::route_fade_alpha_at(&fade, now)
+            }
+        }
+    }
+
     fn ui_update(&mut self, ui: &mut egui::Ui) {
         let theme = self.theme();
         let full_screen = ui.max_rect();
@@ -3543,6 +3639,7 @@ impl App {
             ui.ctx().request_repaint_after(Duration::from_millis(16));
             return;
         }
+        let page_fade_alpha = self.advance_route_fade(ui.ctx());
         let bg_tint = self.current_bg_tint(ui.ctx());
         theme::draw_background_with_tint(ui, &theme, &self.cfg, bg_tint);
         let topbar_h = crate::titlebar::height(ui.ctx(), self.cfg.mac_titlebar);
@@ -3611,6 +3708,9 @@ impl App {
             }
             let mut handled = false;
             widgets::in_rect(ui, page_rect, |ui| {
+                if page_fade_alpha < 0.999 {
+                    ui.set_opacity(page_fade_alpha);
+                }
                 handled = pages_library::draw_library_page(self, ui, page_rect) || pages_special::draw_special_page(self, ui, page_rect);
                 if !handled {
                     widgets::paint_text(ui, page_rect, i18n::t("This page is not available."), widgets::font(16.0), theme.text_dim, egui::Align2::LEFT_TOP, false);
@@ -3803,6 +3903,9 @@ impl eframe::App for App {
         egui::CentralPanel::default().frame(egui::Frame::NONE.fill(Color32::from_rgb(0x12,0x12,0x12))).show(ctx, |ui| {
             self.ui_update(ui);
         });
+        if self.ui.route_fade.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(16));
+        }
     }
 }
 

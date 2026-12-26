@@ -258,6 +258,23 @@ impl StatusNote {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RouteFadePhase {
+    Out,
+    In,
+}
+
+#[derive(Clone, Debug)]
+pub struct RouteFade {
+    pub target: Route,
+    pub phase: RouteFadePhase,
+    pub start: Instant,
+    pub from_alpha: f32,
+    /// `Some(index)` jumps to an existing history entry; `None` pushes the
+    /// target as a new history entry when the fade-out completes.
+    pub history_target: Option<usize>,
+}
+
 #[derive(Default)]
 pub struct UiState {
     pub sidebar_open: bool,
@@ -288,6 +305,7 @@ pub struct UiState {
     pub modal_note: String,
     pub scroll_to_top: bool,
     pub page_route: Route,
+    pub route_fade: Option<RouteFade>,
     pub settings_pane: String,
     pub settings_init: HashMap<String, bool>,
     pub settings_clear_cache_confirm: bool,
@@ -318,8 +336,6 @@ pub struct UiState {
     pub eq_faders: [f32; 5],
     pub eq_preset: String,
     pub song_sort: HashMap<String, SongSort>,
-    pub last_route_key: String,
-    pub route_fade_start: f64,
     pub loading_dots_phase: f64,
     pub search_edit_requested: bool,
     pub selected_search_index: usize,
