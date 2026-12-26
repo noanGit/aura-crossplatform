@@ -1028,7 +1028,7 @@ fn np_controls(
         let mut gx = rect.right() - pad - right_w;
         if show_icons {
             let icons: [(&str, &str, bool); 2] = [
-                ("tuner", "tuner", app.ui.tuner_open),
+                ("tuner", "tuner", app.ui.tuner_open || app.pitch_semitones != 0),
                 ("fullscreen", "fullscreen", true),
             ];
             for (name, icon, active) in icons {

@@ -1890,8 +1890,8 @@ pub fn draw_player_bar(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
                 "lyrics",
                 app.ui.lyrics_open || app.ui.now_playing_open,
             ),
-            ("tuner", "tuner", app.ui.tuner_open || app.pitch_semitones != 0),
             ("queue", "queue", app.ui.queue_open),
+            ("tuner", "tuner", app.ui.tuner_open || app.pitch_semitones != 0),
             ("fullscreen", "fullscreen", app.ui.now_playing_open),
         ];
         let mut group_w = 0.0_f32;
