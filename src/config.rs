@@ -25,6 +25,7 @@ pub fn load_config(paths: &Paths) -> Config {
     cfg.stream_quality = stream_q.to_string();
     cfg.max_bitrate = stream_br;
     cfg.download_quality = normalize_download_quality(&cfg.download_quality).to_string();
+    cfg.pitch_algorithm = PitchAlgorithm::from_setting(&cfg.pitch_algorithm).as_setting().to_string();
     cfg.language = crate::i18n::normalize_language_setting(&cfg.language).to_string();
     if !cfg.zoom_factor.is_finite() {
         cfg.zoom_factor = 1.0;

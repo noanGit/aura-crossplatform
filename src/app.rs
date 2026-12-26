@@ -698,6 +698,8 @@ impl App {
         let images = ImageCache::new(paths.clone());
         let mut audio = AudioEngine::new();
         audio.set_volume(cfg.volume as f32);
+        let pitch_algorithm = PitchAlgorithm::from_setting(&cfg.pitch_algorithm);
+        audio.set_pitch(pitch_algorithm, 0);
         let narrow = cfg.window_width < 1000;
         let mut ui = UiState::new(!narrow);
         {
@@ -716,7 +718,7 @@ impl App {
             search: SearchState::default(), search_seq: 0,
             fav_overrides: HashMap::new(), album_fav_overrides: HashMap::new(), artist_fav_overrides: HashMap::new(), starred_song_ids: HashSet::new(), starred_album_ids: HashSet::new(), starred_artist_ids: HashSet::new(), ratings: HashMap::new(),
             queue: vec![], queue_pos: 0, shuffle: false, repeat: "off".into(), current_song: None, playing: false, track_loaded: false,
-            position_ms: 0, duration_ms: 0, pitch_semitones: 0, lyrics: LyricsState::default(), lyrics_loading_seq: 0, downloads: vec![], download_raw: HashMap::new(), download_cancel: HashMap::new(), mixes: vec![], mixes_ready: false, mixes_loading: false, mixes_nonce: 0, mixes_job_seq: 0,
+            position_ms: 0, duration_ms: 0, pitch_semitones: 0, pitch_algorithm, lyrics: LyricsState::default(), lyrics_loading_seq: 0, downloads: vec![], download_raw: HashMap::new(), download_cancel: HashMap::new(), mixes: vec![], mixes_ready: false, mixes_loading: false, mixes_nonce: 0, mixes_job_seq: 0,
             wrapped: WrappedState::default(), radar_releases: vec![], radar_loaded: false, radar_loading: false, radar_auto_requested: false, radar_error: String::new(), radar_in_library: HashSet::new(), radar_hidden: HashSet::new(), radar_unfollowed: Vec::new(), lyrics_server_testing: false, lyrics_server_check_ok: false, lyrics_server_check_error: String::new(), radar_track_lists: HashMap::new(), radar_track_loading: HashSet::new(), radar_track_errors: HashMap::new(), radar_store_seq: 0, startup_loaded: false, history_records: vec![], play_history_path: paths.data_dir.join("play-history.json"),
             images, audio, ui, tx, rx, connect_started: false, initial_connect_done: false, startup_time: Instant::now(), last_save: Instant::now(), config_dirty: false,
             cover_ready_seq: 0, pending_cover_size: CoverSize::Large, is_light: false, theme_synced: false,
@@ -1397,8 +1399,16 @@ impl App {
     pub fn set_pitch(&mut self, semitones: i32) {
         self.pitch_semitones = semitones.clamp(-6, 6);
         self.ui.tune_pitch_semitones = self.pitch_semitones;
-        let rate = 2.0_f32.powf(self.pitch_semitones as f32 / 12.0);
-        self.audio.set_rate(rate);
+        self.audio.set_pitch(self.pitch_algorithm, self.pitch_semitones);
+    }
+    pub fn set_pitch_algorithm(&mut self, algorithm: PitchAlgorithm) {
+        if self.pitch_algorithm == algorithm {
+            return;
+        }
+        self.pitch_algorithm = algorithm;
+        self.cfg.pitch_algorithm = algorithm.as_setting().to_string();
+        self.audio.set_pitch(algorithm, self.pitch_semitones);
+        self.persist_config();
     }
 
     pub fn play_list(&mut self, songs: &[Song], start: usize, shuffle: bool) {

@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -8,6 +9,8 @@ use std::time::Duration;
 
 use rodio::{Decoder, MixerDeviceSink, Player, Source};
 use rodio::source::SeekError;
+
+use crate::model::PitchAlgorithm;
 
 #[derive(Clone, Debug)]
 pub enum AudioEvent {
@@ -42,7 +45,10 @@ enum Cmd {
     SetVolume(f32),
     Seek(i64),
     SetEq([f64; 5]),
-    SetRate(f32),
+    SetPitch {
+        algorithm: PitchAlgorithm,
+        semitones: i32,
+    },
 }
 
 pub struct AudioEngine {
@@ -70,9 +76,11 @@ impl AudioEngine {
             player: None,
             player_pos: None,
             player_rate: None,
+            player_params: None,
             output_sample_rate: 48_000,
             output_channels: 2,
-            rate: 1.0,
+            pitch_algorithm: PitchAlgorithm::Repitch,
+            pitch_semitones: 0,
             volume: 1.0,
             playing: false,
             ended: true,
@@ -200,8 +208,11 @@ impl AudioEngine {
         let _ = self.tx.send(Cmd::SetEq(gains));
     }
 
-    pub fn set_rate(&mut self, rate: f32) {
-        let _ = self.tx.send(Cmd::SetRate(rate.clamp(0.25, 4.0)));
+    pub fn set_pitch(&mut self, algorithm: PitchAlgorithm, semitones: i32) {
+        let _ = self.tx.send(Cmd::SetPitch {
+            algorithm,
+            semitones: semitones.clamp(-6, 6),
+        });
     }
 
     pub fn poll(&mut self) -> Vec<AudioEvent> {
@@ -228,9 +239,11 @@ struct ThreadState {
     player: Option<Player>,
     player_pos: Option<Arc<AtomicI64>>,
     player_rate: Option<Arc<AtomicU32>>,
+    player_params: Option<Arc<PitchParams>>,
     output_sample_rate: u32,
     output_channels: u16,
-    rate: f32,
+    pitch_algorithm: PitchAlgorithm,
+    pitch_semitones: i32,
     volume: f32,
     playing: bool,
     ended: bool,
@@ -271,6 +284,7 @@ impl ThreadState {
         self.player = None;
         self.player_pos = None;
         self.player_rate = None;
+        self.player_params = None;
         self.fade_out = None;
         self.fade_in_remaining = 0.0;
         self.fade_in_total = 0.0;
@@ -390,9 +404,19 @@ impl ThreadState {
             player.set_volume(self.volume);
         }
         let eq_src = EqSource::new(decoder, self.eq.clone());
+        let ratio = semitone_ratio(self.pitch_semitones);
+        let complex_active = self.pitch_algorithm == PitchAlgorithm::Complex
+            && self.pitch_semitones != 0;
+        let params = PitchParams::new(complex_active, ratio);
+        let pitched = PitchShiftSource::new(eq_src, params.clone());
         let tracker = Arc::new(AtomicI64::new(0));
-        let positioned = PositionSource::new(eq_src, tracker.clone());
-        let rate = Arc::new(AtomicU32::new(self.rate.to_bits()));
+        let positioned = PositionSource::new(pitched, tracker.clone());
+        let effective_rate = if self.pitch_algorithm == PitchAlgorithm::Complex {
+            1.0
+        } else {
+            ratio
+        };
+        let rate = Arc::new(AtomicU32::new(effective_rate.to_bits()));
         let resampled = ResampleSource::new(
             positioned,
             self.output_sample_rate,
@@ -405,6 +429,7 @@ impl ThreadState {
         self.player = Some(player);
         self.player_pos = Some(tracker);
         self.player_rate = Some(rate);
+        self.player_params = Some(params);
         self.ended = false;
         self.pos.store(0, Ordering::Relaxed);
         self.seek_pending.store(-1, Ordering::Relaxed);
@@ -427,9 +452,9 @@ impl ThreadState {
                     return;
                 }
                 self.current_generation = generation;
-                // Every new track starts at normal speed. During a crossfade
-                // the outgoing player keeps its own rate in its Player controls.
-                self.rate = 1.0;
+                // Every new track starts at its normal pitch. During a
+                // crossfade the outgoing player keeps its own pitch state.
+                self.pitch_semitones = 0;
                 if !keep_old {
                     self.stop_current();
                     self.pos.store(0, Ordering::Relaxed);
@@ -623,15 +648,27 @@ impl ThreadState {
             Cmd::SetEq(gains) => {
                 if let Ok(mut g) = self.eq.lock() { *g = gains; }
             }
-            Cmd::SetRate(rate) => {
-                let rate = rate.clamp(0.25, 4.0);
-                self.rate = rate;
+            Cmd::SetPitch { algorithm, semitones } => {
+                let semitones = semitones.clamp(-6, 6);
+                self.pitch_algorithm = algorithm;
+                self.pitch_semitones = semitones;
                 // While a crossfade is still loading, the current player is
                 // the outgoing track and must keep its pitch. The incoming
-                // player picks up `self.rate` when it is created.
+                // player picks up the new state when it is created.
                 if !self.pending_switch {
+                    let ratio = semitone_ratio(semitones);
+                    let complex_active =
+                        algorithm == PitchAlgorithm::Complex && semitones != 0;
+                    if let Some(params) = &self.player_params {
+                        params.set(complex_active, ratio);
+                    }
                     if let Some(player_rate) = &self.player_rate {
-                        player_rate.store(rate.to_bits(), Ordering::Relaxed);
+                        let effective_rate = if algorithm == PitchAlgorithm::Complex {
+                            1.0
+                        } else {
+                            ratio
+                        };
+                        player_rate.store(effective_rate.to_bits(), Ordering::Relaxed);
                     }
                 }
             }
@@ -1484,6 +1521,727 @@ impl<I: Source> Source for EqSource<I> {
     }
 }
 
+
+fn semitone_ratio(semitones: i32) -> f32 {
+    2.0_f32.powf(semitones.clamp(-6, 6) as f32 / 12.0)
+}
+
+// ---------------------------------------------------------------------------
+// Complex pitch shifting
+//
+// A streaming STFT phase vocoder (time-stretch) followed by a cubic resampler
+// (pitch shift), with identity phase locking and transient phase resets. The
+// combination keeps full songs coherent without changing their duration and
+// is the same broad family of processing used by "Complex" warp modes.
+// ---------------------------------------------------------------------------
+
+struct PitchParams {
+    active: AtomicBool,
+    ratio_bits: AtomicU32,
+}
+
+impl PitchParams {
+    fn new(active: bool, ratio: f32) -> Arc<Self> {
+        Arc::new(Self {
+            active: AtomicBool::new(active),
+            ratio_bits: AtomicU32::new(ratio.to_bits()),
+        })
+    }
+    fn set(&self, active: bool, ratio: f32) {
+        self.ratio_bits.store(ratio.to_bits(), Ordering::Relaxed);
+        self.active.store(active, Ordering::Release);
+    }
+    fn active(&self) -> bool {
+        self.active.load(Ordering::Acquire)
+    }
+    fn ratio(&self) -> f32 {
+        f32::from_bits(self.ratio_bits.load(Ordering::Relaxed))
+    }
+}
+
+struct FftPlan {
+    n: usize,
+    rev: Vec<usize>,
+    cos: Vec<f64>,
+    sin: Vec<f64>,
+}
+
+impl FftPlan {
+    fn new(n: usize) -> Self {
+        let bits = n.trailing_zeros();
+        let mut rev = vec![0usize; n];
+        for i in 1..n {
+            rev[i] = (rev[i >> 1] >> 1) | ((i & 1) << (bits - 1));
+        }
+        let half = n / 2;
+        let mut cos = Vec::with_capacity(half);
+        let mut sin = Vec::with_capacity(half);
+        for k in 0..half {
+            let angle = std::f64::consts::TAU * k as f64 / n as f64;
+            cos.push(angle.cos());
+            sin.push(-angle.sin());
+        }
+        Self { n, rev, cos, sin }
+    }
+
+    fn run(&self, re: &mut [f64], im: &mut [f64], inverse: bool) {
+        let n = self.n;
+        for i in 0..n {
+            let j = self.rev[i];
+            if i < j {
+                re.swap(i, j);
+                im.swap(i, j);
+            }
+        }
+        let mut len = 2usize;
+        while len <= n {
+            let half = len / 2;
+            let step = n / len;
+            for start in (0..n).step_by(len) {
+                for k in 0..half {
+                    let idx = k * step;
+                    let wr = self.cos[idx];
+                    let wi = if inverse { -self.sin[idx] } else { self.sin[idx] };
+                    let i0 = start + k;
+                    let i1 = i0 + half;
+                    let tr = re[i1] * wr - im[i1] * wi;
+                    let ti = re[i1] * wi + im[i1] * wr;
+                    re[i1] = re[i0] - tr;
+                    im[i1] = im[i0] - ti;
+                    re[i0] += tr;
+                    im[i0] += ti;
+                }
+            }
+            len <<= 1;
+        }
+        if inverse {
+            let scale = 1.0 / n as f64;
+            for i in 0..n {
+                re[i] *= scale;
+                im[i] *= scale;
+            }
+        }
+    }
+}
+
+fn wrap_phase(x: f64) -> f64 {
+    let tau = std::f64::consts::TAU;
+    let mut y = (x + std::f64::consts::PI) % tau;
+    if y < 0.0 {
+        y += tau;
+    }
+    y - std::f64::consts::PI
+}
+
+struct RingHistory {
+    data: Vec<f32>,
+    cap_frames: usize,
+    channels: usize,
+}
+
+impl RingHistory {
+    fn new(channels: usize, cap_frames: usize) -> Self {
+        Self {
+            data: vec![0.0; channels * cap_frames.max(1)],
+            cap_frames: cap_frames.max(1),
+            channels,
+        }
+    }
+    fn write(&mut self, frame: u64, samples: &[f32]) {
+        let base = (frame as usize % self.cap_frames) * self.channels;
+        for ch in 0..self.channels {
+            self.data[base + ch] = samples[ch];
+        }
+    }
+    fn read(&self, frame: u64, out: &mut [f32]) {
+        let base = (frame as usize % self.cap_frames) * self.channels;
+        for ch in 0..self.channels {
+            out[ch] = self.data[base + ch];
+        }
+    }
+}
+
+const PITCH_MIN_RATIO: f64 = 0.5;
+const PITCH_MAX_RATIO: f64 = 2.0;
+
+struct PitchEngine {
+    channels: usize,
+    sample_rate: f64,
+    n: usize,
+    hop: usize,
+    window: Vec<f64>,
+    fft: FftPlan,
+    re: Vec<f64>,
+    im: Vec<f64>,
+    mag: Vec<Vec<f64>>,
+    phase: Vec<Vec<f64>>,
+    prev_phase: Vec<Vec<f64>>,
+    synth_phase: Vec<Vec<f64>>,
+    mag_sum: Vec<f64>,
+    prev_mag_sum: Vec<f64>,
+    peaks: Vec<usize>,
+    peak_for_bin: Vec<usize>,
+    flux_avg: f64,
+    phases_init: bool,
+    transient_cooldown: u32,
+
+    win_in: Vec<Vec<f64>>,
+    scratch: Vec<f32>,
+    history: RingHistory,
+    input_started: bool,
+    input_eof: bool,
+    raw_frames: u64,
+    total_input: u64,
+    frames_processed: u64,
+
+    out_acc: Vec<Vec<f64>>,
+    win_acc: Vec<f64>,
+    syn_accum: f64,
+    prev_syn_pos: i64,
+    last_syn_pos: u64,
+    has_frame: bool,
+    finalized_upto: u64,
+    stretch_fifo: VecDeque<f32>,
+    fifo_start_frame: u64,
+    stretched_eof: bool,
+
+    rpos: f64,
+    cur_ratio: f64,
+    ratio_alpha: f64,
+    emitted_frames: u64,
+    finished: bool,
+}
+
+impl PitchEngine {
+    fn new(channels: usize, sample_rate: f64, ratio: f64) -> Self {
+        let sample_rate = sample_rate.max(1.0);
+        let exp = (sample_rate * 0.04).log2().round().clamp(10.0, 12.0) as u32;
+        let n = 1usize << exp;
+        let hop = n / 4;
+        let bins = n / 2 + 1;
+        let window: Vec<f64> = (0..n)
+            .map(|i| 0.5 - 0.5 * (std::f64::consts::TAU * i as f64 / n as f64).cos())
+            .collect();
+        let ratio = ratio.clamp(PITCH_MIN_RATIO, PITCH_MAX_RATIO);
+        Self {
+            channels,
+            sample_rate,
+            n,
+            hop,
+            window,
+            fft: FftPlan::new(n),
+            re: vec![0.0; n],
+            im: vec![0.0; n],
+            mag: vec![vec![0.0; bins]; channels],
+            phase: vec![vec![0.0; bins]; channels],
+            prev_phase: vec![vec![0.0; bins]; channels],
+            synth_phase: vec![vec![0.0; bins]; channels],
+            mag_sum: vec![0.0; bins],
+            prev_mag_sum: vec![0.0; bins],
+            peaks: Vec::with_capacity(64),
+            peak_for_bin: vec![usize::MAX; bins],
+            flux_avg: 0.0,
+            phases_init: false,
+            transient_cooldown: 0,
+            win_in: vec![vec![0.0; n]; channels],
+            scratch: vec![0.0; channels],
+            history: RingHistory::new(channels, n * 4),
+            input_started: false,
+            input_eof: false,
+            raw_frames: 0,
+            total_input: 0,
+            frames_processed: 0,
+            out_acc: vec![vec![0.0; n]; channels],
+            win_acc: vec![0.0; n],
+            syn_accum: 0.0,
+            prev_syn_pos: 0,
+            last_syn_pos: 0,
+            has_frame: false,
+            finalized_upto: 0,
+            stretch_fifo: VecDeque::new(),
+            fifo_start_frame: 0,
+            stretched_eof: false,
+            rpos: 0.0,
+            cur_ratio: ratio,
+            ratio_alpha: 1.0 - (-1.0 / (sample_rate * 0.015)).exp(),
+            emitted_frames: 0,
+            finished: false,
+        }
+    }
+
+    fn start_input<I: Source>(&mut self, input: &mut I) {
+        self.input_started = true;
+        for c in 0..self.channels {
+            self.win_in[c].fill(0.0);
+        }
+        for i in 0..self.n {
+            if self.input_eof {
+                break;
+            }
+            if read_input_frame(input, self.channels, &mut self.scratch) {
+                let idx = self.raw_frames;
+                self.history.write(idx, &self.scratch);
+                self.raw_frames += 1;
+                for c in 0..self.channels {
+                    self.win_in[c][i] = self.scratch[c] as f64;
+                }
+            } else {
+                self.input_eof = true;
+                self.total_input = self.raw_frames;
+                break;
+            }
+        }
+    }
+
+    fn advance_window<I: Source>(&mut self, input: &mut I) {
+        let n = self.n;
+        let hop = self.hop;
+        for c in 0..self.channels {
+            self.win_in[c].copy_within(hop..n, 0);
+            self.win_in[c][n - hop..].fill(0.0);
+        }
+        if self.input_eof {
+            return;
+        }
+        for i in 0..hop {
+            if read_input_frame(input, self.channels, &mut self.scratch) {
+                let idx = self.raw_frames;
+                self.history.write(idx, &self.scratch);
+                self.raw_frames += 1;
+                for c in 0..self.channels {
+                    self.win_in[c][n - hop + i] = self.scratch[c] as f64;
+                }
+            } else {
+                self.input_eof = true;
+                self.total_input = self.raw_frames;
+                break;
+            }
+        }
+    }
+
+    fn finalize_until(&mut self, pos: u64) {
+        let n = self.n;
+        while self.finalized_upto < pos {
+            let idx = (self.finalized_upto as usize) & (n - 1);
+            let denom = self.win_acc[idx];
+            for c in 0..self.channels {
+                let v = if denom > 1.0e-9 {
+                    (self.out_acc[c][idx] / denom) as f32
+                } else {
+                    0.0
+                };
+                self.stretch_fifo.push_back(v);
+                self.out_acc[c][idx] = 0.0;
+            }
+            self.win_acc[idx] = 0.0;
+            self.finalized_upto += 1;
+        }
+    }
+
+    fn process_frame<I: Source>(&mut self, input: &mut I) -> bool {
+        if !self.input_started {
+            self.start_input(input);
+        }
+        if self.input_eof && self.frames_processed * self.hop as u64 >= self.total_input {
+            return false;
+        }
+        let n = self.n;
+        let hop = self.hop;
+        let bins = n / 2 + 1;
+        let syn_pos = self.syn_accum.round().max(0.0) as u64;
+        let hop_synth = (syn_pos as i64 - self.prev_syn_pos).max(0) as f64;
+
+        for c in 0..self.channels {
+            for i in 0..n {
+                self.re[i] = self.win_in[c][i] * self.window[i];
+                self.im[i] = 0.0;
+            }
+            self.fft.run(&mut self.re, &mut self.im, false);
+            for k in 0..bins {
+                let r = self.re[k];
+                let im = self.im[k];
+                self.mag[c][k] = r.hypot(im);
+                self.phase[c][k] = im.atan2(r);
+            }
+        }
+
+        for k in 0..bins {
+            let mut sum = 0.0;
+            for c in 0..self.channels {
+                let m = self.mag[c][k];
+                sum += m * m;
+            }
+            self.mag_sum[k] = sum.sqrt();
+        }
+        let mut energy = 0.0;
+        let mut flux = 0.0;
+        for k in 0..bins {
+            let m = self.mag_sum[k];
+            energy += m;
+            flux += (m - self.prev_mag_sum[k]).max(0.0);
+        }
+        let transient = self.phases_init
+            && self.transient_cooldown == 0
+            && flux > self.flux_avg * 2.5
+            && flux > energy * 0.12;
+        if transient {
+            self.transient_cooldown = 3;
+        } else if self.transient_cooldown > 0 {
+            self.transient_cooldown -= 1;
+        }
+        if !self.phases_init {
+            self.flux_avg = flux;
+        } else {
+            self.flux_avg = self.flux_avg * 0.9 + flux * 0.1;
+        }
+
+        self.peaks.clear();
+        let mut max_mag = 0.0_f64;
+        for &m in &self.mag_sum {
+            if m > max_mag {
+                max_mag = m;
+            }
+        }
+        if max_mag > 1.0e-9 {
+            let threshold = max_mag * 1.0e-3;
+            for k in 1..bins.saturating_sub(1) {
+                let m = self.mag_sum[k];
+                if m > threshold && m > self.mag_sum[k - 1] && m >= self.mag_sum[k + 1] {
+                    self.peaks.push(k);
+                }
+            }
+        }
+        if self.peaks.is_empty() {
+            self.peak_for_bin.fill(usize::MAX);
+        } else {
+            let mut pi = 0usize;
+            let plen = self.peaks.len();
+            for k in 0..bins {
+                while pi + 1 < plen && k > (self.peaks[pi] + self.peaks[pi + 1]) / 2 {
+                    pi += 1;
+                }
+                self.peak_for_bin[k] = self.peaks[pi];
+            }
+        }
+
+        for c in 0..self.channels {
+            if transient || !self.phases_init || self.peaks.is_empty() {
+                for k in 0..bins {
+                    self.synth_phase[c][k] = self.phase[c][k];
+                }
+            } else {
+                for pi in 0..self.peaks.len() {
+                    let p = self.peaks[pi];
+                    let expected_freq = std::f64::consts::TAU * p as f64 / n as f64;
+                    let expected = expected_freq * hop as f64;
+                    let delta = wrap_phase(
+                        self.phase[c][p] - self.prev_phase[c][p] - expected,
+                    );
+                    let inst = expected_freq + delta / hop as f64;
+                    self.synth_phase[c][p] =
+                        wrap_phase(self.synth_phase[c][p] + inst * hop_synth);
+                }
+                for k in 0..bins {
+                    let p = self.peak_for_bin[k];
+                    if p == usize::MAX {
+                        self.synth_phase[c][k] = self.phase[c][k];
+                    } else {
+                        let rot = self.synth_phase[c][p] - self.phase[c][p];
+                        self.synth_phase[c][k] = wrap_phase(self.phase[c][k] + rot);
+                    }
+                }
+            }
+            for k in 0..bins {
+                self.prev_phase[c][k] = self.phase[c][k];
+                let m = self.mag[c][k];
+                let ph = self.synth_phase[c][k];
+                self.re[k] = m * ph.cos();
+                self.im[k] = m * ph.sin();
+            }
+            self.im[0] = 0.0;
+            self.im[n / 2] = 0.0;
+            for k in 1..(n / 2) {
+                let dst = n - k;
+                self.re[dst] = self.re[k];
+                self.im[dst] = -self.im[k];
+            }
+            self.fft.run(&mut self.re, &mut self.im, true);
+            for i in 0..n {
+                let idx = ((syn_pos + i as u64) as usize) & (n - 1);
+                self.out_acc[c][idx] += self.re[i] * self.window[i];
+            }
+        }
+
+        for i in 0..n {
+            let idx = ((syn_pos + i as u64) as usize) & (n - 1);
+            let w = self.window[i];
+            self.win_acc[idx] += w * w;
+        }
+        self.prev_mag_sum.copy_from_slice(&self.mag_sum);
+        self.phases_init = true;
+
+        let next_accum = self.syn_accum + self.cur_ratio * hop as f64;
+        let next_syn = next_accum.round().max(0.0) as u64;
+        self.finalize_until(next_syn.max(syn_pos + 1));
+        self.prev_syn_pos = syn_pos as i64;
+        self.last_syn_pos = syn_pos;
+        self.has_frame = true;
+        self.syn_accum = next_accum;
+        self.frames_processed += 1;
+        self.advance_window(input);
+        true
+    }
+
+    fn finish_stretch(&mut self) {
+        if self.stretched_eof {
+            return;
+        }
+        if self.has_frame {
+            let end = self.last_syn_pos + self.n as u64;
+            self.finalize_until(end);
+        }
+        self.stretched_eof = true;
+    }
+
+    fn ensure_stretched<I: Source>(&mut self, needed: u64, input: &mut I) {
+        while self.finalized_upto <= needed && !self.stretched_eof {
+            if !self.process_frame(input) {
+                self.finish_stretch();
+            }
+        }
+    }
+
+    fn fifo_sample(&self, idx: i64, ch: usize) -> f64 {
+        if idx < 0 {
+            return 0.0;
+        }
+        let idx = idx as u64;
+        if idx < self.fifo_start_frame || idx >= self.finalized_upto {
+            return 0.0;
+        }
+        let rel = (idx - self.fifo_start_frame) as usize;
+        self.stretch_fifo
+            .get(rel * self.channels + ch)
+            .copied()
+            .unwrap_or(0.0) as f64
+    }
+
+    fn next_frame<I: Source>(
+        &mut self,
+        input: &mut I,
+        params: &PitchParams,
+        out: &mut [f32],
+    ) -> bool {
+        if self.finished {
+            return false;
+        }
+        let target = (params.ratio() as f64).clamp(PITCH_MIN_RATIO, PITCH_MAX_RATIO);
+        if target.is_finite() {
+            self.cur_ratio += (target - self.cur_ratio) * self.ratio_alpha;
+            if (target - self.cur_ratio).abs() < 1.0e-6 {
+                self.cur_ratio = target;
+            }
+        }
+        if !self.cur_ratio.is_finite() || self.cur_ratio <= 0.0 {
+            self.cur_ratio = 1.0;
+        }
+        let p = self.rpos.floor() as i64;
+        let frac = self.rpos - p as f64;
+        let need = if p < 0 { 0 } else { (p + 2) as u64 };
+        self.ensure_stretched(need, input);
+        if self.input_eof && self.emitted_frames >= self.total_input {
+            self.finished = true;
+            return false;
+        }
+        if p >= 1 {
+            let keep_from = (p - 1) as u64;
+            while self.fifo_start_frame < keep_from
+                && self.fifo_start_frame < self.finalized_upto
+            {
+                for _ in 0..self.channels {
+                    self.stretch_fifo.pop_front();
+                }
+                self.fifo_start_frame += 1;
+            }
+        }
+        for c in 0..self.channels {
+            let y1 = self.fifo_sample(p, c);
+            let y0 = if p <= 0 {
+                y1
+            } else {
+                self.fifo_sample(p - 1, c)
+            };
+            let y2 = self.fifo_sample(p + 1, c);
+            let y3 = self.fifo_sample(p + 2, c);
+            let a0 = -0.5 * y0 + 1.5 * y1 - 1.5 * y2 + 0.5 * y3;
+            let a1 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
+            let a2 = -0.5 * y0 + 0.5 * y2;
+            let a3 = y1;
+            out[c] = (((a0 * frac + a1) * frac + a2) * frac + a3) as f32;
+        }
+        self.rpos += self.cur_ratio;
+        self.emitted_frames += 1;
+        true
+    }
+
+    fn into_drain(self) -> (RingHistory, u64, u64) {
+        let oldest_needed = self
+            .raw_frames
+            .saturating_sub(self.history.cap_frames as u64);
+        debug_assert!(
+            self.emitted_frames >= oldest_needed,
+            "pitch history overrun: emitted {} raw {}",
+            self.emitted_frames,
+            self.raw_frames
+        );
+        (self.history, self.emitted_frames.max(oldest_needed), self.raw_frames)
+    }
+}
+
+enum PitchState {
+    Bypass,
+    Active(PitchEngine),
+    Draining {
+        history: RingHistory,
+        next_frame: u64,
+        end_frame: u64,
+    },
+}
+
+struct PitchShiftSource<I: Source> {
+    input: I,
+    channels: usize,
+    sample_rate: u32,
+    params: Arc<PitchParams>,
+    state: PitchState,
+    out_frame: Vec<f32>,
+    out_ch: usize,
+    ended: bool,
+}
+
+impl<I: Source> PitchShiftSource<I> {
+    fn new(input: I, params: Arc<PitchParams>) -> Self {
+        let channels = (input.channels().get() as usize).max(1);
+        let sample_rate = input.sample_rate().get().max(1);
+        Self {
+            input,
+            channels,
+            sample_rate,
+            params,
+            state: PitchState::Bypass,
+            out_frame: vec![0.0; channels],
+            out_ch: 0,
+            ended: false,
+        }
+    }
+
+    fn fill_frame(&mut self) -> bool {
+        if self.ended {
+            return false;
+        }
+        loop {
+            match std::mem::replace(&mut self.state, PitchState::Bypass) {
+                PitchState::Active(mut engine) => {
+                    if !self.params.active() {
+                        let (history, next_frame, end_frame) = engine.into_drain();
+                        if next_frame < end_frame {
+                            self.state = PitchState::Draining {
+                                history,
+                                next_frame,
+                                end_frame,
+                            };
+                        }
+                        continue;
+                    }
+                    if engine.next_frame(&mut self.input, &self.params, &mut self.out_frame) {
+                        self.state = PitchState::Active(engine);
+                        return true;
+                    }
+                    self.ended = true;
+                    return false;
+                }
+                PitchState::Draining {
+                    history,
+                    next_frame,
+                    end_frame,
+                } => {
+                    if next_frame >= end_frame {
+                        continue;
+                    }
+                    history.read(next_frame, &mut self.out_frame);
+                    self.state = PitchState::Draining {
+                        history,
+                        next_frame: next_frame + 1,
+                        end_frame,
+                    };
+                    return true;
+                }
+                PitchState::Bypass => {
+                    if self.params.active() {
+                        let engine = PitchEngine::new(
+                            self.channels,
+                            self.sample_rate as f64,
+                            self.params.ratio() as f64,
+                        );
+                        self.state = PitchState::Active(engine);
+                        continue;
+                    }
+                    if read_input_frame(&mut self.input, self.channels, &mut self.out_frame) {
+                        return true;
+                    }
+                    self.ended = true;
+                    return false;
+                }
+            }
+        }
+    }
+}
+
+impl<I: Source> Iterator for PitchShiftSource<I> {
+    type Item = f32;
+
+    fn next(&mut self) -> Option<f32> {
+        if self.out_ch == 0 && !self.fill_frame() {
+            return None;
+        }
+        let sample = self.out_frame[self.out_ch];
+        self.out_ch += 1;
+        if self.out_ch >= self.channels {
+            self.out_ch = 0;
+        }
+        Some(sample)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (0, None)
+    }
+}
+
+impl<I: Source> Source for PitchShiftSource<I> {
+    fn current_span_len(&self) -> Option<usize> {
+        None
+    }
+    fn channels(&self) -> rodio::ChannelCount {
+        std::num::NonZeroU16::new(self.channels as u16).expect("valid channel count")
+    }
+    fn sample_rate(&self) -> rodio::SampleRate {
+        std::num::NonZeroU32::new(self.sample_rate).expect("valid sample rate")
+    }
+    fn total_duration(&self) -> Option<Duration> {
+        self.input.total_duration()
+    }
+    fn try_seek(&mut self, pos: Duration) -> Result<(), SeekError> {
+        let result = self.input.try_seek(pos);
+        if result.is_ok() {
+            self.state = PitchState::Bypass;
+            self.out_frame.fill(0.0);
+            self.out_ch = 0;
+            self.ended = false;
+        }
+        result
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1549,6 +2307,88 @@ mod tests {
             max_d2 < natural * 3.0,
             "resampler introduced discontinuity: max second difference {max_d2:.5}, natural {natural:.5}"
         );
+    }
+
+    fn zero_cross_freq(samples: &[f32], channels: usize, rate: u32, skip_s: f64, len_s: f64) -> f64 {
+        let frames = samples.len() / channels;
+        let skip = ((skip_s * rate as f64) as usize).min(frames);
+        let count = ((len_s * rate as f64) as usize).min(frames - skip);
+        let mut crossings = 0usize;
+        let mut prev = 0.0_f32;
+        for i in skip..skip + count {
+            let s = samples[i * channels];
+            if prev <= 0.0 && s > 0.0 {
+                crossings += 1;
+            }
+            prev = s;
+        }
+        crossings as f64 / (count as f64 / rate as f64)
+    }
+
+    #[test]
+    fn complex_pitch_shift_preserves_duration_and_shifts_pitch() {
+        let frames = 22_050u64; // 0.5 s
+        for semitones in [6.0_f64, -6.0] {
+            let input = SpanSine {
+                rate: 44_100,
+                frame: 0,
+                total_frames: frames,
+                span_samples: 2304,
+                ch: 0,
+            };
+            let params = PitchParams::new(true, 2.0_f32.powf(semitones as f32 / 12.0));
+            let output: Vec<f32> = PitchShiftSource::new(input, params).collect();
+            assert_eq!(
+                output.len() as u64,
+                frames * 2,
+                "complex mode must not change duration"
+            );
+            assert!(output.iter().all(|s| s.is_finite()));
+            let peak = output.iter().fold(0.0_f32, |a, &s| a.max(s.abs()));
+            assert!(peak > 0.08 && peak < 1.2, "unexpected output level: {peak}");
+            let freq = zero_cross_freq(&output, 2, 44_100, 0.10, 0.30);
+            let expected = 440.0 * 2.0_f64.powf(semitones / 12.0);
+            assert!(
+                (freq - expected).abs() / expected < 0.02,
+                "expected ~{expected:.1} Hz, got {freq:.1} Hz"
+            );
+        }
+    }
+
+    #[test]
+    fn pitch_source_bypass_is_transparent_and_mode_switch_keeps_duration() {
+        let input = SpanSine {
+            rate: 44_100,
+            frame: 0,
+            total_frames: 22_050,
+            span_samples: 2304,
+            ch: 0,
+        };
+        let params = PitchParams::new(false, 1.0);
+        let bypass = PitchShiftSource::new(input, params);
+        let samples: Vec<f32> = bypass.collect();
+        assert_eq!(samples.len(), 22_050 * 2);
+
+        let frames = 22_050u64;
+        let params = PitchParams::new(true, 2.0_f32.powf(6.0 / 12.0));
+        let mut source = PitchShiftSource::new(
+            SpanSine {
+                rate: 44_100,
+                frame: 0,
+                total_frames: frames,
+                span_samples: 2304,
+                ch: 0,
+            },
+            params.clone(),
+        );
+        let mut switched = Vec::new();
+        for _ in 0..8_820 {
+            switched.push(source.next().expect("complex output"));
+        }
+        params.set(false, 1.0);
+        switched.extend(source.by_ref());
+        assert_eq!(switched.len() as u64, frames * 2, "switching algorithms dropped audio");
+        assert!(switched.iter().all(|s| s.is_finite()));
     }
 
     const TAU_F64: f64 = std::f64::consts::TAU;

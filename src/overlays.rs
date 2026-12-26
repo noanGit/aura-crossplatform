@@ -16,8 +16,8 @@ use eframe::egui::{
 use crate::i18n;
 use crate::images::{IconColor, ImageCache};
 use crate::model::{
-    Album, Artist, Song, default_cover_colors, format_bytes, format_duration, format_millis,
-    normalize_stream_quality,
+    Album, Artist, PitchAlgorithm, Song, default_cover_colors, format_bytes, format_duration,
+    format_millis, normalize_stream_quality,
 };
 use crate::state::{App, MenuTarget};
 use crate::theme::{self, PLAYER_H, Theme};
@@ -4872,7 +4872,7 @@ fn tuner_panel_rect(screen: Rect, btn: Rect) -> Rect {
     if pw < 230.0 {
         pw = (screen.width() - 16.0).max(1.0);
     }
-    let ph = 164.0_f32.min((screen.height() - 16.0).max(40.0));
+    let ph = 206.0_f32.min((screen.height() - 16.0).max(40.0));
     let mut x = btn.min.x - pw + btn.width();
     let mut y = btn.min.y - ph - 10.0;
     if y < screen.min.y + 8.0 {
@@ -4893,6 +4893,78 @@ fn tuner_panel_rect(screen: Rect, btn: Rect) -> Rect {
     Rect::from_min_size(Pos2::new(x, y), Vec2::new(pw, ph))
 }
 
+fn pitch_algorithm_toggle(
+    ui: &mut Ui,
+    rect: Rect,
+    selected: PitchAlgorithm,
+    theme: &Theme,
+) -> Option<PitchAlgorithm> {
+    let mut picked = None;
+    let painter = ui.painter();
+    theme::fill_rrect(painter, rect, 10.0, theme::surface_alpha(theme, 0x1B));
+    theme::stroke_rrect(
+        painter,
+        rect.shrink(0.5),
+        10.0,
+        1.0,
+        theme::surface_alpha(theme, 0x12),
+    );
+    let inset = 3.0_f32;
+    let seg_w = ((rect.width() - 2.0 * inset) / 2.0).max(1.0);
+    let seg_h = (rect.height() - 2.0 * inset).max(1.0);
+    let y = rect.min.y + inset;
+    let options = [
+        (
+            PitchAlgorithm::Repitch,
+            "Repitch",
+            Rect::from_min_size(Pos2::new(rect.min.x + inset, y), Vec2::new(seg_w, seg_h)),
+        ),
+        (
+            PitchAlgorithm::Complex,
+            "Complex",
+            Rect::from_min_size(Pos2::new(rect.min.x + rect.width() - inset - seg_w, y), Vec2::new(seg_w, seg_h)),
+        ),
+    ];
+    for (algorithm, label, seg) in options {
+        let id = ui.id().with(("aura_pitch_algorithm", algorithm.as_setting()));
+        let resp = ui.interact(seg, id, Sense::click());
+        let hovered = resp.hovered() || resp.is_pointer_button_down_on();
+        if hovered {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        let hover_t = if selected == algorithm {
+            0.0
+        } else {
+            theme::animate_hover(ui.ctx(), id, hovered)
+        };
+        let painter = ui.painter();
+        if selected == algorithm {
+            // The selected side always uses the accent colour, whichever side it is.
+            theme::fill_rrect(painter, seg, 7.5, theme.accent);
+        } else if hover_t > 0.01 {
+            theme::fill_rrect(
+                painter,
+                seg,
+                7.5,
+                theme::surface_alpha(theme, (0x16 as f32 * hover_t).round() as u8),
+            );
+        }
+        widgets::paint_text(
+            ui,
+            seg,
+            i18n::t(label),
+            widgets::font(13.0),
+            if selected == algorithm { theme.accent_fg } else { theme.text_dim },
+            Align2::CENTER_CENTER,
+            true,
+        );
+        if resp.clicked() && selected != algorithm {
+            picked = Some(algorithm);
+        }
+    }
+    picked
+}
+
 fn tuner_popup(
     app: &mut App,
     ctx: &egui::Context,
@@ -4903,6 +4975,7 @@ fn tuner_popup(
 ) -> bool {
     let mut closed = false;
     let mut pending_pitch: Option<i32> = None;
+    let mut pending_algorithm: Option<PitchAlgorithm> = None;
 
     egui::Area::new(Id::new(area_id))
         .order(egui::Order::Foreground)
@@ -4952,12 +5025,17 @@ fn tuner_popup(
             );
             let desc_rect = Rect::from_min_size(
                 Pos2::new(panel.min.x + pad, panel.min.y + 40.0),
-                Vec2::new((pw - 2.0 * pad).max(20.0), 42.0),
+                Vec2::new((pw - 2.0 * pad).max(20.0), 40.0),
             );
+            let desc_key = if app.pitch_algorithm == PitchAlgorithm::Complex {
+                "Pitch changes without affecting speed. Resets on the next track."
+            } else {
+                "Speed and pitch change together. Resets on the next track."
+            };
             let _ = paint_layout_text(
                 ui,
                 desc_rect,
-                i18n::t("Speed and pitch change together. Resets on the next track."),
+                i18n::t(desc_key),
                 widgets::font(12.0),
                 theme.text_dim,
                 Align::LEFT,
@@ -4965,7 +5043,7 @@ fn tuner_popup(
                 false,
             );
 
-            let ctrl_y = panel.min.y + 96.0;
+            let ctrl_y = panel.min.y + 88.0;
             let ctrl_h = 40.0_f32;
             let btn_w = 46.0_f32;
             let gap = 8.0_f32;
@@ -5022,8 +5100,35 @@ fn tuner_popup(
             ) {
                 pending_pitch = Some(pitch + 1);
             }
+
+            let label_rect = Rect::from_min_size(
+                Pos2::new(panel.min.x + pad, panel.min.y + 137.0),
+                Vec2::new((pw - 2.0 * pad).max(20.0), 18.0),
+            );
+            widgets::paint_text(
+                ui,
+                label_rect,
+                i18n::t("Pitching Algorithm"),
+                widgets::font(12.0),
+                theme.muted,
+                Align2::CENTER_CENTER,
+                true,
+            );
+            let toggle_w = (pw - 2.0 * pad).min(220.0).max(1.0);
+            let toggle_rect = Rect::from_min_size(
+                Pos2::new(panel.center().x - toggle_w / 2.0, panel.min.y + 158.0),
+                Vec2::new(toggle_w, 34.0),
+            );
+            if let Some(algorithm) =
+                pitch_algorithm_toggle(ui, toggle_rect, app.pitch_algorithm, theme)
+            {
+                pending_algorithm = Some(algorithm);
+            }
         });
 
+    if let Some(algorithm) = pending_algorithm {
+        app.set_pitch_algorithm(algorithm);
+    }
     if let Some(p) = pending_pitch {
         app.set_pitch(p);
     }
