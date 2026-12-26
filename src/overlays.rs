@@ -1017,7 +1017,7 @@ fn np_controls(
         let volume_w = 132.0_f32;
         let mut right_w = 0.0;
         if show_icons {
-            right_w += icon_btn * 3.0 + icon_gap * 2.0;
+            right_w += icon_btn * 2.0 + icon_gap;
         }
         if show_volume {
             if show_icons {
@@ -1027,8 +1027,7 @@ fn np_controls(
         }
         let mut gx = rect.right() - pad - right_w;
         if show_icons {
-            let icons: [(&str, &str, bool); 3] = [
-                ("queue", "queue", app.ui.queue_open),
+            let icons: [(&str, &str, bool); 2] = [
                 ("tuner", "tuner", app.ui.tuner_open),
                 ("fullscreen", "fullscreen", true),
             ];
@@ -1037,12 +1036,6 @@ fn np_controls(
                 let brect = Rect::from_min_size(Pos2::new(gx, row_cy - icon_btn / 2.0), Vec2::splat(icon_btn));
                 if np_icon_button(app, ui, brect, icon, 18.0, tint, hover_bg, 8.0) {
                     match name {
-                        "queue" => {
-                            app.close_now_playing();
-                            if !app.ui.queue_open {
-                                app.toggle_queue();
-                            }
-                        }
                         "tuner" => app.toggle_tuner(),
                         "fullscreen" => app.close_now_playing(),
                         _ => {}
@@ -1051,6 +1044,8 @@ fn np_controls(
                 gx += icon_btn + icon_gap;
             }
         }
+        // The loop added one gap after the last icon; compensate below so the
+        // volume group keeps the intended 14 px separation.
         if show_volume {
             if show_icons {
                 gx += 14.0 - icon_gap;
