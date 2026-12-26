@@ -16,7 +16,8 @@ use eframe::egui::{
 use crate::i18n;
 use crate::images::{IconColor, ImageCache};
 use crate::model::{
-    Album, Artist, Song, default_cover_colors, format_bytes, format_duration, normalize_stream_quality,
+    Album, Artist, Song, default_cover_colors, format_bytes, format_duration, format_millis,
+    normalize_stream_quality,
 };
 use crate::state::{App, MenuTarget};
 use crate::theme::{self, PLAYER_H, Theme};
@@ -639,7 +640,14 @@ pub fn draw_now_playing(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
         }
 
         // --- Column geometry ---------------------------------------------
-        let cover = (w * 0.36).min(h * 0.52).max(1.0);
+        // Reserve the bottom strip for Now Playing's own transport controls.
+        let controls_h = if h < 520.0 { 112.0_f32 } else { 124.0_f32 };
+        let body_h = (h - controls_h).max(80.0);
+        let body_clip = Rect::from_min_size(
+            Pos2::new(rect.min.x, area.min.y),
+            Vec2::new(w, body_h),
+        );
+        let cover = (w * 0.36).min(body_h * 0.52).max(1.0);
         let left_w = (cover + 120.0).min(w);
         let right_w = (w - left_w).max(0.0);
 
@@ -650,7 +658,7 @@ pub fn draw_now_playing(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
             &painter,
             &ctx,
             &theme,
-            rect,
+            body_clip,
             left_w,
             area.min.y,
             cover,
@@ -662,10 +670,17 @@ pub fn draw_now_playing(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
         if right_w > 0.0 {
             let right = Rect::from_min_size(
                 Pos2::new(rect.min.x + left_w, area.min.y),
-                Vec2::new(right_w, h),
+                Vec2::new(right_w, body_h),
             );
-            np_lyrics(app, ui, &ctx, &theme, right, rect, opacity);
+            np_lyrics(app, ui, &ctx, &theme, right, body_clip, opacity);
         }
+
+        // --- Bottom: fullscreen Now Playing's own controls ----------------
+        let controls_rect = Rect::from_min_size(
+            Pos2::new(rect.min.x, area.min.y + body_h),
+            Vec2::new(w, controls_h),
+        );
+        np_controls(app, ui, &ctx, &theme, controls_rect, opacity, song.as_deref());
 
         // --- Close button (top-trailing, 30x30, inset 22) -----------------
         let csize = 30.0_f32;
@@ -704,6 +719,367 @@ pub fn draw_now_playing(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
     if close_clicked {
         app.close_now_playing();
     }
+}
+
+fn np_icon_button(
+    app: &mut App,
+    ui: &mut Ui,
+    rect: Rect,
+    icon: &str,
+    icon_size: f32,
+    tint: Color32,
+    hover_bg: Option<Color32>,
+    radius: f32,
+) -> bool {
+    let resp = ui
+        .allocate_rect(rect, Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    if let Some(bg) = hover_bg {
+        let t = theme::animate_hover(
+            ui.ctx(),
+            resp.id,
+            resp.hovered() || resp.is_pointer_button_down_on(),
+        );
+        if t > 0.001 {
+            theme::fill_rrect(
+                ui.painter(),
+                rect,
+                radius,
+                theme::with_alpha(bg, (bg.a() as f32 * t).round() as u8),
+            );
+        }
+    }
+    widgets::paint_icon_centered(
+        ui,
+        &mut app.images,
+        rect,
+        icon,
+        icon_size,
+        IconColor::Custom(tint),
+    );
+    resp.clicked()
+}
+
+/// Fullscreen Now Playing transport: its own scrubber and playback controls,
+/// shown instead of the normal window player bar.
+fn np_controls(
+    app: &mut App,
+    ui: &mut Ui,
+    _ctx: &egui::Context,
+    theme: &Theme,
+    rect: Rect,
+    opacity: f32,
+    _song: Option<&NpSongView>,
+) {
+    if rect.width() <= 4.0 || rect.height() <= 4.0 {
+        return;
+    }
+    ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+        ui.set_clip_rect(rect);
+        if opacity < 0.999 {
+            ui.set_opacity(opacity);
+        }
+        let painter = ui.painter().with_clip_rect(rect);
+        paint_vertical_gradient(
+            &painter,
+            Rect::from_min_max(
+                Pos2::new(rect.left(), (rect.top() - 28.0).max(rect.top())),
+                rect.max,
+            ),
+            Color32::from_black_alpha(0),
+            Color32::from_black_alpha(0xB8),
+        );
+
+        let w = rect.width();
+        let pad = 28.0_f32;
+        let center_w = (w - 2.0 * pad).min(820.0).max(180.0);
+        let center_x = rect.center().x - center_w / 2.0;
+
+        // Scrubber row: elapsed time, slider, remaining time.
+        let scrub_y = rect.top() + 14.0;
+        let scrub_h = 22.0_f32;
+        let time_w = 46.0_f32;
+        let pos_ms = app.audio_position_ms().max(0);
+        let dur_ms = if app.duration_ms > 0 {
+            app.duration_ms
+        } else {
+            app.current_song
+                .as_ref()
+                .map(|s| s.duration as i64 * 1000)
+                .unwrap_or(0)
+        };
+        let drag_preview = app.ui.drag_seek;
+        let shown_pos = if let Some(f) = drag_preview {
+            (f.clamp(0.0, 1.0) as f64 * dur_ms as f64) as i64
+        } else {
+            pos_ms
+        };
+        let remaining = (dur_ms - shown_pos).max(0);
+        let time_col = theme.text_dim;
+        let time_font = widgets::font(12.0);
+        widgets::paint_text(
+            ui,
+            Rect::from_min_size(Pos2::new(center_x, scrub_y), Vec2::new(time_w, scrub_h)),
+            &format_millis(shown_pos),
+            time_font.clone(),
+            time_col,
+            Align2::RIGHT_CENTER,
+            false,
+        );
+        let slider_x = center_x + time_w + 10.0;
+        let slider_w = center_w - 2.0 * time_w - 20.0;
+        if slider_w > 10.0 {
+            let slider_rect = Rect::from_min_size(
+                Pos2::new(slider_x, scrub_y),
+                Vec2::new(slider_w, scrub_h),
+            );
+            let frac = drag_preview.unwrap_or_else(|| app.fraction());
+            let enabled = app.current_song.is_some() && dur_ms > 0;
+            let was_dragging = drag_preview.is_some();
+            let ev = widgets::draw_slider_events(ui, slider_rect, frac, theme, enabled);
+            if let Some(f) = ev.value {
+                app.ui.drag_seek = Some(f);
+            }
+            if let Some(f) = ev.released {
+                app.ui.drag_seek = None;
+                app.seek_fraction(f);
+            } else if was_dragging && !ev.dragging && !ui.input(|i| i.pointer.primary_down()) {
+                if let Some(f) = app.ui.drag_seek.take() {
+                    app.seek_fraction(f);
+                }
+            }
+        }
+        widgets::paint_text(
+            ui,
+            Rect::from_min_size(
+                Pos2::new(center_x + center_w - time_w, scrub_y),
+                Vec2::new(time_w, scrub_h),
+            ),
+            &format!("-{}", format_millis(remaining)),
+            time_font,
+            time_col,
+            Align2::LEFT_CENTER,
+            false,
+        );
+
+        // Transport row, centred like the reference fullscreen player.
+        let row_cy = rect.top() + 68.0;
+        let btn = 32.0_f32;
+        let play_size = 44.0_f32;
+        let gap = 18.0_f32;
+        let total_w = btn * 4.0 + play_size + gap * 4.0;
+        let mut bx = rect.center().x - total_w / 2.0;
+        let by = row_cy - btn / 2.0;
+        let hover_bg = Some(Color32::from_rgba_unmultiplied(255, 255, 255, 0x18));
+
+        let shuffle_tint = if app.shuffle { theme.accent } else { theme.text_dim };
+        if np_icon_button(
+            app,
+            ui,
+            Rect::from_min_size(Pos2::new(bx, by), Vec2::splat(btn)),
+            "shuffle",
+            18.0,
+            shuffle_tint,
+            hover_bg,
+            8.0,
+        ) {
+            app.toggle_shuffle();
+        }
+        bx += btn + gap;
+
+        if np_icon_button(
+            app,
+            ui,
+            Rect::from_min_size(Pos2::new(bx, by), Vec2::splat(btn)),
+            "prev",
+            18.0,
+            theme.text,
+            hover_bg,
+            8.0,
+        ) {
+            app.prev_track();
+        }
+        bx += btn + gap;
+
+        // Play / pause circle.
+        let play_rect = Rect::from_min_size(Pos2::new(bx, row_cy - play_size / 2.0), Vec2::splat(play_size));
+        let play_disabled = app.current_song.is_none() && app.queue.is_empty();
+        let play_resp = ui
+            .allocate_rect(
+                play_rect,
+                if play_disabled { Sense::hover() } else { Sense::click() },
+            )
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        let play_ht = if play_disabled {
+            0.0
+        } else {
+            theme::animate_hover(ui.ctx(), play_resp.id, play_resp.hovered() || play_resp.is_pointer_button_down_on())
+        };
+        let play_bg = if play_disabled {
+            theme::with_alpha(theme.text, 0x55)
+        } else if play_resp.is_pointer_button_down_on() {
+            theme::lerp_color(theme.text, theme.base, 0.12)
+        } else {
+            theme::lerp_color(theme.text, theme.base, 0.04 * play_ht)
+        };
+        let play_fg = if play_disabled { theme::with_alpha(theme.base, 0x80) } else { theme.base };
+        theme::fill_rrect(ui.painter(), play_rect, play_size / 2.0, play_bg);
+        widgets::paint_icon_centered(
+            ui,
+            &mut app.images,
+            play_rect,
+            if app.playing { "pause" } else { "play" },
+            20.0,
+            IconColor::Custom(play_fg),
+        );
+        if play_resp.clicked() && !play_disabled {
+            app.toggle_play();
+        }
+        bx += play_size + gap;
+
+        if np_icon_button(
+            app,
+            ui,
+            Rect::from_min_size(Pos2::new(bx, by), Vec2::splat(btn)),
+            "next",
+            18.0,
+            theme.text,
+            hover_bg,
+            8.0,
+        ) {
+            app.next_track();
+        }
+        bx += btn + gap;
+
+        let repeat_on = app.repeat != "off";
+        let repeat_icon = if app.repeat == "one" { "repeat-one" } else { "repeat" };
+        let repeat_tint = if repeat_on { theme.accent } else { theme.text_dim };
+        if np_icon_button(
+            app,
+            ui,
+            Rect::from_min_size(Pos2::new(bx, by), Vec2::splat(btn)),
+            repeat_icon,
+            18.0,
+            repeat_tint,
+            hover_bg,
+            8.0,
+        ) {
+            app.cycle_repeat();
+        }
+
+        // Favourite heart on the left.
+        if let Some(song) = app.current_song.clone() {
+            let starred = app.is_song_starred(&song);
+            let heart_rect = Rect::from_center_size(Pos2::new(rect.left() + 38.0, row_cy), Vec2::splat(32.0));
+            let hresp = ui
+                .allocate_rect(heart_rect, Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            let ht = theme::animate_hover(
+                ui.ctx(),
+                hresp.id,
+                hresp.hovered() || hresp.is_pointer_button_down_on(),
+            );
+            if ht > 0.001 {
+                theme::fill_rrect(
+                    ui.painter(),
+                    heart_rect,
+                    8.0,
+                    Color32::from_rgba_unmultiplied(255, 255, 255, (0x18 as f32 * ht).round() as u8),
+                );
+            }
+            let tint = if starred { theme.accent } else { theme.text_dim };
+            if starred {
+                paint_heart_filled(
+                    ui.painter(),
+                    Rect::from_center_size(heart_rect.center(), Vec2::splat(16.0)),
+                    tint,
+                );
+            } else {
+                widgets::paint_icon_centered(
+                    ui,
+                    &mut app.images,
+                    heart_rect,
+                    "heart",
+                    16.0,
+                    IconColor::Custom(tint),
+                );
+            }
+            if hresp.clicked() && !song.id.is_empty() {
+                app.toggle_favorite(&song);
+            }
+        }
+
+        // Right utilities: queue, tuner, exit fullscreen and volume.
+        let show_icons = w >= 760.0;
+        let show_volume = w >= 1080.0;
+        let icon_btn = 30.0_f32;
+        let icon_gap = 6.0_f32;
+        let volume_w = 132.0_f32;
+        let mut right_w = 0.0;
+        if show_icons {
+            right_w += icon_btn * 3.0 + icon_gap * 2.0;
+        }
+        if show_volume {
+            if show_icons {
+                right_w += 14.0;
+            }
+            right_w += volume_w;
+        }
+        let mut gx = rect.right() - pad - right_w;
+        if show_icons {
+            let icons: [(&str, &str, bool); 3] = [
+                ("queue", "queue", app.ui.queue_open),
+                ("tuner", "tuner", app.ui.tuner_open),
+                ("fullscreen", "fullscreen", true),
+            ];
+            for (name, icon, active) in icons {
+                let tint = if active { theme.accent } else { theme.text_dim };
+                let brect = Rect::from_min_size(Pos2::new(gx, row_cy - icon_btn / 2.0), Vec2::splat(icon_btn));
+                if np_icon_button(app, ui, brect, icon, 18.0, tint, hover_bg, 8.0) {
+                    match name {
+                        "queue" => {
+                            app.close_now_playing();
+                            if !app.ui.queue_open {
+                                app.toggle_queue();
+                            }
+                        }
+                        "tuner" => app.toggle_tuner(),
+                        "fullscreen" => app.close_now_playing(),
+                        _ => {}
+                    }
+                }
+                gx += icon_btn + icon_gap;
+            }
+        }
+        if show_volume {
+            if show_icons {
+                gx += 14.0 - icon_gap;
+            }
+            let vol_rect = Rect::from_min_size(
+                Pos2::new(gx, row_cy - 14.0),
+                Vec2::new(volume_w, 28.0),
+            );
+            widgets::paint_icon_centered(
+                ui,
+                &mut app.images,
+                Rect::from_min_size(Pos2::new(vol_rect.left(), row_cy - 7.5), Vec2::splat(15.0)),
+                "volume",
+                15.0,
+                IconColor::Custom(theme.text_dim),
+            );
+            let sx = vol_rect.left() + 15.0 + 7.0;
+            let sw = (volume_w - 22.0).max(20.0);
+            let slider_rect = Rect::from_min_size(
+                Pos2::new(sx, row_cy - 13.0),
+                Vec2::new(sw, 26.0),
+            );
+            let mut val = (app.cfg.volume as f32).clamp(0.0, 1.0).cbrt();
+            if let Some(v) = widgets::draw_slider(ui, slider_rect, val, theme, true) {
+                val = v;
+                app.set_volume(val * val * val);
+            }
+        }
+    });
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -3745,27 +3745,31 @@ impl App {
                 }
             }
             }
-            // Fullscreen Now Playing overlay over shell above player bar.
-            if self.ui.np_alpha > 0.001 {
-                widgets::in_rect(ui, content_rect, |ui| overlays::draw_now_playing(self, ui, content_rect));
+            // Fullscreen Now Playing overlay covers the whole shell, including
+            // the normal player bar, and brings its own transport controls.
+            let np_active = self.ui.np_alpha > 0.001;
+            if np_active {
+                widgets::in_rect(ui, screen, |ui| overlays::draw_now_playing(self, ui, screen));
             }
-            // Player bar. Keep it on its own layer above the page content
-            // (but below menus/modals) and reserve the whole bar rectangle for
-            // interaction so controls underneath it cannot receive hover/clicks.
-            let bar_rect = Rect::from_min_size(Pos2::new(screen.min.x, screen.min.y + content_h), Vec2::new(w, bar_h));
-            let bar_layer_id = egui::Id::new("aura_player_bar_layer");
-            egui::Area::new(bar_layer_id)
-                .order(egui::Order::Middle)
-                .fixed_pos(bar_rect.min)
-                .default_size(bar_rect.size())
-                .constrain(false)
-                .movable(false)
-                .interactable(true)
-                .show(ui.ctx(), |ui| {
-                    ui.set_clip_rect(bar_rect);
-                    let _backdrop = ui.allocate_rect(bar_rect, egui::Sense::click());
-                    chrome::draw_player_bar(self, ui, bar_rect);
-                });
+            if !np_active {
+                // Player bar. Keep it on its own layer above the page content
+                // (but below menus/modals) and reserve the whole bar rectangle for
+                // interaction so controls underneath it cannot receive hover/clicks.
+                let bar_rect = Rect::from_min_size(Pos2::new(screen.min.x, screen.min.y + content_h), Vec2::new(w, bar_h));
+                let bar_layer_id = egui::Id::new("aura_player_bar_layer");
+                egui::Area::new(bar_layer_id)
+                    .order(egui::Order::Middle)
+                    .fixed_pos(bar_rect.min)
+                    .default_size(bar_rect.size())
+                    .constrain(false)
+                    .movable(false)
+                    .interactable(true)
+                    .show(ui.ctx(), |ui| {
+                        ui.set_clip_rect(bar_rect);
+                        let _backdrop = ui.allocate_rect(bar_rect, egui::Sense::click());
+                        chrome::draw_player_bar(self, ui, bar_rect);
+                    });
+            }
             if self.ui.tuner_open { overlays::draw_tuner_overlay(self, ui, screen); }
             widgets::in_rect(ui, screen, |ui| {
                 overlays::draw_menus_and_modals(self, ui, screen);
