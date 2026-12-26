@@ -1529,10 +1529,11 @@ fn semitone_ratio(semitones: i32) -> f32 {
 // ---------------------------------------------------------------------------
 // Complex pitch shifting
 //
-// A streaming STFT phase vocoder (time-stretch) followed by a cubic resampler
-// (pitch shift), with identity phase locking and transient phase resets. The
-// combination keeps full songs coherent without changing their duration and
-// is the same broad family of processing used by "Complex" warp modes.
+// A multi-resolution streaming STFT phase vocoder (time-stretch) followed by
+// a cubic resampler (pitch shift). Low frequencies use a long window for bass
+// detail and polyphony; highs use a short window to keep transients crisp.
+// Both bands share stereo phase rotations, use identity phase locking and
+// transient resets, and keep the track duration unchanged.
 // ---------------------------------------------------------------------------
 
 struct PitchParams {
@@ -1663,201 +1664,188 @@ impl RingHistory {
 
 const PITCH_MIN_RATIO: f64 = 0.5;
 const PITCH_MAX_RATIO: f64 = 2.0;
-const PHASE_LOCK_MIN_HZ: f64 = 250.0;
 
-struct PitchEngine {
-    channels: usize,
-    sample_rate: f64,
+struct RawStore {
+    ring: RingHistory,
+    written: u64,
+    eof: bool,
+    total_input: u64,
+}
+
+impl RawStore {
+    fn new(channels: usize, cap_frames: usize) -> Self {
+        Self {
+            ring: RingHistory::new(channels, cap_frames),
+            written: 0,
+            eof: false,
+            total_input: 0,
+        }
+    }
+
+    fn ensure<I: Source>(
+        &mut self,
+        needed: u64,
+        input: &mut I,
+        channels: usize,
+        scratch: &mut [f32],
+    ) {
+        while self.written < needed && !self.eof {
+            if read_input_frame(input, channels, scratch) {
+                let idx = self.written;
+                self.ring.write(idx, scratch);
+                self.written += 1;
+            } else {
+                self.eof = true;
+                self.total_input = self.written;
+            }
+        }
+    }
+
+    fn sample(&self, frame: i64, ch: usize) -> f64 {
+        if frame < 0 {
+            return 0.0;
+        }
+        let idx = frame as u64;
+        if idx >= self.written || self.written - idx > self.ring.cap_frames as u64 {
+            return 0.0;
+        }
+        let base = (idx as usize % self.ring.cap_frames) * self.ring.channels;
+        self.ring.data[base + ch] as f64
+    }
+}
+
+#[derive(Clone, Copy)]
+enum BandKind {
+    Low,
+    High,
+}
+
+const CROSSOVER_LOW_HZ: f64 = 240.0;
+const CROSSOVER_HIGH_HZ: f64 = 420.0;
+
+struct BandProcessor {
     n: usize,
     hop: usize,
+    half: i64,
+    channels: usize,
     window: Vec<f64>,
     fft: FftPlan,
+    gain: Vec<f64>,
     re: Vec<f64>,
     im: Vec<f64>,
+    ref_re: Vec<f64>,
+    ref_im: Vec<f64>,
     mag: Vec<Vec<f64>>,
     phase: Vec<Vec<f64>>,
-    prev_phase: Vec<Vec<f64>>,
-    synth_phase: Vec<Vec<f64>>,
     mag_sum: Vec<f64>,
     prev_mag_sum: Vec<f64>,
     peaks: Vec<usize>,
     peak_for_bin: Vec<usize>,
+    ref_phase: Vec<f64>,
+    prev_ref_phase: Vec<f64>,
+    master_synth: Vec<f64>,
+    rot: Vec<f64>,
     flux_avg: f64,
     phases_init: bool,
     transient_cooldown: u32,
-
-    win_in: Vec<Vec<f64>>,
-    scratch: Vec<f32>,
-    history: RingHistory,
-    input_started: bool,
-    input_eof: bool,
-    raw_frames: u64,
-    total_input: u64,
-    frames_processed: u64,
-
     out_acc: Vec<Vec<f64>>,
     win_acc: Vec<f64>,
     syn_accum: f64,
-    prev_syn_pos: i64,
-    last_syn_pos: u64,
+    prev_syn_center: i64,
+    last_syn_center: u64,
     has_frame: bool,
     finalized_upto: u64,
-    stretch_fifo: VecDeque<f32>,
-    fifo_start_frame: u64,
+    fifo: VecDeque<f32>,
+    fifo_start: u64,
     stretched_eof: bool,
-
-    rpos: f64,
-    cur_ratio: f64,
-    ratio_alpha: f64,
-    emitted_frames: u64,
-    finished: bool,
+    frames_processed: u64,
 }
 
-impl PitchEngine {
-    fn new(channels: usize, sample_rate: f64, ratio: f64) -> Self {
-        let sample_rate = sample_rate.max(1.0);
-        // ~80 ms analysis window (4096 at 44.1/48 kHz). Low bass notes need the
-        // extra frequency resolution; at 2048 their fundamentals near DC lose
-        // energy and sound thin under pitch shifting.
-        let exp = (sample_rate * 0.08).log2().round().clamp(10.0, 13.0) as u32;
-        let n = 1usize << exp;
+impl BandProcessor {
+    fn new(channels: usize, sample_rate: f64, n: usize, kind: BandKind) -> Self {
+        let n = n.max(256);
         let hop = n / 4;
+        let half = (n / 2) as i64;
         let bins = n / 2 + 1;
         let window: Vec<f64> = (0..n)
-            .map(|i| 0.5 - 0.5 * (std::f64::consts::TAU * i as f64 / n as f64).cos())
+            .map(|i| {
+                let offset = i as f64 - (n / 2) as f64;
+                0.5 + 0.5 * (std::f64::consts::TAU * offset / n as f64).cos()
+            })
             .collect();
-        let ratio = ratio.clamp(PITCH_MIN_RATIO, PITCH_MAX_RATIO);
+        let gain: Vec<f64> = (0..bins)
+            .map(|k| {
+                let freq = k as f64 * sample_rate / n as f64;
+                let t = ((freq - CROSSOVER_LOW_HZ)
+                    / (CROSSOVER_HIGH_HZ - CROSSOVER_LOW_HZ))
+                    .clamp(0.0, 1.0);
+                let low = 0.5 * (1.0 + (std::f64::consts::PI * t).cos());
+                match kind {
+                    BandKind::Low => low,
+                    BandKind::High => 1.0 - low,
+                }
+            })
+            .collect();
         Self {
-            channels,
-            sample_rate,
             n,
             hop,
+            half,
+            channels,
             window,
             fft: FftPlan::new(n),
+            gain,
             re: vec![0.0; n],
             im: vec![0.0; n],
+            ref_re: vec![0.0; bins],
+            ref_im: vec![0.0; bins],
             mag: vec![vec![0.0; bins]; channels],
             phase: vec![vec![0.0; bins]; channels],
-            prev_phase: vec![vec![0.0; bins]; channels],
-            synth_phase: vec![vec![0.0; bins]; channels],
             mag_sum: vec![0.0; bins],
             prev_mag_sum: vec![0.0; bins],
-            peaks: Vec::with_capacity(64),
+            peaks: Vec::with_capacity(128),
             peak_for_bin: vec![usize::MAX; bins],
+            ref_phase: vec![0.0; bins],
+            prev_ref_phase: vec![0.0; bins],
+            master_synth: vec![0.0; bins],
+            rot: vec![0.0; bins],
             flux_avg: 0.0,
             phases_init: false,
             transient_cooldown: 0,
-            win_in: vec![vec![0.0; n]; channels],
-            scratch: vec![0.0; channels],
-            history: RingHistory::new(channels, n * 4),
-            input_started: false,
-            input_eof: false,
-            raw_frames: 0,
-            total_input: 0,
-            frames_processed: 0,
             out_acc: vec![vec![0.0; n]; channels],
             win_acc: vec![0.0; n],
             syn_accum: 0.0,
-            prev_syn_pos: 0,
-            last_syn_pos: 0,
+            prev_syn_center: 0,
+            last_syn_center: 0,
             has_frame: false,
             finalized_upto: 0,
-            stretch_fifo: VecDeque::new(),
-            fifo_start_frame: 0,
+            fifo: VecDeque::new(),
+            fifo_start: 0,
             stretched_eof: false,
-            rpos: 0.0,
-            cur_ratio: ratio,
-            ratio_alpha: 1.0 - (-1.0 / (sample_rate * 0.015)).exp(),
-            emitted_frames: 0,
-            finished: false,
+            frames_processed: 0,
         }
     }
 
-    fn start_input<I: Source>(&mut self, input: &mut I) {
-        self.input_started = true;
-        for c in 0..self.channels {
-            self.win_in[c].fill(0.0);
-        }
-        for i in 0..self.n {
-            if self.input_eof {
-                break;
-            }
-            if read_input_frame(input, self.channels, &mut self.scratch) {
-                let idx = self.raw_frames;
-                self.history.write(idx, &self.scratch);
-                self.raw_frames += 1;
-                for c in 0..self.channels {
-                    self.win_in[c][i] = self.scratch[c] as f64;
-                }
-            } else {
-                self.input_eof = true;
-                self.total_input = self.raw_frames;
-                break;
-            }
-        }
-    }
-
-    fn advance_window<I: Source>(&mut self, input: &mut I) {
+    fn process_frame(&mut self, raw: &RawStore, cur_ratio: f64) -> bool {
         let n = self.n;
         let hop = self.hop;
-        for c in 0..self.channels {
-            self.win_in[c].copy_within(hop..n, 0);
-            self.win_in[c][n - hop..].fill(0.0);
-        }
-        if self.input_eof {
-            return;
-        }
-        for i in 0..hop {
-            if read_input_frame(input, self.channels, &mut self.scratch) {
-                let idx = self.raw_frames;
-                self.history.write(idx, &self.scratch);
-                self.raw_frames += 1;
-                for c in 0..self.channels {
-                    self.win_in[c][n - hop + i] = self.scratch[c] as f64;
-                }
-            } else {
-                self.input_eof = true;
-                self.total_input = self.raw_frames;
-                break;
-            }
-        }
-    }
-
-    fn finalize_until(&mut self, pos: u64) {
-        let n = self.n;
-        while self.finalized_upto < pos {
-            let idx = (self.finalized_upto as usize) & (n - 1);
-            let denom = self.win_acc[idx];
-            for c in 0..self.channels {
-                let v = if denom > 1.0e-9 {
-                    (self.out_acc[c][idx] / denom) as f32
-                } else {
-                    0.0
-                };
-                self.stretch_fifo.push_back(v);
-                self.out_acc[c][idx] = 0.0;
-            }
-            self.win_acc[idx] = 0.0;
-            self.finalized_upto += 1;
-        }
-    }
-
-    fn process_frame<I: Source>(&mut self, input: &mut I) -> bool {
-        if !self.input_started {
-            self.start_input(input);
-        }
-        if self.input_eof && self.frames_processed * self.hop as u64 >= self.total_input {
+        let half = self.half;
+        let bins = n / 2 + 1;
+        let center = self.frames_processed.saturating_mul(hop as u64) as i64;
+        if raw.eof
+            && (raw.total_input == 0
+                || center - half >= raw.total_input as i64)
+        {
             return false;
         }
-        let n = self.n;
-        let hop = self.hop;
-        let bins = n / 2 + 1;
-        let syn_pos = self.syn_accum.round().max(0.0) as u64;
-        let hop_synth = (syn_pos as i64 - self.prev_syn_pos).max(0) as f64;
+        let syn_center = self.syn_accum.round() as i64;
+        let hop_synth = (syn_center - self.prev_syn_center).max(0) as f64;
 
+        self.ref_re.fill(0.0);
+        self.ref_im.fill(0.0);
         for c in 0..self.channels {
             for i in 0..n {
-                self.re[i] = self.win_in[c][i] * self.window[i];
+                let global = center - half + i as i64;
+                self.re[i] = raw.sample(global, c) * self.window[i];
                 self.im[i] = 0.0;
             }
             self.fft.run(&mut self.re, &mut self.im, false);
@@ -1866,6 +1854,8 @@ impl PitchEngine {
                 let im = self.im[k];
                 self.mag[c][k] = r.hypot(im);
                 self.phase[c][k] = im.atan2(r);
+                self.ref_re[k] += r;
+                self.ref_im[k] += im;
             }
         }
 
@@ -1928,41 +1918,60 @@ impl PitchEngine {
             }
         }
 
-        for c in 0..self.channels {
-            if transient || !self.phases_init || self.peaks.is_empty() {
-                for k in 0..bins {
-                    self.synth_phase[c][k] = self.phase[c][k];
+        // One shared reference phase per bin keeps the phase relationship
+        // between channels intact: every channel gets the same phase rotation,
+        // so stereo content (especially centred bass) does not drift sideways.
+        for k in 0..bins {
+            let rm = self.ref_re[k].hypot(self.ref_im[k]);
+            let mut sum_mags = 0.0;
+            let mut max_c = 0usize;
+            let mut max_mag = -1.0_f64;
+            for c in 0..self.channels {
+                let m = self.mag[c][k];
+                sum_mags += m;
+                if m > max_mag {
+                    max_mag = m;
+                    max_c = c;
                 }
+            }
+            self.ref_phase[k] = if rm > sum_mags * 0.05 {
+                self.ref_im[k].atan2(self.ref_re[k])
             } else {
-                for k in 0..bins {
-                    let expected_freq = std::f64::consts::TAU * k as f64 / n as f64;
-                    let expected = expected_freq * hop as f64;
-                    let delta = wrap_phase(
-                        self.phase[c][k] - self.prev_phase[c][k] - expected,
-                    );
-                    let inst = expected_freq + delta / hop as f64;
-                    self.synth_phase[c][k] =
-                        wrap_phase(self.synth_phase[c][k] + inst * hop_synth);
-                }
-                // Nearby bass partials often share a single main lobe, so
-                // locking their regions to one peak frequency modulates them
-                // against each other and hollows out the low end. Only apply
-                // identity phase locking above the bass range, where peaks
-                // are well resolved.
-                let lock_min =
-                    ((PHASE_LOCK_MIN_HZ * n as f64 / self.sample_rate).ceil() as usize).min(bins);
-                for k in lock_min..bins {
-                    let p = self.peak_for_bin[k];
-                    if p != usize::MAX && p >= lock_min {
-                        let rot = self.synth_phase[c][p] - self.phase[c][p];
-                        self.synth_phase[c][k] = wrap_phase(self.phase[c][k] + rot);
-                    }
+                self.phase[max_c][k]
+            };
+        }
+
+        self.rot.fill(0.0);
+        if transient || !self.phases_init || self.peaks.is_empty() {
+            self.master_synth.copy_from_slice(&self.ref_phase);
+        } else {
+            for pi in 0..self.peaks.len() {
+                let p = self.peaks[pi];
+                let expected_freq = std::f64::consts::TAU * p as f64 / n as f64;
+                let expected = expected_freq * hop as f64;
+                let delta = wrap_phase(
+                    self.ref_phase[p] - self.prev_ref_phase[p] - expected,
+                );
+                let inst = expected_freq + delta / hop as f64;
+                self.master_synth[p] =
+                    wrap_phase(self.master_synth[p] + inst * hop_synth);
+            }
+            for k in 0..bins {
+                let p = self.peak_for_bin[k];
+                if p != usize::MAX {
+                    self.rot[k] =
+                        wrap_phase(self.master_synth[p] - self.ref_phase[p]);
                 }
             }
             for k in 0..bins {
-                self.prev_phase[c][k] = self.phase[c][k];
-                let m = self.mag[c][k];
-                let ph = self.synth_phase[c][k];
+                self.master_synth[k] = wrap_phase(self.ref_phase[k] + self.rot[k]);
+            }
+        }
+
+        for c in 0..self.channels {
+            for k in 0..bins {
+                let m = self.mag[c][k] * self.gain[k];
+                let ph = self.phase[c][k] + self.rot[k];
                 self.re[k] = m * ph.cos();
                 self.im[k] = m * ph.sin();
             }
@@ -1975,29 +1984,59 @@ impl PitchEngine {
             }
             self.fft.run(&mut self.re, &mut self.im, true);
             for i in 0..n {
-                let idx = ((syn_pos + i as u64) as usize) & (n - 1);
+                let pos = syn_center - half + i as i64;
+                if pos < 0 {
+                    continue;
+                }
+                let idx = ((pos as u64) as usize) & (n - 1);
                 self.out_acc[c][idx] += self.re[i] * self.window[i];
             }
         }
-
         for i in 0..n {
-            let idx = ((syn_pos + i as u64) as usize) & (n - 1);
+            let pos = syn_center - half + i as i64;
+            if pos < 0 {
+                continue;
+            }
+            let idx = ((pos as u64) as usize) & (n - 1);
             let w = self.window[i];
             self.win_acc[idx] += w * w;
         }
+
         self.prev_mag_sum.copy_from_slice(&self.mag_sum);
+        self.prev_ref_phase.copy_from_slice(&self.ref_phase);
         self.phases_init = true;
 
-        let next_accum = self.syn_accum + self.cur_ratio * hop as f64;
-        let next_syn = next_accum.round().max(0.0) as u64;
-        self.finalize_until(next_syn.max(syn_pos + 1));
-        self.prev_syn_pos = syn_pos as i64;
-        self.last_syn_pos = syn_pos;
+        let next_accum = self.syn_accum + cur_ratio * hop as f64;
+        let next_center = next_accum.round() as i64;
+        let boundary = next_center - half;
+        if boundary > 0 {
+            self.finalize_until(boundary as u64);
+        }
+        self.prev_syn_center = syn_center;
+        self.last_syn_center = syn_center.max(0) as u64;
         self.has_frame = true;
         self.syn_accum = next_accum;
         self.frames_processed += 1;
-        self.advance_window(input);
         true
+    }
+
+    fn finalize_until(&mut self, pos: u64) {
+        let n = self.n;
+        while self.finalized_upto < pos {
+            let idx = (self.finalized_upto as usize) & (n - 1);
+            let denom = self.win_acc[idx];
+            for c in 0..self.channels {
+                let v = if denom > 1.0e-9 {
+                    (self.out_acc[c][idx] / denom) as f32
+                } else {
+                    0.0
+                };
+                self.fifo.push_back(v);
+                self.out_acc[c][idx] = 0.0;
+            }
+            self.win_acc[idx] = 0.0;
+            self.finalized_upto += 1;
+        }
     }
 
     fn finish_stretch(&mut self) {
@@ -2005,33 +2044,116 @@ impl PitchEngine {
             return;
         }
         if self.has_frame {
-            let end = self.last_syn_pos + self.n as u64;
+            let end = self.last_syn_center + (self.n / 2) as u64;
             self.finalize_until(end);
         }
         self.stretched_eof = true;
     }
 
-    fn ensure_stretched<I: Source>(&mut self, needed: u64, input: &mut I) {
-        while self.finalized_upto <= needed && !self.stretched_eof {
-            if !self.process_frame(input) {
-                self.finish_stretch();
+    fn discard_before(&mut self, keep_from: u64) {
+        while self.fifo_start < keep_from && self.fifo_start < self.finalized_upto {
+            for _ in 0..self.channels {
+                self.fifo.pop_front();
             }
+            self.fifo_start += 1;
         }
     }
 
-    fn fifo_sample(&self, idx: i64, ch: usize) -> f64 {
+    fn sample(&self, idx: i64, ch: usize) -> f64 {
         if idx < 0 {
             return 0.0;
         }
         let idx = idx as u64;
-        if idx < self.fifo_start_frame || idx >= self.finalized_upto {
+        if idx < self.fifo_start || idx >= self.finalized_upto {
             return 0.0;
         }
-        let rel = (idx - self.fifo_start_frame) as usize;
-        self.stretch_fifo
+        let rel = (idx - self.fifo_start) as usize;
+        self.fifo
             .get(rel * self.channels + ch)
             .copied()
             .unwrap_or(0.0) as f64
+    }
+}
+
+struct ComplexEngine {
+    channels: usize,
+    raw: RawStore,
+    scratch: Vec<f32>,
+    low: BandProcessor,
+    high: BandProcessor,
+    rpos: f64,
+    cur_ratio: f64,
+    ratio_alpha: f64,
+    emitted_frames: u64,
+    finished: bool,
+}
+
+impl ComplexEngine {
+    fn new(channels: usize, sample_rate: f64, ratio: f64) -> Self {
+        let sample_rate = sample_rate.max(1.0);
+        let ratio = ratio.clamp(PITCH_MIN_RATIO, PITCH_MAX_RATIO);
+        // Low band: long window for frequency resolution around bass notes and
+        // chords. High band: short window to keep drums/transients crisp.
+        let low_exp = (sample_rate * 0.17).log2().round().clamp(11.0, 14.0) as u32;
+        let high_exp = (sample_rate * 0.04).log2().round().clamp(10.0, 12.0) as u32;
+        let low_n = 1usize << low_exp;
+        let high_n = (1usize << high_exp).min(low_n / 2);
+        Self {
+            channels,
+            raw: RawStore::new(channels, low_n * 4),
+            scratch: vec![0.0; channels],
+            low: BandProcessor::new(channels, sample_rate, low_n, BandKind::Low),
+            high: BandProcessor::new(channels, sample_rate, high_n, BandKind::High),
+            rpos: 0.0,
+            cur_ratio: ratio,
+            ratio_alpha: 1.0 - (-1.0 / (sample_rate * 0.015)).exp(),
+            emitted_frames: 0,
+            finished: false,
+        }
+    }
+
+    fn process_band_frame<I: Source>(&mut self, low_band: bool, input: &mut I) -> bool {
+        let (n, hop, frames) = if low_band {
+            (self.low.n, self.low.hop, self.low.frames_processed)
+        } else {
+            (self.high.n, self.high.hop, self.high.frames_processed)
+        };
+        let half = (n / 2) as i64;
+        let center = frames.saturating_mul(hop as u64) as i64;
+        let needed = (center + half).max(0) as u64;
+        self.raw
+            .ensure(needed, input, self.channels, &mut self.scratch);
+        if self.raw.eof
+            && (self.raw.total_input == 0
+                || center - half >= self.raw.total_input as i64)
+        {
+            return false;
+        }
+        if low_band {
+            self.low.process_frame(&self.raw, self.cur_ratio)
+        } else {
+            self.high.process_frame(&self.raw, self.cur_ratio)
+        }
+    }
+
+    fn ensure_stretched<I: Source>(&mut self, low_band: bool, needed: u64, input: &mut I) {
+        loop {
+            let (finalized, eof) = if low_band {
+                (self.low.finalized_upto, self.low.stretched_eof)
+            } else {
+                (self.high.finalized_upto, self.high.stretched_eof)
+            };
+            if finalized > needed || eof {
+                break;
+            }
+            if !self.process_band_frame(low_band, input) {
+                if low_band {
+                    self.low.finish_stretch();
+                } else {
+                    self.high.finish_stretch();
+                }
+            }
+        }
     }
 
     fn next_frame<I: Source>(
@@ -2056,31 +2178,26 @@ impl PitchEngine {
         let p = self.rpos.floor() as i64;
         let frac = self.rpos - p as f64;
         let need = if p < 0 { 0 } else { (p + 2) as u64 };
-        self.ensure_stretched(need, input);
-        if self.input_eof && self.emitted_frames >= self.total_input {
+        self.ensure_stretched(true, need, input);
+        self.ensure_stretched(false, need, input);
+        if self.raw.eof && self.emitted_frames >= self.raw.total_input {
             self.finished = true;
             return false;
         }
         if p >= 1 {
             let keep_from = (p - 1) as u64;
-            while self.fifo_start_frame < keep_from
-                && self.fifo_start_frame < self.finalized_upto
-            {
-                for _ in 0..self.channels {
-                    self.stretch_fifo.pop_front();
-                }
-                self.fifo_start_frame += 1;
-            }
+            self.low.discard_before(keep_from);
+            self.high.discard_before(keep_from);
         }
         for c in 0..self.channels {
-            let y1 = self.fifo_sample(p, c);
+            let y1 = self.low.sample(p, c) + self.high.sample(p, c);
             let y0 = if p <= 0 {
                 y1
             } else {
-                self.fifo_sample(p - 1, c)
+                self.low.sample(p - 1, c) + self.high.sample(p - 1, c)
             };
-            let y2 = self.fifo_sample(p + 1, c);
-            let y3 = self.fifo_sample(p + 2, c);
+            let y2 = self.low.sample(p + 1, c) + self.high.sample(p + 1, c);
+            let y3 = self.low.sample(p + 2, c) + self.high.sample(p + 2, c);
             let a0 = -0.5 * y0 + 1.5 * y1 - 1.5 * y2 + 0.5 * y3;
             let a1 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
             let a2 = -0.5 * y0 + 0.5 * y2;
@@ -2093,22 +2210,25 @@ impl PitchEngine {
     }
 
     fn into_drain(self) -> (RingHistory, u64, u64) {
-        let oldest_needed = self
-            .raw_frames
-            .saturating_sub(self.history.cap_frames as u64);
+        let written = self.raw.written;
+        let oldest_needed = written.saturating_sub(self.raw.ring.cap_frames as u64);
         debug_assert!(
             self.emitted_frames >= oldest_needed,
             "pitch history overrun: emitted {} raw {}",
             self.emitted_frames,
-            self.raw_frames
+            written
         );
-        (self.history, self.emitted_frames.max(oldest_needed), self.raw_frames)
+        (
+            self.raw.ring,
+            self.emitted_frames.max(oldest_needed),
+            written,
+        )
     }
 }
 
 enum PitchState {
     Bypass,
-    Active(PitchEngine),
+    Active(ComplexEngine),
     Draining {
         history: RingHistory,
         next_frame: u64,
@@ -2186,7 +2306,7 @@ impl<I: Source> PitchShiftSource<I> {
                 }
                 PitchState::Bypass => {
                     if self.params.active() {
-                        let engine = PitchEngine::new(
+                        let engine = ComplexEngine::new(
                             self.channels,
                             self.sample_rate as f64,
                             self.params.ratio() as f64,
@@ -2506,6 +2626,80 @@ mod tests {
                     "chord tone {freq} Hz at {semitones:+.0} st dropped to {ratio:.2}x"
                 );
             }
+        }
+    }
+
+    fn tone_phasor(samples: &[f32], channels: usize, rate: u32, freq: f64, ch: usize, skip_s: f64, len_s: f64) -> (f64, f64) {
+        let frames = samples.len() / channels;
+        let skip = ((skip_s * rate as f64) as usize).min(frames);
+        let count = ((len_s * rate as f64) as usize).min(frames - skip);
+        let w = TAU_F64 * freq / rate as f64;
+        let (mut re, mut im) = (0.0_f64, 0.0_f64);
+        let mut window_sum = 0.0_f64;
+        for i in 0..count {
+            let win = 0.5 - 0.5 * (TAU_F64 * i as f64 / count as f64).cos();
+            let x = samples[(skip + i) * channels + ch] as f64 * win;
+            re += x * (w * i as f64).cos();
+            im += x * (w * i as f64).sin();
+            window_sum += win;
+        }
+        (re.hypot(im) * 2.0 / window_sum, im.atan2(re))
+    }
+
+    #[test]
+    fn complex_pitch_shift_preserves_stereo_image() {
+        let rate = 44_100u32;
+        let frames = 22_050u64;
+
+        // Mono content must stay bit-for-bit centred instead of leaking to side.
+        let mono = render_tones(&[(55.0, 0.25), (300.0, 0.12), (440.0, 0.12)], rate, frames);
+        let params = PitchParams::new(true, 2.0_f32.powf(-3.0 / 12.0));
+        let output: Vec<f32> = PitchShiftSource::new(
+            VecSource { data: mono, index: 0, rate },
+            params,
+        )
+        .collect();
+        let max_diff = (0..frames as usize)
+            .map(|i| (output[i * 2] - output[i * 2 + 1]).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(max_diff < 1.0e-5, "mono content leaked into the side channel: {max_diff}");
+
+        // Stereo level and phase relationships survive the crossover bands.
+        for freq in [55.0_f64, 300.0, 440.0] {
+            let mut input = Vec::with_capacity((frames * 2) as usize);
+            for i in 0..frames {
+                let t = i as f64 / rate as f64;
+                let l = 0.25 * (t * freq * TAU_F64).sin();
+                let r = 0.20 * (t * freq * TAU_F64 + 0.7).sin();
+                input.push(l as f32);
+                input.push(r as f32);
+            }
+            let params = PitchParams::new(true, 2.0_f32.powf(6.0 / 12.0));
+            let output: Vec<f32> = PitchShiftSource::new(
+                VecSource { data: input.clone(), index: 0, rate },
+                params,
+            )
+            .collect();
+            let expected = freq * 2.0_f64.powf(6.0 / 12.0);
+            let (in_l, in_pl) = tone_phasor(&input, 2, rate, freq, 0, 0.10, 0.30);
+            let (in_r, in_pr) = tone_phasor(&input, 2, rate, freq, 1, 0.10, 0.30);
+            let (out_l, out_pl) = tone_phasor(&output, 2, rate, expected, 0, 0.10, 0.30);
+            let (out_r, out_pr) = tone_phasor(&output, 2, rate, expected, 1, 0.10, 0.30);
+            let l_ratio = out_l / in_l;
+            let r_ratio = out_r / in_r;
+            assert!(
+                (0.85..=1.15).contains(&l_ratio) && (0.85..=1.15).contains(&r_ratio),
+                "tone {freq} Hz level changed: L {l_ratio:.2}x R {r_ratio:.2}x"
+            );
+            let dphi_in = in_pr - in_pl;
+            let dphi_out = out_pr - out_pl;
+            let diff = (dphi_out - dphi_in + std::f64::consts::PI)
+                .rem_euclid(TAU_F64)
+                - std::f64::consts::PI;
+            assert!(
+                diff.abs() < 0.08,
+                "tone {freq} Hz stereo phase drifted by {diff:.3} rad"
+            );
         }
     }
 
