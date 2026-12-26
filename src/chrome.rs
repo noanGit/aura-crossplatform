@@ -2840,7 +2840,16 @@ pub fn draw_lyrics_view(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect, key:
                 } else {
                     0xCC as f32 / 255.0
                 };
-                let full_col = theme::with_alpha(ink, (effective_op * 255.0).round().clamp(0.0, 255.0) as u8);
+                // The dark-theme opacity levels (28% / 16% for adjacent lines)
+                // are too faint for dark text over a light background; boost
+                // the dimmed opacity in light mode while keeping the active
+                // line fully opaque.
+                let visible_op = if theme.dark {
+                    effective_op
+                } else {
+                    (effective_op * 2.6).clamp(0.0, 1.0)
+                };
+                let full_col = theme::with_alpha(ink, (visible_op * 255.0).round().clamp(0.0, 255.0) as u8);
                 let word_progress = if timed && Some(i) == active && !browsing {
                     match row.kind {
                         crate::lyrics::RowKind::Gap { start, end } => {
@@ -2862,7 +2871,7 @@ pub fn draw_lyrics_view(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect, key:
                 if let Some(prog) = word_progress.as_ref() {
                     let dim_col = theme::with_alpha(
                         ink,
-                        (effective_op * crate::lyrics::UNSUNG_WORD_OPACITY * 255.0)
+                        (visible_op * crate::lyrics::UNSUNG_WORD_OPACITY * 255.0)
                             .round()
                             .clamp(0.0, 255.0) as u8,
                     );
@@ -2917,7 +2926,7 @@ pub fn draw_lyrics_view(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect, key:
                     }
                 }
                 if let Some(tr) = layout.translations[i].as_ref() {
-                    let trans_op = (effective_op * 0.66).clamp(0.0, 1.0);
+                    let trans_op = (visible_op * 0.66).clamp(0.0, 1.0);
                     let trans_col = theme::with_alpha(
                         ink,
                         (trans_op * 255.0).round().clamp(0.0, 255.0) as u8,
