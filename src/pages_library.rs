@@ -2606,7 +2606,9 @@ fn draw_shelf(
         child.spacing_mut().item_spacing = Vec2::ZERO;
         let first = ((state.offset / step).floor() as isize - 1).max(0) as usize;
         let last = (((state.offset + w) / step).ceil() as usize + 1).min(total);
-        let left_fade = scrollable && state.offset > 0.5;
+        // Shelves page by whole cards, so the left card is never cut off by
+        // scrolling; masking it would unnecessarily fade an aligned cover.
+        let left_fade = false;
         let right_fade = scrollable && state.offset < max_scroll - 0.5;
         let fade_w = (cover * 0.30).clamp(36.0, 72.0).min(w * 0.45);
         let stripe_w = (3.0 / ui.ctx().pixels_per_point().max(1.0)).max(1.0);
