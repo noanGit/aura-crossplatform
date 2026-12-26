@@ -711,7 +711,7 @@ impl App {
             route: Route::Home, section_route: "home".into(), history: vec![Route::Home], history_idx: 0,
             detail: DetailState::default(), home: HomeState::default(), home_seq: 0,
             library_albums: vec![], library_artists: vec![], library_songs: vec![], library_snapshot: None, library_rev: 0, ratings_rev: 0, sorted_library_cache: None, song_view_cache: HashMap::new(), starred: Starred2::default(),
-            albums_loaded: false, songs_loaded: false, artists_loaded: false, favorites_loaded: false, prefetch_started: false, prefetch_seq: 0,
+            albums_loaded: false, songs_loaded: false, artists_loaded: false, favorites_loaded: false, favorites_refresh_at: None, favorites_refresh_active: None, favorites_refresh_next: 0, favorites_rev: 0, prefetch_started: false, prefetch_seq: 0,
             playlists: vec![], playlists_loaded: false, playlists_loading: false, playlists_error: String::new(),
             search: SearchState::default(), search_seq: 0,
             fav_overrides: HashMap::new(), album_fav_overrides: HashMap::new(), artist_fav_overrides: HashMap::new(), starred_song_ids: HashSet::new(), starred_album_ids: HashSet::new(), starred_artist_ids: HashSet::new(), ratings: HashMap::new(),
@@ -942,7 +942,7 @@ impl App {
         }
         self.set_note_info_scoped(i18n::t("Refreshing server..."), NoteScope::Servers);
         self.load_home();
-        self.start_prefetch();
+        self.start_prefetch_preserving_favorites();
     }
 
     pub fn load_home(&mut self) {
@@ -1006,13 +1006,29 @@ impl App {
     }
 
     pub fn start_prefetch(&mut self) {
+        self.start_prefetch_impl(false);
+    }
+    fn start_prefetch_preserving_favorites(&mut self) {
+        // A home refresh should not blank the Favorites shelves while the new
+        // favorite list is still loading; keep the old list until it arrives.
+        self.start_prefetch_impl(true);
+    }
+    fn start_prefetch_impl(&mut self, preserve_favorites: bool) {
         let Some(client) = self.client.clone() else { return; };
         let server = client.server().clone();
         self.prefetch_seq += 1;
         let seq = self.prefetch_seq;
         self.prefetch_started = true;
-        self.albums_loaded = false; self.songs_loaded = false; self.artists_loaded = false; self.favorites_loaded = false;
-        self.library_albums.clear(); self.library_artists.clear(); self.library_songs.clear(); self.starred = Starred2::default(); self.starred_song_ids.clear(); self.starred_album_ids.clear(); self.starred_artist_ids.clear();
+        self.albums_loaded = false; self.songs_loaded = false; self.artists_loaded = false;
+        if !preserve_favorites {
+            self.favorites_loaded = false;
+            self.starred = Starred2::default();
+            self.starred_song_ids.clear();
+            self.starred_album_ids.clear();
+            self.starred_artist_ids.clear();
+        }
+        self.library_albums.clear(); self.library_artists.clear(); self.library_songs.clear();
+        self.cancel_favorites_refresh();
         self.library_snapshot = None;
         self.mixes_ready = false; self.mixes_loading = true; self.mixes.clear();
         self.mixes_job_seq = self.mixes_job_seq.wrapping_add(1);
@@ -1579,11 +1595,66 @@ impl App {
         }
     }
 
+    fn apply_starred(&mut self, s: Starred2) {
+        self.starred = s;
+        self.starred_song_ids = self.starred.songs.iter().filter(|s| !s.id.is_empty()).map(|s| s.id.clone()).collect();
+        self.starred_album_ids = self.starred.albums.iter().filter(|a| !a.id.is_empty()).map(|a| a.id.clone()).collect();
+        self.starred_artist_ids = self.starred.artists.iter().filter(|a| !a.id.is_empty()).map(|a| a.id.clone()).collect();
+        self.favorites_loaded = true;
+    }
+    fn cancel_favorites_refresh(&mut self) {
+        self.favorites_refresh_at = None;
+        self.favorites_refresh_active = None;
+        self.favorites_refresh_next = self.favorites_refresh_next.wrapping_add(1);
+        self.favorites_rev = self.favorites_rev.wrapping_add(1);
+    }
+    fn schedule_favorites_refresh(&mut self) {
+        self.favorites_rev = self.favorites_rev.wrapping_add(1);
+        if self.client.is_some() && !self.cfg.offline_mode {
+            // Debounce/coalesce bursts of favourite toggles into one refresh.
+            self.favorites_refresh_at = Some(Instant::now() + Duration::from_millis(700));
+        }
+    }
+    fn poll_favorites_refresh(&mut self, ctx: &egui::Context) {
+        if self.favorites_refresh_active.is_some() {
+            return;
+        }
+        let Some(due) = self.favorites_refresh_at else { return; };
+        let now = Instant::now();
+        if now < due {
+            ctx.request_repaint_after(due - now);
+            return;
+        }
+        self.favorites_refresh_at = None;
+        if self.cfg.offline_mode { return; }
+        let Some(client) = self.client.clone() else { return; };
+        self.favorites_refresh_next = self.favorites_refresh_next.wrapping_add(1);
+        let seq = self.favorites_refresh_next;
+        self.favorites_refresh_active = Some(seq);
+        let rev = self.favorites_rev;
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let result = client.get_starred2();
+            let _ = tx.send(BackendMsg::StarredRefreshed { seq, rev, result });
+            ctx.request_repaint();
+        });
+    }
     pub fn toggle_favorite(&mut self, song: &Song) {
         let target = !self.is_song_starred(song);
         self.fav_overrides.insert(song.id.clone(), target);
-        if target { self.starred_song_ids.insert(song.id.clone()); if !self.starred.songs.iter().any(|s| s.id == song.id) { let mut s = song.clone(); s.starred = "1".into(); self.starred.songs.push(s); } }
-        else { self.starred_song_ids.remove(&song.id); self.starred.songs.retain(|s| s.id != song.id); }
+        if target {
+            self.starred_song_ids.insert(song.id.clone());
+            if !self.starred.songs.iter().any(|s| s.id == song.id) {
+                let mut s = song.clone();
+                s.starred = "1".into();
+                self.starred.songs.insert(0, s);
+            }
+            self.ui.page_favorites = 1;
+        } else {
+            self.starred_song_ids.remove(&song.id);
+            self.starred.songs.retain(|s| s.id != song.id);
+        }
         if let Some(cur) = &mut self.current_song { if cur.id == song.id { cur.starred = if target { "1".into() } else { String::new() }; } }
         if let Some(client) = self.client.clone() {
             let id = song.id.clone(); let tx = self.tx.clone(); let kind = "song".to_string();
@@ -1602,15 +1673,35 @@ impl App {
     pub fn toggle_album_favorite(&mut self, album: &Album) {
         let target = !self.is_album_starred(album);
         self.album_fav_overrides.insert(album.id.clone(), target);
-        if target { self.starred_album_ids.insert(album.id.clone()); if !self.starred.albums.iter().any(|a| a.id == album.id) { let mut a = album.clone(); a.starred = "1".into(); self.starred.albums.push(a); } }
-        else { self.starred_album_ids.remove(&album.id); self.starred.albums.retain(|a| a.id != album.id); }
+        if target {
+            self.starred_album_ids.insert(album.id.clone());
+            if !self.starred.albums.iter().any(|a| a.id == album.id) {
+                let mut a = album.clone();
+                a.starred = "1".into();
+                self.starred.albums.insert(0, a);
+            }
+            self.ui.page_favorites = 1;
+        } else {
+            self.starred_album_ids.remove(&album.id);
+            self.starred.albums.retain(|a| a.id != album.id);
+        }
         if let Some(client) = self.client.clone() { let id = album.id.clone(); let tx = self.tx.clone(); std::thread::spawn(move || { let res = if target { client.star(&id, "album") } else { client.unstar(&id, "album") }; let _ = tx.send(BackendMsg::FavoriteDone { kind: "album".into(), id, starred: target, result: res }); }); }
     }
     pub fn toggle_artist_favorite(&mut self, artist: &Artist) {
         let target = !self.is_artist_starred(artist);
         self.artist_fav_overrides.insert(artist.id.clone(), target);
-        if target { self.starred_artist_ids.insert(artist.id.clone()); if !self.starred.artists.iter().any(|a| a.id == artist.id) { let mut a = artist.clone(); a.starred = "1".into(); self.starred.artists.push(a); } }
-        else { self.starred_artist_ids.remove(&artist.id); self.starred.artists.retain(|a| a.id != artist.id); }
+        if target {
+            self.starred_artist_ids.insert(artist.id.clone());
+            if !self.starred.artists.iter().any(|a| a.id == artist.id) {
+                let mut a = artist.clone();
+                a.starred = "1".into();
+                self.starred.artists.insert(0, a);
+            }
+            self.ui.page_favorites = 1;
+        } else {
+            self.starred_artist_ids.remove(&artist.id);
+            self.starred.artists.retain(|a| a.id != artist.id);
+        }
         if let Some(client) = self.client.clone() { let id = artist.id.clone(); let tx = self.tx.clone(); std::thread::spawn(move || { let res = if target { client.star(&id, "artist") } else { client.unstar(&id, "artist") }; let _ = tx.send(BackendMsg::FavoriteDone { kind: "artist".into(), id, starred: target, result: res }); }); }
     }
 
@@ -1898,7 +1989,7 @@ impl App {
     fn logout_cleanup(&mut self) {
         self.connected = false; self.connecting = false; self.client = None; self.images.configure(self.paths.clone(), None);
         self.audio.stop(); self.playing = false; self.current_song = None; self.queue.clear(); self.queue_pos = 0;
-        self.library_albums.clear(); self.library_artists.clear(); self.library_songs.clear(); self.library_snapshot = None; self.library_rev = self.library_rev.wrapping_add(1); self.starred = Starred2::default(); self.starred_song_ids.clear(); self.starred_album_ids.clear(); self.starred_artist_ids.clear();
+        self.library_albums.clear(); self.library_artists.clear(); self.library_songs.clear(); self.library_snapshot = None; self.library_rev = self.library_rev.wrapping_add(1); self.starred = Starred2::default(); self.starred_song_ids.clear(); self.starred_album_ids.clear(); self.starred_artist_ids.clear(); self.cancel_favorites_refresh();
         self.mixes_loading = false; self.mixes_job_seq = self.mixes_job_seq.wrapping_add(1);
         self.home = HomeState::default(); self.playlists.clear(); self.playlists_loaded = false; self.prefetch_started = false;
         self.route = Route::Home; self.history = vec![Route::Home]; self.history_idx = 0; self.ui.route_fade = None;
@@ -1906,7 +1997,7 @@ impl App {
     pub fn logout(&mut self) {
         self.connected = false; self.connecting = false; self.client = None; self.images.configure(self.paths.clone(), None);
         self.audio.stop(); self.playing = false; self.current_song = None; self.queue.clear(); self.queue_pos = 0;
-        self.library_albums.clear(); self.library_artists.clear(); self.library_songs.clear(); self.library_snapshot = None; self.library_rev = self.library_rev.wrapping_add(1); self.starred = Starred2::default(); self.starred_song_ids.clear(); self.starred_album_ids.clear(); self.starred_artist_ids.clear();
+        self.library_albums.clear(); self.library_artists.clear(); self.library_songs.clear(); self.library_snapshot = None; self.library_rev = self.library_rev.wrapping_add(1); self.starred = Starred2::default(); self.starred_song_ids.clear(); self.starred_album_ids.clear(); self.starred_artist_ids.clear(); self.cancel_favorites_refresh();
         self.mixes_loading = false; self.mixes_job_seq = self.mixes_job_seq.wrapping_add(1);
         self.home = HomeState::default(); self.playlists.clear(); self.playlists_loaded = false; self.prefetch_started = false;
         self.route = Route::Home; self.history = vec![Route::Home]; self.history_idx = 0; self.ui.route_fade = None;
@@ -2934,12 +3025,16 @@ impl App {
                         self.home.error = error.unwrap_or_default();
                     }
                 }
-                BackendMsg::StarredLoaded(s) => {
-                    self.starred = s;
-                    self.starred_song_ids = self.starred.songs.iter().filter(|s| !s.id.is_empty()).map(|s| s.id.clone()).collect();
-                    self.starred_album_ids = self.starred.albums.iter().filter(|a| !a.id.is_empty()).map(|a| a.id.clone()).collect();
-                    self.starred_artist_ids = self.starred.artists.iter().filter(|a| !a.id.is_empty()).map(|a| a.id.clone()).collect();
-                    self.favorites_loaded = true;
+                BackendMsg::StarredLoaded(s) => { self.apply_starred(s); }
+                BackendMsg::StarredRefreshed { seq, rev, result } => {
+                    if self.favorites_refresh_active == Some(seq) {
+                        self.favorites_refresh_active = None;
+                        if rev == self.favorites_rev {
+                            if let Ok(s) = result {
+                                self.apply_starred(s);
+                            }
+                        }
+                    }
                 }
                 BackendMsg::ArtistsLoaded(a) => { self.library_artists = a; self.artists_loaded = true; }
                 BackendMsg::PlaylistsLoaded(res) => {
@@ -3089,9 +3184,12 @@ impl App {
                 }
                 BackendMsg::PlaylistMutation { note, refresh } => { self.apply_status_note(note); if refresh { self.load_playlists(); } }
                 BackendMsg::FavoriteDone { kind, id, starred, result } => {
-                    if let Err(e) = result {
-                        self.set_note_error(i18n::tf("Could not update favorite: {}", &[&e]));
-                        match kind.as_str() { "song" => { self.fav_overrides.insert(id, !starred); }, "album" => { self.album_fav_overrides.insert(id, !starred); }, _ => { self.artist_fav_overrides.insert(id, !starred); } }
+                    match result {
+                        Ok(()) => self.schedule_favorites_refresh(),
+                        Err(e) => {
+                            self.set_note_error(i18n::tf("Could not update favorite: {}", &[&e]));
+                            match kind.as_str() { "song" => { self.fav_overrides.insert(id, !starred); }, "album" => { self.album_fav_overrides.insert(id, !starred); }, _ => { self.artist_fav_overrides.insert(id, !starred); } }
+                        }
                     }
                 }
                 BackendMsg::GenresLoaded(g) => self.ui.available_genres = g,
@@ -3280,6 +3378,7 @@ impl App {
         if self.ui.np_alpha < target { self.ui.np_alpha = (self.ui.np_alpha + dt / 0.28).min(1.0); }
         else if self.ui.np_alpha > target { self.ui.np_alpha = (self.ui.np_alpha - dt / 0.28).max(0.0); }
         if (self.ui.np_alpha - target).abs() > 0.001 { ctx.request_repaint_after(Duration::from_millis(16)); }
+        self.poll_favorites_refresh(ctx);
 
         // Discord Rich Presence (also gated by Incognito Mode = !discord_enabled).
         if self.cfg.discord_enabled && self.discord.is_none() {
