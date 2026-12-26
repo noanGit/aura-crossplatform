@@ -82,9 +82,14 @@ pub fn install_fonts(ctx: &egui::Context) {
     }
     let heading_en = FontFamily::Name(Arc::from("heading"));
     let heading_ru = FontFamily::Name(Arc::from("heading_ru"));
-    let eb_garamond = crate::assets::asset_bytes("fonts/EBGaramond.ttf")
-        .map(|bytes| fonts.font_data.insert("eb_garamond".into(), Arc::new(FontData::from_static(bytes))).is_some())
-        .unwrap_or(false);
+    let eb_garamond = if let Some(bytes) = crate::assets::asset_bytes("fonts/EBGaramond.ttf") {
+        fonts
+            .font_data
+            .insert("eb_garamond".into(), Arc::new(FontData::from_static(bytes)));
+        true
+    } else {
+        false
+    };
     fonts.families.insert(heading_en.clone(), vec!["vavin_reg".into(), "go_reg".into()]);
     let mut ru_chain = Vec::new();
     if eb_garamond {
